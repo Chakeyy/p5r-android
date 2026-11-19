@@ -326,6 +326,14 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"Desactivada", "Activada"},
                 new String[] {"Off", "On"}, 0));
+        options.add(new Option("NX_ULTRAWIDE", "Pantalla ancha real (Hor+)", "True Widescreen (Hor+)",
+                new String[] {"0", "1"},
+                new String[] {"Desactivada", "Activada (más FOV horizontal)"},
+                new String[] {"Off", "On (extra horizontal FOV)"}, 0));
+        options.add(new Option("NX_UW_STRETCH_UI", "Estirar UI a pantalla completa (Hor+)", "Stretch full width UI (Hor+)",
+                new String[] {"0", "1"},
+                new String[] {"Normal (16:9)", "Estirar a pantalla completa"},
+                new String[] {"Normal (16:9)", "Stretch full width"}, 0));
         options.add(new Option("NX_FSR", "Superresolución (FSR 1.0)", "Super resolution (FSR 1.0)",
                 new String[] {"0", "1"},
                 new String[] {"Desactivada", "Activada"},
@@ -723,6 +731,14 @@ public class Launcher extends Activity {
                 if (b.getParent() instanceof View) {
                     ((View) b.getParent()).setAlpha(enabled ? 1.0f : 0.4f);
                 }
+            } else if ("NX_UW_STRETCH_UI".equals(o.key)) {
+                Option uw = findOption("NX_ULTRAWIDE");
+                boolean enabled = uw != null && "1".equals(uw.values[uw.pick]);
+                b.setEnabled(enabled);
+                b.setAlpha(enabled ? 1.0f : 0.4f);
+                if (b.getParent() instanceof View) {
+                    ((View) b.getParent()).setAlpha(enabled ? 1.0f : 0.4f);
+                }
             }
         } else if (v instanceof android.view.ViewGroup) {
             android.view.ViewGroup g = (android.view.ViewGroup) v;
@@ -909,6 +925,7 @@ public class Launcher extends Activity {
             config.put("NX_RES", "720p");
         }
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS"}) config.remove(k);
+        if ("1".equals(config.get("NX_ULTRAWIDE"))) config.put("NX_STRETCH", "0");
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
         else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");

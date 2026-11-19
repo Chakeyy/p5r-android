@@ -60,8 +60,11 @@ uint32_t uw_widen(uint32_t w) {
 }
 
 bool uw_widen_texture(Texture& t) {
-    // Render targets (flags 8), the window textures (display, 1) and the scene colour (flags 0); not packaged assets (4).
-    if (!uw_on() || t.target != 1 || (t.flags & 4) || t.width < 16 || t.height < 9) return false;
+    // Render targets (flags & 8), window textures (flags & 1), or uncompressed scene colour (flags == 0);
+    // strictly exclude pitch-linear targets (t.stride != 0, e.g. P5R's 480x270 R32F CPU occlusion depth pyramid)
+    // and plain packaged assets (flags == 4).
+    if (!uw_on() || t.target != 1 || t.stride != 0 || ((t.flags & 4) && !(t.flags & 9)) || t.width < 16 || t.height < 9)
+        return false;
     double r = double(t.width) / double(t.height);
     if (std::fabs(r - k169) / k169 > 0.03) return false;
     static std::map<std::string, int> seen;  // each distinct widened shape once, for the study log
@@ -128,22 +131,73 @@ void uw_scan(uint64_t present) {
 }
 
 // ---- camera aspect -----------------------------------------------------------------------------------------------
-// The game keeps its cameras as objects holding {.., far 1000.0, fovy 0.785398, aspect 16/9, ..} (measured with
-// NX_UW_SCAN: 40+ of them in a pool). The aspect is a plain float the game turns into the projection, so setting it
-// to k * 16/9 gives the Hor+ camera (same vertical field of view, wider horizontal). Found by scanning the heap for
-// the three floats in a row (rescanned every 2 s, a worker thread), rewritten at every present.
+// Supports both:
+//   - P5R's GFD camera structs ({near, far, fov_deg, 16/9, ...}) and global display/camera aspect in main's data/bss
+//   - Mario Wonder's {1000.0, 0.785398, 16/9} camera pool
+// Setting the 16/9 aspect float to k * 16/9 gives a true Hor+ camera (same vertical FOV, wider horizontal FOV + frustum).
 namespace {
 std::mutex g_cam_lock;
 std::vector<uint64_t> g_cams;  // addresses of the aspect floats
 
-void cam_scan() {
-    const uint32_t far_bits = 0x447a0000u, fov_bits = 0x3f490fdbu, asp_bits = 0x3fe38e39u;
-    uint64_t lo = kHeapBase, hi = kHeapBase + heap_size();
+inline float bits_to_f32(uint32_t u) {
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+inline bool is_p5r_gfd_cam(const uint32_t* w) {
+    // w[0] == 16/9 (0x3fe38e39), w[-3] = near, w[-2] = far, w[-1] = fov_deg
+    const float near_z = bits_to_f32(w[-3]);
+    const float far_z = bits_to_f32(w[-2]);
+    const float fov_deg = bits_to_f32(w[-1]);
+    if (!std::isfinite(near_z) || !std::isfinite(far_z) || !std::isfinite(fov_deg)) return false;
+    if (near_z < 0.05f || near_z > 100.0f) return false;
+    if (far_z < 200.0f || far_z > 10000000.0f || far_z <= near_z * 10.0f) return false;
+    if (fov_deg < 1.0f || fov_deg > 150.0f) return false;
+    return w[2] == 1u || w[5] == 1u;
+}
+
+void cam_scan_bss() {
+    const LoadedModule* m = module_at(kModuleBase);
+    if (!m || !m->info) return;
+    const ModuleInfo* mi = m->info;
+    const uint64_t lo = mi->base + mi->data;
+    const uint64_t hi = mi->base + mi->bss + mi->bss_size;
+    constexpr uint32_t asp_bits = 0x3fe38e39u;
     std::vector<uint64_t> found;
-    for (uint64_t a = lo; a + 12 <= hi; a += 4) {
+    for (uint64_t a = lo + 12; a + 12 <= hi; a += 4) {
         const uint32_t* w = reinterpret_cast<const uint32_t*>(a);
-        if (w[0] != far_bits) continue;
-        if (w[1] == fov_bits && (w[2] == asp_bits)) found.push_back(a + 8);
+        if (w[0] != asp_bits) continue;
+        // Only patch true global GFD camera structs {near, far, fov, 16/9} — NEVER patch main+0x2327a8c
+        // ({1280, 720, 1920, 16/9}), which P5R's area-transition code (main+104e7d0) reads as its display struct.
+        const float near_z = bits_to_f32(w[-3]);
+        const float far_z = bits_to_f32(w[-2]);
+        const float fov_deg = bits_to_f32(w[-1]);
+        const bool is_cam = std::isfinite(near_z) && std::isfinite(far_z) && std::isfinite(fov_deg) &&
+                            near_z >= 0.05f && near_z <= 100.0f &&
+                            far_z >= 200.0f && far_z <= 10000000.0f && far_z > near_z * 10.0f &&
+                            fov_deg >= 1.0f && fov_deg <= 150.0f;
+        if (is_cam) found.push_back(a);
+    }
+    std::lock_guard lk(g_cam_lock);
+    for (uint64_t a : found)
+        if (std::find(g_cams.begin(), g_cams.end(), a) == g_cams.end() && g_cams.size() < 8192) g_cams.push_back(a);
+}
+
+void cam_scan() {
+    constexpr uint32_t far_bits = 0x447a0000u, fov_bits = 0x3f490fdbu, asp_bits = 0x3fe38e39u;
+    const uint64_t lo = (kHeapBase + 16) & ~7ull;
+    const uint64_t hi = (kHeapBase + heap_size() - 24) & ~7ull;
+    if (lo >= hi) return;
+    std::vector<uint64_t> found;
+    auto check_addr = [&](uint64_t a) {
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(a);
+        if ((w[-2] == far_bits && w[-1] == fov_bits) || is_p5r_gfd_cam(w)) found.push_back(a);
+    };
+    for (uint64_t a = lo; a < hi; a += 8) {
+        const uint64_t v = *reinterpret_cast<const uint64_t*>(a);
+        if (uint32_t(v) == asp_bits) check_addr(a);
+        if (uint32_t(v >> 32) == asp_bits) check_addr(a + 4);
     }
     std::lock_guard lk(g_cam_lock);
     for (uint64_t a : found)
@@ -155,30 +209,70 @@ void uw_cameras(uint64_t present) {
     if (!uw_on()) return;
     static const bool off = std::getenv("NX_UW_CAMERA") && std::getenv("NX_UW_CAMERA")[0] == '0';
     if (off) return;
+    static const bool bss_on = !(std::getenv("NX_UW_CAM_BSS") && std::getenv("NX_UW_CAM_BSS")[0] == '0');
+    static const bool heap_on = !(std::getenv("NX_UW_CAM_HEAP") && std::getenv("NX_UW_CAM_HEAP")[0] == '0');
     static std::once_flag once;
     std::call_once(once, [] {
+        if (bss_on) cam_scan_bss();
+        if (!heap_on) return;
         std::thread([] {
             plat::set_thread_name("uw-camscan");
+#if defined(__ANDROID__)
+            plat::pin_current_thread_to_little_cores("uw-camscan");
+#endif
+            plat::set_thread_priority(10);
+            int scans = 0;
             for (;;) {
                 uint64_t t0 = plat::monotonic_ns();
                 cam_scan();
-                static int logged = 0;
-                if (logged++ < 5) {
+                size_t count = 0;
+                {
                     std::lock_guard lk(g_cam_lock);
-                    log("nvn: ultrawide: camera scan %.0f ms, %zu cameras", double(plat::monotonic_ns() - t0) / 1e6, g_cams.size());
+                    count = g_cams.size();
                 }
-                plat::sleep_ns(2'000'000'000ll);
+                if (scans < 5) {
+                    log("nvn: ultrawide: camera scan %.0f ms, %zu cameras",
+                        double(plat::monotonic_ns() - t0) / 1e6, count);
+                }
+                scans++;
+                plat::sleep_ns((scans <= 3 || count == 0) ? 2'000'000'000ll : 5'000'000'000ll);
             }
         }).detach();
     });
-    const uint32_t asp_bits = 0x3fe38e39u;
+    constexpr uint32_t far_bits = 0x447a0000u, fov_bits = 0x3f490fdbu, asp_bits = 0x3fe38e39u;
     float wide = float(16.0 / 9.0) * uw_factor();
     uint32_t wide_bits;
     std::memcpy(&wide_bits, &wide, 4);
+    static std::set<uint64_t> logged;
     std::lock_guard lk(g_cam_lock);
-    for (uint64_t a : g_cams) {
+    for (auto it = g_cams.begin(); it != g_cams.end();) {
+        const uint64_t a = *it;
         auto* p = reinterpret_cast<volatile uint32_t*>(a);
-        if (*p == asp_bits) *p = wide_bits;
+        const uint32_t cur = *p;
+        if (cur == asp_bits) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(a);
+            const bool valid = (w[-2] == far_bits && w[-1] == fov_bits) || is_p5r_gfd_cam(w) ||
+                               (a < kHeapBase);
+            if (valid) {
+                if (logged.size() < 64 && logged.insert(a).second) {
+                    log("nvn: ultrawide: patch %s %llx (main+%llx) near=%g far=%g fov=%g w1=%x w2=%x w5=%x",
+                        a < kHeapBase ? "bss" : "heap", (unsigned long long)a,
+                        (unsigned long long)(a - kModuleBase), double(bits_to_f32(w[-3])),
+                        double(bits_to_f32(w[-2])), double(bits_to_f32(w[-1])), w[1], w[2], w[5]);
+                }
+                uint32_t expected = asp_bits;
+                __atomic_compare_exchange_n(reinterpret_cast<uint32_t*>(a), &expected, wide_bits, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+                ++it;
+            } else {
+                it = g_cams.erase(it);
+            }
+        } else if (cur == wide_bits) {
+            ++it;
+        } else {
+            // Freed/reused memory after an area transition: stop tracking it.
+            it = g_cams.erase(it);
+        }
     }
 }
 
@@ -186,10 +280,14 @@ bool g_uw_wide = false;
 
 void uw_span(int32_t& x, int32_t& w, uint32_t extent_w) {
     int64_t x0 = std::llround(double(x) * uw_factor());
-    int64_t ww = int64_t(uw_widen(uint32_t(std::max(0, w))));
-    if (std::llabs(int64_t(extent_w) - ww) <= 2 && x == 0) ww = extent_w;  // the whole target
-    if (x0 + ww > int64_t(extent_w)) ww = std::max<int64_t>(0, int64_t(extent_w) - x0);
-    x = int32_t(x0), w = int32_t(ww);
+    // Guard against INT32_MAX / huge scissors so uw_widen() never overflows signed int32_t when extent_w == UINT32_MAX.
+    int64_t ww = (w >= 0x3fffffff) ? int64_t(0x3fffffff) : int64_t(uw_widen(uint32_t(std::max(0, w))));
+    if (extent_w != UINT32_MAX) {
+        if (std::llabs(int64_t(extent_w) - ww) <= 2 && x == 0) ww = extent_w;  // the whole target
+        if (x0 + ww > int64_t(extent_w)) ww = std::max<int64_t>(0, int64_t(extent_w) - x0);
+    }
+    x = int32_t(std::clamp<int64_t>(x0, INT32_MIN, 0x3fffffff));
+    w = int32_t(std::clamp<int64_t>(ww, 0, 0x3fffffff));
 }
 
 namespace {
@@ -219,6 +317,15 @@ bool uw_vs_scaled(const ShaderInfo* vs) {
     return cache[vs] = scaled;
 }
 
+
+bool uw_stretch_ui() {
+    static const bool on = [] {
+        if (!uw_on()) return false;
+        const char* e = std::getenv("NX_UW_STRETCH_UI");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
 
 // ---- gl_Position.x * spec constant (modelled on patch_clip_z, nvn_spirv_clip.cpp) -----------------------------------
 
@@ -319,6 +426,139 @@ bool patch_x_scale(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) 
         out.insert(out.end(), w, w + n.len);
     }
     if (!returns) return false;
+    out[3] = bound;
+    return true;
+}
+
+namespace {
+std::mutex g_fc_lock;
+std::set<const ShaderInfo*> g_fc_fs;
+std::map<const ShaderInfo*, bool> g_fc_uses_cache;
+}  // namespace
+
+bool uw_fs_uses_fragcoord(const ShaderInfo* fs) {
+    static const bool off = std::getenv("NX_UW_FRAGCOORD") && std::getenv("NX_UW_FRAGCOORD")[0] == '0';
+    if (off || !fs || fs->stage != ShaderStage::Fragment) return false;
+    {
+        std::lock_guard lk(g_fc_lock);
+        if (auto it = g_fc_uses_cache.find(fs); it != g_fc_uses_cache.end()) return it->second;
+    }
+    constexpr uint32_t BuiltInFragCoord = 15;
+    bool uses = false;
+    const auto& in = fs->spirv;
+    for (size_t i = 5; i < in.size();) {
+        const uint32_t len = in[i] >> 16;
+        const uint32_t op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) break;
+        if (op == OpFunction) break;
+        if (op == OpDecorate && len >= 4 && in[i + 2] == DecorationBuiltIn && in[i + 3] == BuiltInFragCoord) {
+            uses = true;
+            break;
+        }
+        i += len;
+    }
+    std::lock_guard lk(g_fc_lock);
+    return g_fc_uses_cache[fs] = uses;
+}
+
+void uw_mark_fs_fragcoord(const ShaderInfo* fs) {
+    if (!fs) return;
+    std::lock_guard lk(g_fc_lock);
+    g_fc_fs.insert(fs);
+}
+
+bool uw_fs_has_fragcoord(const ShaderInfo* fs) {
+    if (!fs) return false;
+    std::lock_guard lk(g_fc_lock);
+    return g_fc_fs.count(fs) != 0;
+}
+
+// ---- gl_FragCoord.x * spec constant 0 (fixes 16:9 pixel-width screen-space UVs on widened targets) -----------------
+bool patch_frag_coord_x(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    static const bool off = std::getenv("NX_UW_FRAGCOORD") && std::getenv("NX_UW_FRAGCOORD")[0] == '0';
+    if (off || in.size() < 5) return false;
+    constexpr uint32_t OpInBoundsAccessChain = 66, BuiltInFragCoord = 15, StorageInput = 1;
+    struct Inst { size_t at; uint32_t op, len; };
+    std::vector<Inst> insts;
+    insts.reserve(in.size() / 4);
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t bound = in[3], f32 = 0, v4f = 0, fc_var = 0;
+    std::set<uint32_t> int_types, zero_consts, ptr_input_v4f;
+    size_t first_function = in.size(), first_type = in.size();
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (first_type == in.size() && !is_header_op(n.op)) first_type = n.at;
+        if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationBuiltIn && w[3] == BuiltInFragCoord)
+            fc_var = w[1];
+        else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) f32 = w[1];
+        else if (n.op == OpTypeInt && n.len == 4 && w[2] == 32) int_types.insert(w[1]);
+        else if (n.op == OpTypeVector && n.len == 4 && f32 && w[2] == f32 && w[3] == 4) v4f = w[1];
+        else if (n.op == OpTypePointer && n.len == 4 && w[2] == StorageInput && v4f && w[3] == v4f)
+            ptr_input_v4f.insert(w[1]);
+        else if (n.op == OpConstant && n.len == 4 && int_types.count(w[1]) && w[3] == 0)
+            zero_consts.insert(w[2]);
+        else if (n.op == OpFunction && first_function == in.size())
+            first_function = n.at;
+    }
+    if (!fc_var || !f32 || !v4f || first_type == in.size() || first_function == in.size()) return false;
+    bool var_ok = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpVariable && n.len >= 4 && w[2] == fc_var && w[3] == StorageInput && ptr_input_v4f.count(w[1])) {
+            var_ok = true;
+            break;
+        }
+    }
+    if (!var_ok) return false;
+    uint32_t spec = bound++;
+    std::set<uint32_t> fc_x_ptrs;
+    int patched_loads = 0;
+    out.assign(in.begin(), in.begin() + 5);
+    out.reserve(in.size() + 64);
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.at == first_type)
+            out.insert(out.end(), {(4u << 16) | OpDecorate, spec, DecorationSpecId, 0u});
+        if (n.at == first_function)
+            out.insert(out.end(), {(4u << 16) | OpSpecConstant, f32, spec, 0x3f800000u});
+        if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len == 5 &&
+            w[3] == fc_var && zero_consts.count(w[4])) {
+            fc_x_ptrs.insert(w[2]);
+            out.insert(out.end(), w, w + n.len);
+            continue;
+        }
+        if (n.op == OpLoad && n.len >= 4 && w[1] == v4f && w[3] == fc_var) {
+            const uint32_t res = w[2];
+            const uint32_t raw = bound++, x = bound++, m = bound++;
+            out.push_back(w[0]);
+            out.push_back(w[1]);
+            out.push_back(raw);
+            out.insert(out.end(), w + 3, w + n.len);
+            out.insert(out.end(), {(5u << 16) | OpCompositeExtract, f32, x, raw, 0});
+            out.insert(out.end(), {(5u << 16) | OpFMul, f32, m, x, spec});
+            out.insert(out.end(), {(6u << 16) | OpCompositeInsert, v4f, res, m, raw, 0});
+            patched_loads++;
+            continue;
+        }
+        if (n.op == OpLoad && n.len >= 4 && w[1] == f32 && fc_x_ptrs.count(w[3])) {
+            const uint32_t res = w[2];
+            const uint32_t raw = bound++;
+            out.push_back(w[0]);
+            out.push_back(w[1]);
+            out.push_back(raw);
+            out.insert(out.end(), w + 3, w + n.len);
+            out.insert(out.end(), {(5u << 16) | OpFMul, f32, res, raw, spec});
+            patched_loads++;
+            continue;
+        }
+        out.insert(out.end(), w, w + n.len);
+    }
+    if (!patched_loads) return false;
     out[3] = bound;
     return true;
 }
