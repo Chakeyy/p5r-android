@@ -319,9 +319,9 @@ public class Launcher extends Activity {
                 new String[] {"Automatic (device language)", "English", "Español", "Français", "Deutsch", "Italiano",
                         "日本語", "한국어", "简体中文", "繁體中文"}, 0));
         options.add(new Option("RESOLUTION", "Resolución", "Resolution",
-                new String[] {"360p", "480p", "720p", "1080p"},
-                new String[] {"360p", "480p", "720p", "1080p"},
-                new String[] {"360p", "480p", "720p", "1080p"}, 2));
+                new String[] {"360p", "480p", "540p", "720p", "1080p"},
+                new String[] {"360p", "480p", "540p", "720p", "1080p"},
+                new String[] {"360p", "480p", "540p", "720p", "1080p"}, 3));
         options.add(new Option("NX_STRETCH", "Pantalla completa (estirar)", "Fullscreen (stretch)",
                 new String[] {"0", "1"},
                 new String[] {"Desactivada", "Activada"},
@@ -363,6 +363,14 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"Activado (normal)", "Desactivado (más FPS)"},
                 new String[] {"Enabled (normal)", "Disabled (more FPS)"}, 0));
+        options.add(new Option("NX_REPLAY_THREAD", "Hilo de replay asíncrono", "Async replay thread",
+                new String[] {"0", "1"},
+                new String[] {"Desactivado", "Activado (más FPS)"},
+                new String[] {"Off", "On (more FPS)"}, 0));
+        options.add(new Option("NX_ENABLE_LOG", "Registro de depuración (nx.log)", "Debug logging (nx.log)",
+                new String[] {"0", "1"},
+                new String[] {"Desactivado (más FPS)", "Activado"},
+                new String[] {"Off (more FPS)", "On"}, 0));
         options.add(new Option("NX_GAMEPAD_LAYOUT", "Botones del mando físico", "Physical gamepad buttons",
                 new String[] {"0", "1"},
                 new String[] {"Nintendo (A dcha, B abajo)", "Xbox / PC (A abajo, B dcha)"},
@@ -660,6 +668,7 @@ public class Launcher extends Activity {
                     String r = config.get("resolution");
                     if (r != null && r.contains("360")) v = "360p";
                     else if (r != null && r.contains("480")) v = "480p";
+                    else if (r != null && r.contains("540")) v = "540p";
                     else v = "720p";
                 }
             }
@@ -883,6 +892,11 @@ public class Launcher extends Activity {
             config.put("resolution", "480p");
             config.put("NX_RENDER_RES", "480p");
             config.put("NX_RES", "480p");
+        } else if ("540p".equals(res)) {
+            config.put("NX_HANDHELD", "1");
+            config.put("resolution", "540p");
+            config.put("NX_RENDER_RES", "540p");
+            config.put("NX_RES", "540p");
         } else if ("1080p".equals(res)) {
             config.put("NX_HANDHELD", "0");
             config.put("resolution", "1080p");

@@ -528,6 +528,7 @@ void cull_job_hook(CPU& c) {
                 const uint64_t node = ld<uint64_t>(mesh + 8);
                 const uint64_t local_bounds = mesh + 0x90;
                 if (!node || !local_bounds) continue;
+                g_cull_eval.fetch_add(1, std::memory_order_relaxed);
 
                 MeshBoundsSlot& slot = tl_bounds_cache[((mesh >> 5) ^ (mesh >> 17)) & 4095];
                 const uint32_t shift = (slot.mesh == mesh && slot.node == node && slot.static_streak >= 2) ? 9u : 5u;
@@ -579,8 +580,6 @@ void cull_job_hook(CPU& c) {
                 // Protect planar structural geometry (walls, floors, ceilings, road slabs) and massive shells
                 const float struct_limit = (near_dist < 18.0f) ? 8.0f : (near_dist < 30.0f ? 14.0f : 18.0f);
                 if (structural || radius >= struct_limit) continue;
-
-                g_cull_eval.fetch_add(1, std::memory_order_relaxed);
 
                 const float ratio = radius / view_dist;
                 bool cull = false;
@@ -739,12 +738,12 @@ void game::after_init() {
         log("p5r: nnMain or the frame interval setter not found: the game's own 30 fps");
     }
 }
-static constexpr const char* kPerfBuildTag = "universal-nvn-opt";
+static constexpr const char* kPerfBuildTag = "renderopt-r132";
 
 void game::renderer_start() {
     static std::atomic<bool> started{false};
     if (started.exchange(true)) return;
-    log("p5r perf build: %s (65K linear-probing dedup_upload, flat g_seen_slots + 64KB page churn filter, idle condition_variable movie pump)",
+    log("p5r perf build: %s (cached NVN state decoding, recorded bind dedup, pooled non-rendered GpuImages, fast-core submit queues)",
         kPerfBuildTag);
 #if defined(__ANDROID__)
     // Universal Android defaults:

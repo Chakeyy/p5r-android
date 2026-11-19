@@ -45,6 +45,10 @@
 #include "platform_android.h"
 #include "touch_layout.h"
 
+namespace nx::nvn {
+void debug_request_capture();
+}  // namespace nx::nvn
+
 // Android input: game controllers and touch (split from platform_android.cpp).
 namespace nx::plat {
 
@@ -56,7 +60,9 @@ namespace nx::plat {
 
 namespace {
 std::mutex g_in;
-PadState g_pad_buttons;  // controller state
+PadState g_pad_buttons;      // controller stick state
+uint64_t g_key_buttons = 0;  // digital controller/keyboard button state (KeyEvent)
+uint64_t g_axis_buttons = 0; // analog hat/trigger button state (MotionEvent)
 enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick };
 struct Touch {
     int32_t id;
@@ -190,9 +196,9 @@ int32_t on_input(android_app*, AInputEvent* e) {
         g_gamepad = true;
         note_controller(AInputEvent_getDeviceId(e));
         if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN)
-            g_pad_buttons.buttons |= b;
+            g_key_buttons |= b;
         else if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP)
-            g_pad_buttons.buttons &= ~b;
+            g_key_buttons &= ~b;
         return 1;
     }
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
@@ -224,23 +230,45 @@ int32_t on_input(android_app*, AInputEvent* e) {
         g_pad_buttons.ry = ry;
         float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0);
         float hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
-        g_pad_buttons.buttons &= ~(kLeft | kRight | kUp | kDown | kZL | kZR);
-        if (hx < -0.5f) g_pad_buttons.buttons |= kLeft;
-        if (hx > 0.5f) g_pad_buttons.buttons |= kRight;
-        if (hy < -0.5f) g_pad_buttons.buttons |= kUp;
-        if (hy > 0.5f) g_pad_buttons.buttons |= kDown;
-        if (AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0) > 0.4f ||
-            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0) > 0.4f)
-            g_pad_buttons.buttons |= kZL;
-        if (AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0) > 0.4f ||
-            AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0) > 0.4f)
-            g_pad_buttons.buttons |= kZR;
+        uint64_t axis_buttons = 0;
+        if (hx < -0.5f) axis_buttons |= kLeft;
+        if (hx > 0.5f) axis_buttons |= kRight;
+        if (hy < -0.5f) axis_buttons |= kUp;
+        if (hy > 0.5f) axis_buttons |= kDown;
+        // Hysteresis prevents analog trigger chatter near the threshold, and keeping axis buttons separate from
+        // g_key_buttons prevents stick MotionEvents from clearing digital KeyEvent L2/R2/D-pad presses (Third Eye flicker).
+        constexpr float kTrigPress = 0.35f;
+        constexpr float kTrigRelease = 0.20f;
+        const float l_trig = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0),
+                                      AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0));
+        const float r_trig = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0),
+                                      AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0));
+        if (l_trig > ((g_axis_buttons & kZL) ? kTrigRelease : kTrigPress)) axis_buttons |= kZL;
+        if (r_trig > ((g_axis_buttons & kZR) ? kTrigRelease : kTrigPress)) axis_buttons |= kZR;
+        g_axis_buttons = axis_buttons;
         return 1;
     }
     if ((src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return 0;
-    if (!touch_enabled()) return 0;  // NX_TOUCH_SHOW=0
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
+    // 3-finger tap anywhere on screen (only when Debug logging / NX_ENABLE_LOG=1 is enabled):
+    // arms a 1-frame draw trace (trace_draws) + frame dump (dump_frames) with a 2-second debounce.
+    if (kind == AMOTION_EVENT_ACTION_POINTER_DOWN && AMotionEvent_getPointerCount(e) == 3) {
+        static const bool log_on = [] {
+            const char* en = std::getenv("NX_ENABLE_LOG");
+            return !en || (en[0] != '0' && std::strcmp(en, "false") != 0);
+        }();
+        static uint64_t s_last_hotkey_ns = 0;
+        const uint64_t now_hk = monotonic_ns();
+        if (log_on && now_hk >= s_last_hotkey_ns + 2'000'000'000ull) {
+            s_last_hotkey_ns = now_hk;
+            nx::nvn::debug_request_capture();
+            nx::log("debug hotkey (3-finger tap): armed trace_draws + dump_hud + dump_frames");
+            show_toast("Debug trace captured");
+        }
+        return 1;
+    }
+    if (!touch_enabled()) return 0;  // NX_TOUCH_SHOW=0
     size_t index = size_t((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
     const uint64_t now = monotonic_ns();
     g_last_touch_ns = now;
@@ -312,7 +340,7 @@ bool headless() {  // NX_HEADLESS (platform.h)
 
 void read_pad(PadState& p) {
     std::lock_guard lk(g_in);
-    p.buttons |= g_pad_buttons.buttons;
+    p.buttons |= g_key_buttons | g_axis_buttons;
     if (g_pad_buttons.lx || g_pad_buttons.ly) {
         p.lx = g_pad_buttons.lx;
         p.ly = g_pad_buttons.ly;
