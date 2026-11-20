@@ -130,6 +130,7 @@ public class Launcher extends Activity {
     private View wpHalftoneRow;
     private P5Views.SegmentedControl wpHalftoneSeg;
     private P5Views.SegmentedControl sfxSeg;
+    private P5Views.SegmentedControl hapticsSeg;
 
     private Bitmap currentWallpaperBmp;
     private boolean hasPausedOnce = false;
@@ -377,6 +378,15 @@ public class Launcher extends Activity {
         P5Feedback.setSfxEnabled(enabled);
     }
 
+    boolean launcherHapticsEnabled() {
+        return prefs().getBoolean("launcher_haptics", true);
+    }
+
+    void setLauncherHapticsEnabled(boolean enabled) {
+        prefs().edit().putBoolean("launcher_haptics", enabled).apply();
+        P5Feedback.setHapticsEnabled(enabled);
+    }
+
     void loadWallpaper() {
         if (bgView != null) {
             bgView.setWallpaperDim(wallpaperDim());
@@ -478,6 +488,9 @@ public class Launcher extends Activity {
         if (sfxSeg != null) {
             sfxSeg.setSelectedIndex(launcherSfxEnabled() ? 1 : 0);
         }
+        if (hapticsSeg != null) {
+            hapticsSeg.setSelectedIndex(launcherHapticsEnabled() ? 1 : 0);
+        }
     }
 
     // ---- data validation ----
@@ -526,6 +539,7 @@ public class Launcher extends Activity {
         hideSystemBars();
         P5Feedback.init(this);
         P5Feedback.setSfxEnabled(launcherSfxEnabled());
+        P5Feedback.setHapticsEnabled(launcherHapticsEnabled());
         initOptions();
         boolean playIntro = (state == null);
         buildUi(playIntro);
@@ -614,7 +628,7 @@ public class Launcher extends Activity {
     }
 
     private void initOptions() {
-        // DISPLAY (Resolution & Scaling -> Widescreen & Framing -> Language)
+        // DISPLAY (Resolution & Scaling -> Image Enhancement -> Widescreen & Framing -> Language)
         options.add(new Option(TAB_DISPLAY, "RESOLUTION",
                 "Resolución 3D", "3D Resolution",
                 "Escala de renderizado 3D (la interfaz se mantiene nítida)",
@@ -629,13 +643,34 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"720P", "1080P"},
                 new String[] {"720P", "1080P"}, 0, false));
-        options.add(new Option(TAB_DISPLAY, "NX_FSR",
-                "Superresolución (FSR 1.0)", "Super Resolution (FSR 1.0)",
-                "Reescalado y nitidez en la salida final (coste extra en GPU)",
-                "Upscaling and sharpening pass on output (adds GPU cost)",
+        options.add(new Option(TAB_DISPLAY, "SHARPEN_MODE",
+                "Nitidez y reescalado", "Sharpening & Upscaling",
+                "CAS es ligero y sin halos; FSR 1.0 reescala a resolución nativa",
+                "CAS is fast & ring-free; FSR 1.0 upscales to native display",
+                new String[] {"off", "cas", "fsr"},
+                new String[] {"NO", "CAS", "FSR 1.0"},
+                new String[] {"OFF", "CAS", "FSR 1.0"}, 0, false));
+        options.add(new Option(TAB_DISPLAY, "SHARPEN_STRENGTH",
+                "Intensidad de nitidez", "Sharpening Strength",
+                "Ajusta la fuerza de CAS o FSR 1.0 cuando está activo",
+                "Tunes CAS or FSR 1.0 sharpening intensity when enabled",
+                new String[] {"subtle", "med", "strong"},
+                new String[] {"SUAVE", "MEDIO", "FUERTE"},
+                new String[] {"SUBTLE", "MED", "STRONG"}, 1, false));
+        options.add(new Option(TAB_DISPLAY, "NX_FXAA",
+                "Suavizado de bordes (FXAA)", "Anti-Aliasing (FXAA)",
+                "Suaviza los dientes de sierra 3D con bajo coste en GPU",
+                "Smooths 3D stair-stepping jaggies with low GPU overhead",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_DISPLAY, "NX_COLOR_PROFILE",
+                "Perfil de color", "Color Profile",
+                "Realza vibrancia y contraste sin coste de rendimiento",
+                "Zero-cost vibrance and contrast punch in the present pass",
+                new String[] {"0", "1", "2"},
+                new String[] {"NORMAL", "VÍVIDO", "P5 POP"},
+                new String[] {"DEFAULT", "VIVID", "P5 POP"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_ULTRAWIDE",
                 "Pantalla ancha real (Hor+)", "True Widescreen (Hor+)",
                 "Amplía el campo de visión horizontal en pantallas 20:9 / 21:9",
@@ -684,11 +719,18 @@ public class Launcher extends Activity {
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "GRAPHICS",
                 "Calidad de texturas", "Texture Quality",
-                "Ajusta el sesgo de mipmaps (Bajo reduce uso de memoria)",
-                "Controls texture mipmap LOD bias (Low saves bandwidth)",
-                new String[] {"low", "medium", "high"},
-                new String[] {"BAJO", "MEDIO", "ALTO"},
-                new String[] {"LOW", "MED", "HIGH"}, 0, false));
+                "Sesgo de mipmaps (Nítido usa -0.5 para mayor detalle)",
+                "Texture mipmap LOD bias (Sharp uses -0.5 for crisper detail)",
+                new String[] {"low", "medium", "high", "sharp"},
+                new String[] {"BAJO", "MEDIO", "ALTO", "NÍTIDO"},
+                new String[] {"LOW", "MED", "HIGH", "SHARP"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_MAX_ANISO",
+                "Filtro anisotrópico", "Anisotropic Filtering",
+                "Claridad en suelos y calles en ángulo (4X es casi gratis en Mali)",
+                "Sharpens angled floors, streets & walls (4X is nearly free)",
+                new String[] {"auto", "2", "4", "8", "16"},
+                new String[] {"AUTO", "2X", "4X", "8X", "16X"},
+                new String[] {"AUTO", "2X", "4X", "8X", "16X"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_SHADOWS",
                 "Sombras dinámicas", "Dynamic Shadows",
                 "Desactivarlas ahorra ~9% de GPU en escenas 3D",
@@ -948,7 +990,7 @@ public class Launcher extends Activity {
         specView = addSpecBadge(specBar, "VIEW", "16:9", false, TAB_DISPLAY);
         specFps = addSpecBadge(specBar, "FPS", "30", false, TAB_PERFORMANCE);
         specGfx = addSpecBadge(specBar, "GFX", "LOW", false, TAB_PERFORMANCE);
-        specExtra = addSpecBadge(specBar, "FSR", "OFF", false, TAB_DISPLAY);
+        specExtra = addSpecBadge(specBar, "ENH", "OFF", false, TAB_DISPLAY);
         panel.addView(specBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1044,6 +1086,8 @@ public class Launcher extends Activity {
             if (tab == TAB_DISPLAY) {
                 if ("RESOLUTION".equals(o.key)) {
                     addGroupHeader(list, t("RESOLUCIÓN Y ESCALADO", "RESOLUTION & SCALING"), false);
+                } else if ("NX_FXAA".equals(o.key)) {
+                    addGroupHeader(list, t("MEJORA DE IMAGEN", "IMAGE ENHANCEMENT"), true);
                 } else if ("NX_ULTRAWIDE".equals(o.key)) {
                     addGroupHeader(list, t("PANTALLA ANCHA Y ENCUADRE", "WIDESCREEN & FRAMING"), true);
                 } else if ("language".equals(o.key)) {
@@ -1354,6 +1398,37 @@ public class Launcher extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         sfxLp.bottomMargin = dp(6);
         list.addView(sfxRow, sfxLp);
+
+        // Launcher Haptics toggle
+        P5Views.AngledRowLayout hapRow = new P5Views.AngledRowLayout(this);
+        LinearLayout hapTextCol = new LinearLayout(this);
+        hapTextCol.setOrientation(LinearLayout.VERTICAL);
+        hapTextCol.setPadding(dp(4), 0, dp(10), 0);
+        TextView hapTitle = new TextView(this);
+        hapTitle.setText(t("Vibración del lanzador", "Launcher Haptics"));
+        hapTitle.setTypeface(P5Theme.condensedBold());
+        hapTitle.setTextSize(15.5f);
+        hapTitle.setTextColor(P5Theme.PAPER_WHITE);
+        hapTextCol.addView(hapTitle);
+        TextView hapDesc = new TextView(this);
+        hapDesc.setText(t("Respuesta táctil al pulsar pestañas y botones",
+                "Tactile vibration feedback on tabs, toggles, and PLAY"));
+        hapDesc.setTypeface(P5Theme.bodyRegular());
+        hapDesc.setTextSize(11.5f);
+        hapDesc.setTextColor(P5Theme.MUTED_TEXT);
+        hapTextCol.addView(hapDesc);
+        hapRow.addView(hapTextCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        String[] hapLabels = new String[] { t("NO", "OFF"), t("SÍ", "ON") };
+        hapticsSeg = new P5Views.SegmentedControl(this, hapLabels, launcherHapticsEnabled() ? 1 : 0, true,
+                new P5Views.SegmentedControl.OnPickListener() {
+                    @Override
+                    public void onPick(int index) { setLauncherHapticsEnabled(index == 1); }
+                });
+        hapRow.addView(hapticsSeg, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
+        LinearLayout.LayoutParams hapLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hapLp.bottomMargin = dp(6);
+        list.addView(hapRow, hapLp);
 
         addActionRow(list,
                 t("Acceso directo con icono propio", "Custom Home Shortcut Icon"),
@@ -1666,6 +1741,14 @@ public class Launcher extends Activity {
                     else v = "720p";
                 }
             }
+            if ("SHARPEN_MODE".equals(o.key) && v == null) {
+                if ("1".equals(config.get("NX_FSR"))) v = "fsr";
+                else if ("1".equals(config.get("NX_CAS"))) v = "cas";
+                else v = "off";
+            }
+            if ("NX_MAX_ANISO".equals(o.key) && v == null) {
+                v = "auto";
+            }
             for (int k = 0; v != null && k < o.values.length; k++) {
                 if (o.values[k].equals(v)) o.pick = k;
             }
@@ -1685,6 +1768,8 @@ public class Launcher extends Activity {
         if (uwOn && stretchOpt != null) stretchOpt.pick = 0;
         Option touchShow = findOption("NX_TOUCH_SHOW");
         boolean touchOn = touchShow == null || "1".equals(touchShow.values[touchShow.pick]);
+        Option sharpModeOpt = findOption("SHARPEN_MODE");
+        boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
 
         for (Option o : options) {
             if (o.segView != null) o.segView.setSelectedIndex(o.pick);
@@ -1692,6 +1777,7 @@ public class Launcher extends Activity {
 
             boolean enabled = true;
             if ("NX_MALI_LOW_SHADOWS".equals(o.key)) enabled = shadowsOn;
+            else if ("SHARPEN_STRENGTH".equals(o.key)) enabled = sharpenOn;
             else if ("NX_UW_STRETCH_UI".equals(o.key)) enabled = uwOn;
             else if ("NX_STRETCH".equals(o.key)) enabled = !uwOn;
             else if ("NX_TOUCH_HIDE".equals(o.key)
@@ -1713,7 +1799,8 @@ public class Launcher extends Activity {
         Option resOpt = findOption("RESOLUTION");
         Option fpsOpt = findOption("NX_FPS_CAP");
         Option gfxOpt = findOption("GRAPHICS");
-        Option fsrOpt = findOption("NX_FSR");
+        Option sharpOpt = findOption("SHARPEN_MODE");
+        Option fxaaOpt = findOption("NX_FXAA");
 
         if (specRes != null && resOpt != null) {
             specRes.setValue(resOpt.values[resOpt.pick].toUpperCase(Locale.ROOT), true);
@@ -1728,9 +1815,16 @@ public class Launcher extends Activity {
         if (specGfx != null && gfxOpt != null) {
             specGfx.setValue(gfxOpt.values[gfxOpt.pick].toUpperCase(Locale.ROOT), false);
         }
-        if (specExtra != null && fsrOpt != null) {
-            boolean fsrOn = "1".equals(fsrOpt.values[fsrOpt.pick]);
-            specExtra.setValue(fsrOn ? "ON" : "OFF", false);
+        if (specExtra != null) {
+            String sm = (sharpOpt != null) ? sharpOpt.values[sharpOpt.pick] : "off";
+            boolean fxaaOn = fxaaOpt != null && "1".equals(fxaaOpt.values[fxaaOpt.pick]);
+            String enhVal;
+            if ("fsr".equals(sm)) enhVal = "FSR";
+            else if ("cas".equals(sm) && fxaaOn) enhVal = "CAS+AA";
+            else if ("cas".equals(sm)) enhVal = "CAS";
+            else if (fxaaOn) enhVal = "FXAA";
+            else enhVal = "OFF";
+            specExtra.setValue(enhVal, !"OFF".equals(enhVal));
         }
     }
 
@@ -2012,10 +2106,26 @@ public class Launcher extends Activity {
             config.put("NX_RES", "720p");
         }
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS"}) config.remove(k);
+        if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
+        final String sharpMode = config.get("SHARPEN_MODE");
+        config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
+        config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
+        final String sharpStr = config.get("SHARPEN_STRENGTH");
+        if ("subtle".equals(sharpStr)) {
+            config.put("NX_CAS_STRENGTH", "0.42");
+            config.put("NX_FSR_SHARP", "0.60");
+        } else if ("strong".equals(sharpStr)) {
+            config.put("NX_CAS_STRENGTH", "1.00");
+            config.put("NX_FSR_SHARP", "0.00");
+        } else {
+            config.put("NX_CAS_STRENGTH", "0.72");
+            config.put("NX_FSR_SHARP", "0.25");
+        }
         if ("1".equals(config.get("NX_ULTRAWIDE"))) config.put("NX_STRETCH", "0");
         final String preset = config.get("GRAPHICS");
         if ("low".equals(preset)) config.put("NX_LOD_BIAS", "1");
         else if ("medium".equals(preset)) config.put("NX_LOD_BIAS", "0.5");
+        else if ("sharp".equals(preset)) config.put("NX_LOD_BIAS", "-0.5");
         writeConfig(new File(dataDir(), "config.txt"), config);
     }
 
