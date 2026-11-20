@@ -16,6 +16,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
@@ -23,7 +25,9 @@ import android.system.Os;
 import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.InputDevice;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -101,7 +105,36 @@ public class Launcher extends Activity {
     private final P5Views.NavTabView[] navTabs = new P5Views.NavTabView[TAB_COUNT];
     private final View[] tabPanels = new View[TAB_COUNT];
     private final LinearLayout[] tabLists = new LinearLayout[TAB_COUNT];
+    private final ScrollView[] tabScrolls = new ScrollView[TAB_COUNT];
+    private final P5Views.SubTabBar[] subTabBars = new P5Views.SubTabBar[TAB_COUNT];
+    private final int[] activeSubTab = new int[TAB_COUNT];
+    private final int[] subTabCount = new int[TAB_COUNT];
+    private final Map<View, Integer> rowSubTabs = new java.util.HashMap<>();
     private int activeTab = TAB_PLAY;
+
+    // Physical controller navigation state
+    private P5Views.ControllerHintBar controllerHintBar;
+    private boolean controllerMode = false;
+    private int focusedRowIdx = 0;
+    private int focusedBtnIdx = 0;
+    private int stickDirY = 0;
+    private int stickDirX = 0;
+    private boolean ltDown = false;
+    private boolean rtDown = false;
+    private long lastTriggerMs = 0L;
+    private final Handler stickRepeatHandler = new Handler(Looper.getMainLooper());
+    private final Runnable stickRepeatTask = new Runnable() {
+        @Override
+        public void run() {
+            if (stickDirY != 0) {
+                onControllerVertical(stickDirY);
+                stickRepeatHandler.postDelayed(this, 125L);
+            } else if (stickDirX != 0) {
+                onControllerHorizontal(stickDirX);
+                stickRepeatHandler.postDelayed(this, 145L);
+            }
+        }
+    };
 
     // Hybrid PLAY buttons: heroPlay shown on TAB_PLAY, pinnedPlay shown on Settings tabs
     private P5Views.SlashButton heroPlay;
@@ -587,6 +620,9 @@ public class Launcher extends Activity {
         super.onPause();
         hasPausedOnce = true;
         if (bgView != null) bgView.setHostResumed(false);
+        stickDirX = 0;
+        stickDirY = 0;
+        stickRepeatHandler.removeCallbacks(stickRepeatTask);
     }
 
     @Override
@@ -717,6 +753,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ASYNC_PIPELINES",
+                "Compilación de shaders", "Shader Compilation",
+                "Asíncrono evita tirones; Síncrono evita texturas blancas al entrar a zonas nuevas",
+                "Async avoids hitches (surfaces pop in); Sync compiles on load (no white pop-in)",
+                new String[] {"2", "0"},
+                new String[] {"ASÍNCRONO", "SÍNCRONO"},
+                new String[] {"ASYNC", "SYNC"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "GRAPHICS",
                 "Calidad de texturas", "Texture Quality",
                 "Sesgo de mipmaps (Nítido usa -0.5 para mayor detalle)",
@@ -869,13 +912,27 @@ public class Launcher extends Activity {
         foregroundRoot.addView(leftRail, new LinearLayout.LayoutParams(
                 dp(236), LinearLayout.LayoutParams.MATCH_PARENT));
 
-        // RIGHT DYNAMIC STAGE
+        // RIGHT DYNAMIC STAGE + ADAPTIVE CONTROLLER HINT BAR
+        LinearLayout rightCol = new LinearLayout(this);
+        rightCol.setOrientation(LinearLayout.VERTICAL);
+        rightCol.setClipChildren(false);
+        rightCol.setClipToPadding(false);
+        rightCol.setPadding(dp(34), dp(14), dp(22), dp(10));
+        foregroundRoot.addView(rightCol, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+
         FrameLayout rightStage = new FrameLayout(this);
         rightStage.setClipChildren(false);
         rightStage.setClipToPadding(false);
-        rightStage.setPadding(dp(34), dp(14), dp(22), dp(14));
-        foregroundRoot.addView(rightStage, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+        rightCol.addView(rightStage, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        controllerHintBar = new P5Views.ControllerHintBar(this);
+        controllerHintBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams hbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(26));
+        hbLp.topMargin = dp(4);
+        rightCol.addView(controllerHintBar, hbLp);
 
         tabPanels[TAB_PLAY] = buildPlayPanel();
         tabPanels[TAB_DISPLAY] = buildSettingsPanel(TAB_DISPLAY, t("PANTALLA", "DISPLAY"), "");
@@ -986,11 +1043,11 @@ public class Launcher extends Activity {
         specBar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         specBar.setClipChildren(false);
 
-        specRes = addSpecBadge(specBar, "RES", "540P", true, TAB_DISPLAY);
-        specView = addSpecBadge(specBar, "VIEW", "16:9", false, TAB_DISPLAY);
-        specFps = addSpecBadge(specBar, "FPS", "30", false, TAB_PERFORMANCE);
-        specGfx = addSpecBadge(specBar, "GFX", "LOW", false, TAB_PERFORMANCE);
-        specExtra = addSpecBadge(specBar, "ENH", "OFF", false, TAB_DISPLAY);
+        specRes = addSpecBadge(specBar, "RES", "540P", true, TAB_DISPLAY, 0);
+        specView = addSpecBadge(specBar, "VIEW", "16:9", false, TAB_DISPLAY, 2);
+        specFps = addSpecBadge(specBar, "FPS", "30", false, TAB_PERFORMANCE, 0);
+        specGfx = addSpecBadge(specBar, "GFX", "LOW", false, TAB_PERFORMANCE, 1);
+        specExtra = addSpecBadge(specBar, "ENH", "OFF", false, TAB_DISPLAY, 1);
         panel.addView(specBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1041,11 +1098,12 @@ public class Launcher extends Activity {
         return panel;
     }
 
-    private P5Views.SpecBadge addSpecBadge(LinearLayout bar, String key, String val, boolean accent, final int targetTab) {
+    private P5Views.SpecBadge addSpecBadge(LinearLayout bar, String key, String val, boolean accent,
+                                           final int targetTab, final int targetSubTab) {
         P5Views.SpecBadge b = new P5Views.SpecBadge(this, key, val, accent);
         b.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { selectTab(targetTab, true); }
+            public void onClick(View v) { selectTab(targetTab, targetSubTab, true); }
         });
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, dp(28));
@@ -1063,15 +1121,49 @@ public class Launcher extends Activity {
         parent.addView(gh, lp);
     }
 
+    private void addHeaderWithSubTabs(LinearLayout col, final int tab, String title, String[] subLabels) {
+        FrameLayout headerRow = new FrameLayout(this);
+        headerRow.setClipChildren(false);
+        headerRow.setClipToPadding(false);
+
+        P5Views.SectionHeaderView hdr = new P5Views.SectionHeaderView(this, title, "");
+        headerRow.addView(hdr, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(44)));
+
+        P5Views.SubTabBar bar = new P5Views.SubTabBar(this, subLabels, 0, new P5Views.SubTabBar.OnSubTabListener() {
+            @Override
+            public void onPick(int index) {
+                selectSubTab(tab, index, true);
+            }
+        });
+        subTabBars[tab] = bar;
+        subTabCount[tab] = subLabels.length;
+        activeSubTab[tab] = 0;
+        FrameLayout.LayoutParams bLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, dp(32), Gravity.END | Gravity.CENTER_VERTICAL);
+        bLp.bottomMargin = dp(2);
+        headerRow.addView(bar, bLp);
+
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        hLp.bottomMargin = dp(6);
+        col.addView(headerRow, hLp);
+    }
+
+    private void tagSubTabFrom(LinearLayout list, int startIndex, int subIdx) {
+        for (int i = startIndex; i < list.getChildCount(); i++) {
+            rowSubTabs.put(list.getChildAt(i), subIdx);
+        }
+    }
+
     private View buildSettingsPanel(int tab, String title, String subtitle) {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
 
-        P5Views.SectionHeaderView hdr = new P5Views.SectionHeaderView(this, title, subtitle);
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
-        hLp.bottomMargin = dp(6);
-        col.addView(hdr, hLp);
+        String[] subLabels = (tab == TAB_DISPLAY)
+                ? new String[] {t("ESCALADO", "SCALING"), t("MEJORA", "ENHANCE"), t("ENCUADRE", "FRAMING")}
+                : new String[] {t("MOTOR", "ENGINE"), t("CALIDAD", "QUALITY"), t("REGISTROS", "LOGS")};
+        addHeaderWithSubTabs(col, tab, title, subLabels);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1081,33 +1173,28 @@ public class Launcher extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(4), 0, dp(16));
 
+        int curSub = 0;
         for (Option o : options) {
             if (o.tab != tab) continue;
             if (tab == TAB_DISPLAY) {
-                if ("RESOLUTION".equals(o.key)) {
-                    addGroupHeader(list, t("RESOLUCIÓN Y ESCALADO", "RESOLUTION & SCALING"), false);
-                } else if ("NX_FXAA".equals(o.key)) {
-                    addGroupHeader(list, t("MEJORA DE IMAGEN", "IMAGE ENHANCEMENT"), true);
-                } else if ("NX_ULTRAWIDE".equals(o.key)) {
-                    addGroupHeader(list, t("PANTALLA ANCHA Y ENCUADRE", "WIDESCREEN & FRAMING"), true);
-                } else if ("language".equals(o.key)) {
-                    addGroupHeader(list, t("IDIOMA", "LANGUAGE"), true);
-                }
+                if ("RESOLUTION".equals(o.key)) curSub = 0;
+                else if ("NX_FXAA".equals(o.key)) curSub = 1;
+                else if ("NX_ULTRAWIDE".equals(o.key)) curSub = 2;
             } else if (tab == TAB_PERFORMANCE) {
-                if ("NX_FPS_CAP".equals(o.key)) {
-                    addGroupHeader(list, t("MOTOR Y FLUIDEZ", "ENGINE & PACING"), false);
-                } else if ("GRAPHICS".equals(o.key)) {
-                    addGroupHeader(list, t("CALIDAD VISUAL", "VISUAL QUALITY"), true);
-                } else if ("NX_SHOW_FPS".equals(o.key)) {
-                    addGroupHeader(list, t("DIAGNÓSTICO", "DIAGNOSTICS"), true);
-                }
+                if ("NX_FPS_CAP".equals(o.key)) curSub = 0;
+                else if ("GRAPHICS".equals(o.key)) curSub = 1;
+                else if ("NX_SHOW_FPS".equals(o.key)) curSub = 2;
             }
+            int before = list.getChildCount();
             addOptionRow(list, o);
+            tagSubTabFrom(list, before, curSub);
         }
         tabLists[tab] = list;
+        tabScrolls[tab] = scroll;
         scroll.addView(list);
         col.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        applySubTabVisibility(tab, 0);
         return col;
     }
 
@@ -1115,12 +1202,8 @@ public class Launcher extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
 
-        P5Views.SectionHeaderView hdr = new P5Views.SectionHeaderView(this,
-                t("CONTROLES", "CONTROLS"), "");
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
-        hLp.bottomMargin = dp(6);
-        col.addView(hdr, hLp);
+        addHeaderWithSubTabs(col, TAB_CONTROLS, t("CONTROLES", "CONTROLS"),
+                new String[] {t("TÁCTIL", "TOUCH"), t("MANDO", "GAMEPAD")});
 
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1130,7 +1213,7 @@ public class Launcher extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(4), 0, dp(16));
 
-        addGroupHeader(list, t("CONTROLES TÁCTILES", "TOUCHSCREEN"), false);
+        int before = list.getChildCount();
         Option touchShow = findOption("NX_TOUCH_SHOW");
         if (touchShow != null) addOptionRow(list, touchShow);
 
@@ -1148,18 +1231,21 @@ public class Launcher extends Activity {
                         startActivity(new Intent(Launcher.this, ControlsEditor.class));
                     }
                 }, null, null, true);
+        tagSubTabFrom(list, before, 0);
 
         for (Option o : options) {
             if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key)) continue;
-            if ("NX_GAMEPAD_LAYOUT".equals(o.key)) {
-                addGroupHeader(list, t("MANDO FÍSICO", "GAMEPAD"), true);
-            }
+            int sub = "NX_GAMEPAD_LAYOUT".equals(o.key) ? 1 : 0;
+            int b = list.getChildCount();
             addOptionRow(list, o);
+            tagSubTabFrom(list, b, sub);
         }
         tabLists[TAB_CONTROLS] = list;
+        tabScrolls[TAB_CONTROLS] = scroll;
         scroll.addView(list);
         col.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        applySubTabVisibility(TAB_CONTROLS, 0);
         return col;
     }
 
@@ -1167,12 +1253,8 @@ public class Launcher extends Activity {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
 
-        P5Views.SectionHeaderView hdr = new P5Views.SectionHeaderView(this,
-                t("ARCHIVOS Y MODS", "FILES & MODS"), "");
-        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
-        hLp.bottomMargin = dp(6);
-        col.addView(hdr, hLp);
+        addHeaderWithSubTabs(col, TAB_FILES, t("ARCHIVOS", "FILES"),
+                new String[] {t("DATOS", "DATA"), t("APARIENCIA", "APPEARANCE"), t("REGISTROS", "LOGS")});
 
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1182,7 +1264,7 @@ public class Launcher extends Activity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(4), 0, dp(16));
 
-        addGroupHeader(list, t("JUEGO Y DATOS", "GAME & DATA"), false);
+        int filesDataStart = list.getChildCount();
 
         gameSub = addActionRow(list,
                 t("Archivo del juego (.nsp / .xci)", "Game File (.nsp / .xci)"),
@@ -1250,7 +1332,8 @@ public class Launcher extends Activity {
                     public void onClick(View v) { removeDriver(); }
                 }, false);
 
-        addGroupHeader(list, t("APARIENCIA DEL LANZADOR", "LAUNCHER APPEARANCE"), true);
+        tagSubTabFrom(list, filesDataStart, 0);
+        int filesAppStart = list.getChildCount();
 
         wpSub = addActionRow(list,
                 t("Fondo del lanzador", "Launcher Wallpaper"),
@@ -1440,7 +1523,8 @@ public class Launcher extends Activity {
                     public void onClick(View v) { pick(PICK_ICON, "image/*", false); }
                 }, null, null, false);
 
-        addGroupHeader(list, t("DIAGNÓSTICO", "DIAGNOSTICS"), true);
+        tagSubTabFrom(list, filesAppStart, 1);
+        int filesLogsStart = list.getChildCount();
 
         addActionRow(list,
                 t("Registros de depuración", "Debug Logs"),
@@ -1452,10 +1536,13 @@ public class Launcher extends Activity {
                     public void onClick(View v) { exportLogs(); }
                 }, null, null, false);
 
+        tagSubTabFrom(list, filesLogsStart, 2);
         tabLists[TAB_FILES] = list;
+        tabScrolls[TAB_FILES] = scroll;
         scroll.addView(list);
         col.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        applySubTabVisibility(TAB_FILES, 0);
         return col;
     }
 
@@ -1572,9 +1659,86 @@ public class Launcher extends Activity {
 
     // ---- Tab switching & Hybrid Pinned Play logic ----
 
+    private void applySubTabVisibility(int tab, int subIdx) {
+        LinearLayout list = (tab >= 0 && tab < TAB_COUNT) ? tabLists[tab] : null;
+        if (list == null) return;
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            Integer s = rowSubTabs.get(child);
+            if (s != null) {
+                child.setVisibility(s == subIdx ? View.VISIBLE : View.GONE);
+            }
+        }
+    }
+
+    private void animateVisibleRows(int tab) {
+        LinearLayout list = (tab >= 0 && tab < TAB_COUNT) ? tabLists[tab] : null;
+        if (list == null) return;
+        int vis = 0;
+        for (int r = 0; r < list.getChildCount(); r++) {
+            View row = list.getChildAt(r);
+            if (row.getVisibility() != View.VISIBLE) continue;
+            row.animate().cancel();
+            Object tag = row.getTag();
+            float targetAlpha = (tag instanceof Float) ? (Float) tag : 1.0f;
+            if (vis < 8) {
+                row.setAlpha(0f);
+                row.setTranslationX(dp(20));
+                row.animate().alpha(targetAlpha).translationX(0f)
+                        .setStartDelay(vis * 22L)
+                        .setDuration(145)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else {
+                row.setAlpha(targetAlpha);
+                row.setTranslationX(0f);
+            }
+            vis++;
+        }
+    }
+
+    private void selectSubTab(int tab, int subIdx, boolean animate) {
+        if (tab < 0 || tab >= TAB_COUNT || subTabCount[tab] <= 0) return;
+        int clamped = Math.max(0, Math.min(subTabCount[tab] - 1, subIdx));
+        if (animate && clamped == activeSubTab[tab]) return;
+        activeSubTab[tab] = clamped;
+        if (subTabBars[tab] != null) subTabBars[tab].setSelected(clamped);
+        applySubTabVisibility(tab, clamped);
+        if (tabScrolls[tab] != null) tabScrolls[tab].scrollTo(0, 0);
+        if (animate) animateVisibleRows(tab);
+        focusedRowIdx = 0;
+        focusedBtnIdx = 0;
+        if (controllerMode && tab == activeTab) {
+            refreshControllerFocus(false);
+            updateControllerHints();
+        }
+    }
+
     private void selectTab(int idx, boolean animate) {
-        if (animate && idx == activeTab) return;
+        selectTab(idx, 0, animate);
+    }
+
+    private void selectTab(int idx, int subIdx, boolean animate) {
+        if (animate && idx == activeTab && (subTabCount[idx] == 0 || subIdx == activeSubTab[idx])) return;
+        boolean sameTab = (idx == activeTab);
         activeTab = idx;
+        if (subTabCount[idx] > 0) {
+            int clamped = Math.max(0, Math.min(subTabCount[idx] - 1, subIdx));
+            activeSubTab[idx] = clamped;
+            if (subTabBars[idx] != null) subTabBars[idx].setSelected(clamped);
+            applySubTabVisibility(idx, clamped);
+        }
+        if (sameTab && animate) {
+            if (tabScrolls[idx] != null) tabScrolls[idx].scrollTo(0, 0);
+            animateVisibleRows(idx);
+            focusedRowIdx = 0;
+            focusedBtnIdx = 0;
+            if (controllerMode) {
+                refreshControllerFocus(false);
+                updateControllerHints();
+            }
+            return;
+        }
         if (animate) {
             P5Feedback.tab(this);
         }
@@ -1584,6 +1748,7 @@ public class Launcher extends Activity {
             View panel = tabPanels[i];
             if (show) {
                 panel.setVisibility(View.VISIBLE);
+                if (tabScrolls[i] != null) tabScrolls[i].scrollTo(0, 0);
                 LinearLayout list = tabLists[i];
                 if (animate && list != null) {
                     panel.animate().cancel();
@@ -1598,27 +1763,8 @@ public class Launcher extends Activity {
                         hdr.animate().alpha(1f).translationX(0f)
                                 .setDuration(140).setInterpolator(new DecelerateInterpolator()).start();
                     }
-                    // Staggered kinetic entrance for first 8 settings rows (preserves disabled alpha)
-                    int count = list.getChildCount();
-                    int limit = Math.min(8, count);
-                    for (int r = 0; r < count; r++) {
-                        View row = list.getChildAt(r);
-                        row.animate().cancel();
-                        Object tag = row.getTag();
-                        float targetAlpha = (tag instanceof Float) ? (Float) tag : 1.0f;
-                        if (r < limit) {
-                            row.setAlpha(0f);
-                            row.setTranslationX(dp(22));
-                            row.animate().alpha(targetAlpha).translationX(0f)
-                                    .setStartDelay(r * 22L)
-                                    .setDuration(155)
-                                    .setInterpolator(new DecelerateInterpolator())
-                                    .start();
-                        } else {
-                            row.setAlpha(targetAlpha);
-                            row.setTranslationX(0f);
-                        }
-                    }
+                    // Staggered kinetic entrance for visible settings rows in active sub-tab
+                    animateVisibleRows(i);
                 } else if (animate) {
                     panel.animate().cancel();
                     panel.setAlpha(0f);
@@ -1653,23 +1799,407 @@ public class Launcher extends Activity {
         }
 
         bgView.setSettingsMode(idx != TAB_PLAY, animate);
+
+        focusedRowIdx = 0;
+        focusedBtnIdx = 0;
+        if (controllerMode) {
+            refreshControllerFocus(false);
+            updateControllerHints();
+        }
+    }
+
+    // ---- Physical Controller Navigation Engine ----
+
+    private void setControllerMode(boolean active) {
+        if (controllerMode == active) return;
+        controllerMode = active;
+        P5Views.setControllerModeActive(active);
+        for (int t = 0; t < TAB_COUNT; t++) {
+            if (subTabBars[t] != null) subTabBars[t].setShowTriggers(active);
+        }
+        if (controllerHintBar != null) {
+            controllerHintBar.setVisibility(active ? View.VISIBLE : View.GONE);
+        }
+        if (active) {
+            refreshControllerFocus(true);
+            updateControllerHints();
+        } else {
+            clearControllerFocusVisuals();
+        }
+    }
+
+    private void clearControllerFocusVisuals() {
+        if (heroPlay != null) heroPlay.setControllerFocused(false);
+        for (int t = 0; t < TAB_COUNT; t++) {
+            LinearLayout list = tabLists[t];
+            if (list == null) continue;
+            for (int i = 0; i < list.getChildCount(); i++) {
+                View child = list.getChildAt(i);
+                if (child instanceof P5Views.AngledRowLayout) {
+                    P5Views.AngledRowLayout row = (P5Views.AngledRowLayout) child;
+                    row.setControllerFocused(false);
+                    setRowChildFocusVisuals(row, false, -1);
+                }
+            }
+        }
+    }
+
+    private boolean isRowInteractive(P5Views.AngledRowLayout row) {
+        if (row.getVisibility() != View.VISIBLE) return false;
+        Object tag = row.getTag();
+        if (tag instanceof Float && ((Float) tag) < 0.7f) return false;
+        if (row.getAlpha() < 0.7f && tag == null) return false;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View c = row.getChildAt(i);
+            if ((c instanceof P5Views.SegmentedControl || c instanceof P5Views.SlashButton) && c.isEnabled()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<P5Views.AngledRowLayout> getInteractiveRows(int tab) {
+        List<P5Views.AngledRowLayout> out = new ArrayList<>();
+        LinearLayout list = (tab >= 0 && tab < TAB_COUNT) ? tabLists[tab] : null;
+        if (list == null) return out;
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View child = list.getChildAt(i);
+            if (child instanceof P5Views.AngledRowLayout && isRowInteractive((P5Views.AngledRowLayout) child)) {
+                out.add((P5Views.AngledRowLayout) child);
+            }
+        }
+        return out;
+    }
+
+    private P5Views.SegmentedControl findSegmentedInRow(P5Views.AngledRowLayout row) {
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View c = row.getChildAt(i);
+            if (c instanceof P5Views.SegmentedControl && c.isEnabled()) return (P5Views.SegmentedControl) c;
+        }
+        return null;
+    }
+
+    private List<P5Views.SlashButton> findButtonsInRow(P5Views.AngledRowLayout row) {
+        List<P5Views.SlashButton> out = new ArrayList<>();
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View c = row.getChildAt(i);
+            if (c instanceof P5Views.SlashButton && c.isEnabled()) out.add((P5Views.SlashButton) c);
+        }
+        return out;
+    }
+
+    private void setRowChildFocusVisuals(P5Views.AngledRowLayout row, boolean rowFocused, int btnIdx) {
+        int seenBtn = 0;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View c = row.getChildAt(i);
+            if (c instanceof P5Views.SegmentedControl) {
+                ((P5Views.SegmentedControl) c).setControllerFocused(rowFocused);
+            } else if (c instanceof P5Views.SlashButton) {
+                boolean bf = rowFocused && (seenBtn == btnIdx);
+                ((P5Views.SlashButton) c).setControllerFocused(bf);
+                seenBtn++;
+            }
+        }
+    }
+
+    private void refreshControllerFocus(boolean scrollIntoView) {
+        clearControllerFocusVisuals();
+        if (!controllerMode) return;
+        if (activeTab == TAB_PLAY) {
+            if (heroPlay != null) heroPlay.setControllerFocused(true);
+            return;
+        }
+        List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
+        if (rows.isEmpty()) return;
+        if (focusedRowIdx < 0) focusedRowIdx = 0;
+        if (focusedRowIdx >= rows.size()) focusedRowIdx = rows.size() - 1;
+        final P5Views.AngledRowLayout row = rows.get(focusedRowIdx);
+        List<P5Views.SlashButton> btns = findButtonsInRow(row);
+        if (focusedBtnIdx < 0 || focusedBtnIdx >= btns.size()) focusedBtnIdx = 0;
+        row.setControllerFocused(true);
+        setRowChildFocusVisuals(row, true, focusedBtnIdx);
+
+        if (scrollIntoView && tabScrolls[activeTab] != null) {
+            final ScrollView sc = tabScrolls[activeTab];
+            sc.post(new Runnable() {
+                @Override
+                public void run() {
+                    int targetY = Math.max(0, row.getTop() - sc.getHeight() / 2 + row.getHeight() / 2);
+                    sc.smoothScrollTo(0, targetY);
+                }
+            });
+        }
+    }
+
+    private void updateControllerHints() {
+        if (controllerHintBar == null) return;
+        String okLbl = "A";
+        String backLbl = "B";
+        if (activeTab == TAB_PLAY) {
+            controllerHintBar.setSplitHints(
+                    new String[] {okLbl + " / START"},
+                    new String[] {t("JUGAR", "PLAY")},
+                    new String[] {"LB / RB", "▲▼"},
+                    new String[] {t("PESTAÑAS", "TABS"), t("MENÚ", "MENU")});
+            return;
+        }
+        List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
+        P5Views.AngledRowLayout row = (!rows.isEmpty() && focusedRowIdx >= 0 && focusedRowIdx < rows.size())
+                ? rows.get(focusedRowIdx) : null;
+        boolean hasSeg = row != null && findSegmentedInRow(row) != null;
+        List<P5Views.SlashButton> btns = row != null ? findButtonsInRow(row) : java.util.Collections.<P5Views.SlashButton>emptyList();
+
+        // Fixed right-aligned global controls (never shift horizontally when moving Up/Down)
+        String[] rk = new String[] {"LB / RB", backLbl, "START"};
+        String[] rl = new String[] {t("PESTAÑAS", "TABS"), t("INICIO", "HOME"), t("JUGAR", "PLAY")};
+
+        // Contextual left-aligned row action only
+        if (hasSeg) {
+            controllerHintBar.setSplitHints(
+                    new String[] {"◀▶"},
+                    new String[] {t("AJUSTAR", "ADJUST")},
+                    rk, rl);
+        } else if (btns.size() > 1) {
+            controllerHintBar.setSplitHints(
+                    new String[] {"◀▶", okLbl},
+                    new String[] {t("BOTÓN", "BTN"), t("OK", "SELECT")},
+                    rk, rl);
+        } else {
+            controllerHintBar.setSplitHints(
+                    new String[] {okLbl},
+                    new String[] {t("ABRIR", "OPEN")},
+                    rk, rl);
+        }
+    }
+
+    private void onControllerVertical(int dir) {
+        setControllerMode(true);
+        if (activeTab == TAB_PLAY) {
+            int nextTab = (activeTab + dir + TAB_COUNT) % TAB_COUNT;
+            selectTab(nextTab, true);
+            return;
+        }
+        List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
+        if (rows.isEmpty()) return;
+        focusedRowIdx = (focusedRowIdx + dir + rows.size()) % rows.size();
+        focusedBtnIdx = 0;
+        P5Feedback.tick(this);
+        refreshControllerFocus(true);
+        updateControllerHints();
+    }
+
+    private void onControllerHorizontal(int dir) {
+        setControllerMode(true);
+        if (activeTab == TAB_PLAY) return;
+        List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
+        if (rows.isEmpty() || focusedRowIdx >= rows.size()) return;
+        P5Views.AngledRowLayout row = rows.get(focusedRowIdx);
+        P5Views.SegmentedControl seg = findSegmentedInRow(row);
+        if (seg != null) {
+            seg.step(dir);
+            return;
+        }
+        List<P5Views.SlashButton> btns = findButtonsInRow(row);
+        if (btns.size() > 1) {
+            int next = (focusedBtnIdx + dir + btns.size()) % btns.size();
+            if (next != focusedBtnIdx) {
+                focusedBtnIdx = next;
+                P5Feedback.tick(this);
+                refreshControllerFocus(false);
+            }
+        }
+    }
+
+    private void fireTriggerOnce(int dir) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (now - lastTriggerMs < 180L) return;
+        lastTriggerMs = now;
+        onControllerSectionJump(dir);
+    }
+
+    private void onControllerSectionJump(int dir) {
+        setControllerMode(true);
+        if (activeTab == TAB_PLAY || subTabCount[activeTab] <= 1) return;
+        int cur = activeSubTab[activeTab];
+        int next = Math.max(0, Math.min(subTabCount[activeTab] - 1, cur + dir));
+        if (next == cur) return;
+        P5Feedback.tab(this);
+        selectSubTab(activeTab, next, true);
+    }
+
+    private void onControllerConfirm() {
+        setControllerMode(true);
+        if (activeTab == TAB_PLAY) {
+            onPlayClicked();
+            return;
+        }
+        List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
+        if (rows.isEmpty() || focusedRowIdx >= rows.size()) return;
+        P5Views.AngledRowLayout row = rows.get(focusedRowIdx);
+        P5Views.SegmentedControl seg = findSegmentedInRow(row);
+        if (seg != null) {
+            seg.cycle();
+            return;
+        }
+        List<P5Views.SlashButton> btns = findButtonsInRow(row);
+        if (!btns.isEmpty()) {
+            int bi = Math.max(0, Math.min(btns.size() - 1, focusedBtnIdx));
+            btns.get(bi).performClick();
+        }
     }
 
     @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (ev.getAction() == MotionEvent.ACTION_DOWN && controllerMode) {
+            setControllerMode(false);
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int keyCode = event.getKeyCode();
+        int action = event.getAction();
+        boolean handledKey =
+                keyCode == KeyEvent.KEYCODE_BUTTON_L1 || keyCode == KeyEvent.KEYCODE_BUTTON_R1
+                || keyCode == KeyEvent.KEYCODE_BUTTON_L2 || keyCode == KeyEvent.KEYCODE_BUTTON_R2
+                || keyCode == KeyEvent.KEYCODE_BUTTON_START
+                || keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER
+                || keyCode == KeyEvent.KEYCODE_BUTTON_A || keyCode == KeyEvent.KEYCODE_BUTTON_B
+                || keyCode == KeyEvent.KEYCODE_BUTTON_X || keyCode == KeyEvent.KEYCODE_BUTTON_Y;
+
+        if (!handledKey) return super.dispatchKeyEvent(event);
+        if (action == KeyEvent.ACTION_UP) {
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_L2) ltDown = false;
+            if (keyCode == KeyEvent.KEYCODE_BUTTON_R2) rtDown = false;
+            return true;
+        }
+        if (action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event);
+
+        // Never repeat bumpers, triggers, Start, Confirm, or Back on hold
+        boolean allowRepeat = (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                || keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT);
+        if (!allowRepeat && event.getRepeatCount() > 0) return true;
+
         if (keyCode == KeyEvent.KEYCODE_BUTTON_L1) {
+            setControllerMode(true);
             selectTab((activeTab + TAB_COUNT - 1) % TAB_COUNT, true);
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BUTTON_R1) {
+            setControllerMode(true);
             selectTab((activeTab + 1) % TAB_COUNT, true);
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_BUTTON_START || keyCode == KeyEvent.KEYCODE_BUTTON_X) {
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_L2) {
+            if (!ltDown) {
+                ltDown = true;
+                fireTriggerOnce(-1);
+            }
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_R2) {
+            if (!rtDown) {
+                rtDown = true;
+                fireTriggerOnce(1);
+            }
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_START) {
+            setControllerMode(true);
             onPlayClicked();
             return true;
         }
-        return super.onKeyDown(keyCode, event);
+        if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+            onControllerVertical(-1);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            onControllerVertical(1);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            onControllerHorizontal(-1);
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+            onControllerHorizontal(1);
+            return true;
+        }
+        if (P5Views.isConfirmKey(keyCode)) {
+            onControllerConfirm();
+            return true;
+        }
+        if (P5Views.isBackKey(keyCode)) {
+            setControllerMode(true);
+            if (activeTab != TAB_PLAY) {
+                P5Feedback.cancel(this);
+                selectTab(TAB_PLAY, true);
+            }
+            return true;
+        }
+        return true;
+    }
+
+    @Override
+    public boolean onGenericMotionEvent(MotionEvent event) {
+        if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                || (event.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
+            float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+            float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            float lx = event.getAxisValue(MotionEvent.AXIS_X);
+            float ly = event.getAxisValue(MotionEvent.AXIS_Y);
+            float x = Math.abs(hatX) > 0.3f ? hatX : lx;
+            float y = Math.abs(hatY) > 0.3f ? hatY : ly;
+
+            int newY = (y > 0.55f) ? 1 : (y < -0.55f) ? -1 : (Math.abs(y) < 0.30f ? 0 : stickDirY);
+            int newX = (x > 0.55f) ? 1 : (x < -0.55f) ? -1 : (Math.abs(x) < 0.30f ? 0 : stickDirX);
+
+            if (newY != stickDirY) {
+                stickDirY = newY;
+                stickRepeatHandler.removeCallbacks(stickRepeatTask);
+                if (stickDirY != 0) {
+                    onControllerVertical(stickDirY);
+                    stickRepeatHandler.postDelayed(stickRepeatTask, 320L);
+                }
+            }
+            if (newX != stickDirX) {
+                stickDirX = newX;
+                if (stickDirY == 0) {
+                    stickRepeatHandler.removeCallbacks(stickRepeatTask);
+                    if (stickDirX != 0) {
+                        onControllerHorizontal(stickDirX);
+                        stickRepeatHandler.postDelayed(stickRepeatTask, 320L);
+                    }
+                }
+            }
+
+            // Analog triggers L2 / R2 for sub-tab switching (strictly 1 step per pull, shared latch with digital L2/R2)
+            float lt = Math.max(event.getAxisValue(MotionEvent.AXIS_LTRIGGER), event.getAxisValue(MotionEvent.AXIS_BRAKE));
+            float rt = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
+            if (lt > 0.55f && !ltDown) {
+                ltDown = true;
+                fireTriggerOnce(-1);
+            } else if (lt < 0.20f) {
+                ltDown = false;
+            }
+            if (rt > 0.55f && !rtDown) {
+                rtDown = true;
+                fireTriggerOnce(1);
+            } else if (rt < 0.20f) {
+                rtDown = false;
+            }
+
+            // Right stick vertical smooth scroll on active settings tab
+            float rz = event.getAxisValue(MotionEvent.AXIS_RZ);
+            if (Math.abs(rz) > 0.22f && activeTab != TAB_PLAY && tabScrolls[activeTab] != null) {
+                tabScrolls[activeTab].scrollBy(0, Math.round(rz * dp(18)));
+            }
+            return true;
+        }
+        return super.onGenericMotionEvent(event);
     }
 
     // ---- Launch action ----
@@ -1770,6 +2300,8 @@ public class Launcher extends Activity {
         boolean touchOn = touchShow == null || "1".equals(touchShow.values[touchShow.pick]);
         Option sharpModeOpt = findOption("SHARPEN_MODE");
         boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
+        Option gpLayoutOpt = findOption("NX_GAMEPAD_LAYOUT");
+        P5Views.setXboxGamepadLayout(gpLayoutOpt != null && "1".equals(gpLayoutOpt.values[gpLayoutOpt.pick]));
 
         for (Option o : options) {
             if (o.segView != null) o.segView.setSelectedIndex(o.pick);
