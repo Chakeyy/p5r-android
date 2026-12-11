@@ -219,4 +219,7 @@ void trace_compute_once(const ShaderInfo* cs, uint32_t x, uint32_t y, uint32_t z
 // NX_TRACE_SKIN: skinned draws' inputs, vertex uniform blocks and the bone rows they select.
 void trace_skin(bool indexed, const Cmd& c, const ShaderInfo* vs, const ShaderInfo* fs);
 
+// True while a hotkey or trace_draws capture is active on the current replay frame.
+bool draw_trace_active();
+
 }  // namespace nx::nvn::replay

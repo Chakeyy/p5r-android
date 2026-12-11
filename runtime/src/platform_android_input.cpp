@@ -88,6 +88,37 @@ bool g_gamepad = false;  // the last input came from a controller: the drawn tou
 uint64_t g_last_touch_ns = 0;  // the drawn controls dim after kTouchIdleNs without a touch
 constexpr uint64_t kTouchIdleNs = 8'000'000'000;
 
+constexpr float kDebugTraceBtnX = 0.500f;
+constexpr float kDebugTraceBtnY = 0.070f;
+constexpr float kDebugTraceBtnR = 0.036f;
+std::atomic<uint64_t> g_debug_trace_flash_until_ns{0};
+
+bool debug_trace_button_enabled() {
+    static const bool on = [] {
+        const char* en = std::getenv("NX_DEBUG_TRACE_BTN");
+        return en && en[0] == '1';
+    }();
+    return on;
+}
+
+bool hit_debug_trace_button(float nx, float ny, float aspect) {
+    const float dx = (nx - kDebugTraceBtnX) * aspect;
+    const float dy = ny - kDebugTraceBtnY;
+    const float r = kDebugTraceBtnR * 1.15f;
+    return dx * dx + dy * dy <= r * r;
+}
+
+void trigger_debug_trace() {
+    static uint64_t s_last_trace_ns = 0;
+    const uint64_t now = monotonic_ns();
+    if (now < s_last_trace_ns + 2'000'000'000ull) return;
+    s_last_trace_ns = now;
+    g_debug_trace_flash_until_ns.store(now + 400'000'000ull, std::memory_order_relaxed);
+    nx::nvn::debug_request_capture();
+    nx::log("debug trace button: armed trace_draws + dump_hud + dump_frames + gpu pass-ms");
+    show_toast("Debug trace captured");
+}
+
 bool gamepad_swap_abxy() {
     static const bool swap = [] {
         const char* e = std::getenv("NX_GAMEPAD_LAYOUT");
@@ -251,25 +282,22 @@ int32_t on_input(android_app*, AInputEvent* e) {
     if ((src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return 0;
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
-    // 3-finger tap anywhere on screen (only when Debug logging / NX_ENABLE_LOG=1 is enabled):
-    // arms a 1-frame draw trace (trace_draws) + frame dump (dump_frames) with a 2-second debounce.
-    if (kind == AMOTION_EVENT_ACTION_POINTER_DOWN && AMotionEvent_getPointerCount(e) == 3) {
-        static const bool log_on = [] {
-            const char* en = std::getenv("NX_ENABLE_LOG");
-            return !en || (en[0] != '0' && std::strcmp(en, "false") != 0);
-        }();
-        static uint64_t s_last_hotkey_ns = 0;
-        const uint64_t now_hk = monotonic_ns();
-        if (log_on && now_hk >= s_last_hotkey_ns + 2'000'000'000ull) {
-            s_last_hotkey_ns = now_hk;
-            nx::nvn::debug_request_capture();
-            nx::log("debug hotkey (3-finger tap): armed trace_draws + dump_hud + dump_frames");
-            show_toast("Debug trace captured");
+    size_t index = size_t((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    if (debug_trace_button_enabled() &&
+        (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN)) {
+        if (ANativeWindow* w = android_window()) {
+            g_w = float(ANativeWindow_getWidth(w));
+            g_h = float(ANativeWindow_getHeight(w));
         }
-        return 1;
+        if (g_w > 0.f && g_h > 0.f) {
+            const float x = AMotionEvent_getX(e, index), y = AMotionEvent_getY(e, index);
+            if (hit_debug_trace_button(x / g_w, y / g_h, g_w / g_h)) {
+                trigger_debug_trace();
+                return 1;
+            }
+        }
     }
     if (!touch_enabled()) return 0;  // NX_TOUCH_SHOW=0
-    size_t index = size_t((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
     const uint64_t now = monotonic_ns();
     g_last_touch_ns = now;
     if (ANativeWindow* w = android_window()) {
@@ -381,9 +409,21 @@ void read_pad(PadState& p) {
 size_t touch_overlay(OverlayShape* out, size_t max) {
     size_t n = 0, k = 0;
     const TouchButton* b = touch_buttons(n);
-    if (!n) return 0;
+    auto append_debug_btn = [&] {
+        if (!debug_trace_button_enabled() || k >= max) return;
+        const bool flashed = monotonic_ns() < g_debug_trace_flash_until_ns.load(std::memory_order_relaxed);
+        out[k++] = {kDebugTraceBtnX, kDebugTraceBtnY, kDebugTraceBtnR, flashed ? 0.85f : 0.30f,
+                    touch_label(kGlyphL, kGlyphDigit0)};
+    };
+    if (!n) {
+        append_debug_btn();
+        return k;
+    }
     std::lock_guard lk(g_in);
-    if (g_gamepad || !touch_enabled() || touch_hidden()) return 0;
+    if (g_gamepad || !touch_enabled() || touch_hidden()) {
+        append_debug_btn();
+        return k;
+    }
     // Dimmed to a third while nobody touches the screen (cutscenes, videos), back at once on the next touch.
     const bool idle = g_touches.empty() && monotonic_ns() - g_last_touch_ns > kTouchIdleNs;
     const float shade = touch_opacity_scale() * (idle ? 0.35f : 1.0f);
@@ -414,6 +454,7 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         out[k++] = {sx, sy, sr, std::min(1.0f, 0.08f * shade)};
     }
     if (camera) draw_stick(*camera);
+    append_debug_btn();
     return k;
 }
 

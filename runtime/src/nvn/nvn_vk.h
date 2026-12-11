@@ -2,6 +2,8 @@
 // resources, draws). Everything here runs under the GPU lock taken by gpu_submit / gpu_present.
 #pragma once
 
+#include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -54,10 +56,14 @@ struct GpuImage {
 bool low_3d_on();
 int32_t low_3d_num();
 int32_t low_3d_den();
-inline int32_t low_3d_down(int32_t v) { return int32_t((int64_t(v) * low_3d_num()) / low_3d_den()); }
-inline int32_t low_3d_down_end(int32_t v) {
-    const int32_t den = low_3d_den();
-    return int32_t((int64_t(v) * low_3d_num() + (den - 1)) / den);
+inline int32_t low_3d_down(int64_t v) {
+    const int64_t r = (v * low_3d_num()) / low_3d_den();
+    return int32_t(std::clamp<int64_t>(r, INT32_MIN, INT32_MAX));
+}
+inline int32_t low_3d_down_end(int64_t v) {
+    const int64_t den = low_3d_den();
+    const int64_t r = (v * low_3d_num() + (den - 1)) / den;
+    return int32_t(std::clamp<int64_t>(r, INT32_MIN, INT32_MAX));
 }
 inline float low_3d_scale() { return float(low_3d_num()) / float(low_3d_den()); }
 bool low_3d_texture(const Texture& t);
@@ -70,8 +76,14 @@ bool low_3d_texture(const Texture& t);
 struct Texture;
 bool hud_1080_texture(const Texture& t);
 int32_t hud_quarters();  // the scale in quarters: 6 (1080p) or 5 (900p)
-inline int32_t hud_up(int32_t v) { return int32_t((int64_t(v) * hud_quarters()) >> 2); }
-inline int32_t hud_up_end(int32_t v) { return int32_t((int64_t(v) * hud_quarters() + 3) >> 2); }
+inline int32_t hud_up(int64_t v) {
+    const int64_t r = (v * hud_quarters()) >> 2;
+    return int32_t(std::clamp<int64_t>(r, INT32_MIN, INT32_MAX));
+}
+inline int32_t hud_up_end(int64_t v) {
+    const int64_t r = (v * hud_quarters() + 3) >> 2;
+    return int32_t(std::clamp<int64_t>(r, INT32_MIN, INT32_MAX));
+}
 inline float hud_scale() { return float(hud_quarters()) / 4.0f; }
 
 VkDevice vk_device();
@@ -127,6 +139,7 @@ struct DynamicStateCaps {
 const DynamicStateCaps& vk_dynamic_caps();
 bool is_xclipse();
 bool is_mali();
+bool is_mali_legacy_driver();
 bool is_adreno();
 bool is_adreno_8xx();
 bool is_powervr();
@@ -445,6 +458,10 @@ void janitor_wait(const std::atomic<bool>& done);
 bool gpu_busy_on();
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb);
+void gpu_busy_pass_begin(VkCommandBuffer cb, uint64_t pass_key);
+void gpu_busy_pass_end(VkCommandBuffer cb);
+void gpu_busy_compute_begin(VkCommandBuffer cb, uint64_t shader_tag);
+void gpu_busy_compute_end(VkCommandBuffer cb);
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay);
 void gpu_busy_log(uint64_t frames);
 // NX_GPU_PROBE=1: fixed compute jobs timed in each present, the GPU clock and its memory bandwidth from inside
