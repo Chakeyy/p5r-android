@@ -250,7 +250,15 @@ bool frame_dump_due(uint64_t presents) {
                 (unsigned long long)presents);
         }
     }
-    if (plat::kDiagnostics && presents >= next_check) {  // the file: not in NX_RELEASE builds
+    static const bool dump_files_on = [] {
+        if (plat::kDiagnostics) return true;
+        if (std::getenv("NX_LOG")) return true;
+        const char* en = std::getenv("NX_ENABLE_LOG");
+        if (en && en[0] == '1') return true;
+        const char* btn = std::getenv("NX_DEBUG_TRACE_BTN");
+        return btn && btn[0] == '1';
+    }();
+    if (dump_files_on && presents >= next_check) {
         next_check = presents + 60;
         std::string path = plat::data_root() + "/dump_frames";
         if (FILE* f = plat::fopen_utf8(path, "rb")) {

@@ -308,12 +308,46 @@ namespace {
 
 std::atomic<uint32_t> g_hotkey_trace_pending{0};
 
+bool trace_files_enabled() {
+    static const bool on = [] {
+        if (plat::kDiagnostics) return true;
+        if (std::getenv("NX_LOG")) return true;
+        const char* en = std::getenv("NX_ENABLE_LOG");
+        if (en && en[0] == '1') return true;
+        const char* btn = std::getenv("NX_DEBUG_TRACE_BTN");
+        return btn && btn[0] == '1';
+    }();
+    return on;
+}
+
+// Latch onto the first replay frame >= s_hotkey_min_frame using replay_frame_id(), which only advances at the end
+// of gpu_present() so all submits of the frame (including HUD/Phone draws and GPU pass timestamps) are captured intact.
+bool hotkey_trace_active() {
+    const uint64_t cur_rf = replay_frame_id();
+    static bool s_hotkey_armed = false;
+    static uint64_t s_hotkey_min_frame = UINT64_MAX;
+    static uint64_t s_hotkey_frame = UINT64_MAX;
+    if (g_hotkey_trace_pending.load(std::memory_order_relaxed)) {
+        if (g_hotkey_trace_pending.exchange(0, std::memory_order_acq_rel)) {
+            s_hotkey_armed = true;
+            s_hotkey_min_frame = cur_rf + 1;
+        }
+    }
+    if (s_hotkey_armed && cur_rf >= s_hotkey_min_frame) {
+        s_hotkey_armed = false;
+        s_hotkey_frame = cur_rf;
+        log("debug hotkey: tracing draws & dumping HUD textures on replay frame %llu (guest %llu)",
+            (unsigned long long)s_hotkey_frame, (unsigned long long)g_frame.load(std::memory_order_relaxed));
+    }
+    return cur_rf == s_hotkey_frame;
+}
+
 // On demand while playing: a file named trace_draws in the data folder (optionally holding "<frames>", default 1)
 // logs every draw of the next frames (draw_trace_line), then is deleted. Checked about once a second; for HUD and
 // texture glitches that only show deep in the game (the battle portrait, pixelated during the player's turn).
 bool draws_trace_due(uint64_t f) {
     static uint64_t next_check = 0, from = 0, until = 0;
-    if (plat::kDiagnostics && f >= next_check) {  // not in NX_RELEASE builds
+    if (trace_files_enabled() && f >= next_check) {
         next_check = f + 30;
         std::string path = plat::data_root() + "/trace_draws";
         if (FILE* file = plat::fopen_utf8(path, "rb")) {
@@ -331,7 +365,7 @@ bool draws_trace_due(uint64_t f) {
 // dump_hud (nvn_vk.h): the next frame after the file appears.
 bool hud_dump_due(uint64_t f) {
     static uint64_t next_check = 0, armed = UINT64_MAX;
-    if (plat::kDiagnostics && f >= next_check) {  // not in NX_RELEASE builds
+    if (trace_files_enabled() && f >= next_check) {
         next_check = f + 30;
         std::string path = plat::data_root() + "/dump_hud";
         if (FILE* file = plat::fopen_utf8(path, "rb")) {
@@ -433,6 +467,10 @@ void draw_trace_line(const Targets& t, bool indexed, const Cmd& c, const ShaderI
 
 }  // namespace
 
+bool draw_trace_active() {
+    return hotkey_trace_active() || draws_trace_due(replay_frame_id());
+}
+
 void trace_draw(const Targets& t, uint32_t mode, bool indexed, const Cmd& c, const ShaderInfo* vs,
                 const ShaderInfo* fs, const TexBindings& tex_bindings, const std::vector<uint64_t>& handles) {
     // Always: the first draws with a huge vertex or instance count (a GPU hang candidate).
@@ -443,26 +481,8 @@ void trace_draw(const Targets& t, uint32_t mode, bool indexed, const Cmd& c, con
             fs ? fs->hash.c_str() : "-", indexed ? "indexed" : "arrays", count, instances);
     trace_cube_draw(t, vs, fs, tex_bindings, handles);
     frame_sig_draw(t, indexed, count, instances, fs, tex_bindings, handles);
-    const uint64_t cur_f = g_frame.load(std::memory_order_relaxed);
-    const uint64_t cur_rf = replay_frame_id();
-    static bool s_hotkey_armed = false;
-    static uint64_t s_hotkey_min_frame = UINT64_MAX;
-    static uint64_t s_hotkey_frame = UINT64_MAX;
-    if (g_hotkey_trace_pending.load(std::memory_order_relaxed)) {
-        if (g_hotkey_trace_pending.exchange(0, std::memory_order_acq_rel)) {
-            s_hotkey_armed = true;
-            s_hotkey_min_frame = cur_rf + 1;
-        }
-    }
-    // Latch onto the first replay frame >= s_hotkey_min_frame using replay_frame_id(), which only advances at the end
-    // of gpu_present() so all submits of the frame (including Submit 3 HUD/Phone draws) are captured intact.
-    if (s_hotkey_armed && cur_rf >= s_hotkey_min_frame) {
-        s_hotkey_armed = false;
-        s_hotkey_frame = cur_rf;
-        log("debug hotkey: tracing draws & dumping HUD textures on replay frame %llu (guest %llu)",
-            (unsigned long long)s_hotkey_frame, (unsigned long long)cur_f);
-    }
-    const bool hk_active = (cur_rf == s_hotkey_frame);
+    const uint64_t cur_f = replay_frame_id();
+    const bool hk_active = hotkey_trace_active();
     const bool hud_due = hk_active || hud_dump_due(cur_f);
     bool hud_dump = false;
     if (hud_due) {

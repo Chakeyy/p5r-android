@@ -738,7 +738,7 @@ void game::after_init() {
         log("p5r: nnMain or the frame interval setter not found: the game's own 30 fps");
     }
 }
-static constexpr const char* kPerfBuildTag = "launcher-a20-fix3-chakeyy";
+static constexpr const char* kPerfBuildTag = "0.5.13-c4";
 
 void game::renderer_start() {
     static std::atomic<bool> started{false};
@@ -767,6 +767,12 @@ void game::renderer_start() {
     // - Do NOT force-clear color attachments on every new render pass without an explicit
     //   NVN clear command; this avoids wiping UI/compositor targets updated across passes.
     setenv("NX_LOAD_CLEAR", "0", 0);
+    // - Enable zero-stall GPU busy timestamps (NX_GPU_PROFILE=3) automatically when Debug Logging
+    //   is enabled so exported p5r-log.txt reports include real GPU ms/frame (and per-pass timings
+    //   when the Debug Trace button is tapped). Override with NX_GPU_PROFILE=0/4 in config.txt.
+    if (const char* log_en = std::getenv("NX_ENABLE_LOG"); log_en && log_en[0] == '1') {
+        setenv("NX_GPU_PROFILE", "3", 0);
+    }
 #endif
 }
 void game::first_frame() {}

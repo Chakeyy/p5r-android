@@ -458,6 +458,10 @@ void janitor_wait(const std::atomic<bool>& done);
 bool gpu_busy_on();
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb);
+void gpu_busy_pass_begin(VkCommandBuffer cb, uint64_t pass_key);
+void gpu_busy_pass_end(VkCommandBuffer cb);
+void gpu_busy_compute_begin(VkCommandBuffer cb, uint64_t shader_tag);
+void gpu_busy_compute_end(VkCommandBuffer cb);
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay);
 void gpu_busy_log(uint64_t frames);
 // NX_GPU_PROBE=1: fixed compute jobs timed in each present, the GPU clock and its memory bandwidth from inside

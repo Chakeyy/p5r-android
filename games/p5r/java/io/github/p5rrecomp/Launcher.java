@@ -816,6 +816,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_FILES, "NX_DEBUG_TRACE_BTN",
+                "Botón de captura de depuración (L0)", "Debug Trace Button (L0)",
+                "Muestra un botón L0 arriba al centro para capturar trazas de GPU y fotogramas",
+                "Shows a top-center L0 button to capture GPU pass timings, draw trace & frames",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
 
         // CONTROLS (Touchscreen -> Gamepad)
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_SHOW",
@@ -1529,6 +1536,8 @@ public class Launcher extends Activity {
 
         Option dbgLogOpt = findOption("NX_ENABLE_LOG");
         if (dbgLogOpt != null) addOptionRow(list, dbgLogOpt);
+        Option dbgBtnOpt = findOption("NX_DEBUG_TRACE_BTN");
+        if (dbgBtnOpt != null) addOptionRow(list, dbgBtnOpt);
 
         addActionRow(list,
                 t("Registros de depuración", "Debug Logs"),

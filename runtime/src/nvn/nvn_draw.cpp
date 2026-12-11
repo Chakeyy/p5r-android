@@ -11,6 +11,7 @@
 #include <string>
 #include <cstring>
 #include <set>
+#include <unordered_map>
 
 #include "nvn_draw_state.h"
 #include "nvn_ultrawide.h"
@@ -88,6 +89,7 @@ static thread_local bool s_pass_linear_noted = false;
 uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
 uint64_t g_dont_care_loads = 0;    // color attachments upgraded from LOAD to DONT_CARE on fullscreen opaque passes
 uint64_t g_bloom_blur_skipped = 0; // P5R L0 bloom blur passes skipped under NX_DISABLE_BLOOM=1
+std::unordered_map<uint64_t, uint64_t> g_pass_hist;
 uint64_t g_submit_ns = 0;  // when the submit being replayed started
 VkExtent2D g_pass_extent{};
 
@@ -382,6 +384,24 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, uint32_t dont_care_co
         if (dimg) std::snprintf(b, sizeof b, "d%d%c%c", int(dimg->format), op(depth.loadOp), op(stencil.loadOp)), s += b;
         gpu_profile_annotate(s + "]");
     }
+    {
+        auto enc_lop = [](VkAttachmentLoadOp o) -> uint32_t {
+            if (o == VK_ATTACHMENT_LOAD_OP_LOAD) return 0u;
+            if (o == VK_ATTACHMENT_LOAD_OP_CLEAR) return 1u;
+            if (o == VK_ATTACHMENT_LOAD_OP_DONT_CARE) return 2u;
+            return 3u;
+        };
+        const uint32_t f0 = (t.color_count && colors[0].imageView) ? uint32_t(formats[0]) : 0u;
+        const uint32_t df = dimg ? uint32_t(dimg->format) : 0u;
+        const uint32_t l0 = (t.color_count && colors[0].imageView) ? enc_lop(colors[0].loadOp) : 3u;
+        const uint32_t dl = dimg ? enc_lop(depth.loadOp) : 3u;
+        const uint64_t pk = (uint64_t(extent.width & 0x1FFFu) << 51) | (uint64_t(extent.height & 0x1FFFu) << 38) |
+                            (uint64_t(t.color_count & 0x7u) << 35) | (uint64_t(l0 & 0x3u) << 33) |
+                            (uint64_t(dl & 0x3u) << 31) | (uint64_t(f0 & 0x1FFu) << 22) |
+                            (uint64_t(df & 0x1FFu) << 13) | uint64_t(t.views.level[0] & 0xFu);
+        g_pass_hist[pk]++;
+        gpu_busy_pass_begin(cb, pk);
+    }
     pass_census(t, colors, formats, dimg, depth, stencil, extent);  // NX_PASS_CENSUS
     VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
     ri.renderArea = {{0, 0}, extent};
@@ -539,7 +559,20 @@ void dispatch(VkCommandBuffer cb, const Cmd& c) {
     bind_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout);
     if (gpu_profile_on()) gpu_profile_mark(cb, "compute " + cs->hash);
     flush_compute_barrier(cb);
+    uint64_t cs_tag = 0;
+    if (gpu_busy_on() && cs->hash.size() >= 8) {
+        for (int i = 0; i < 8; i++) {
+            char ch = cs->hash[i];
+            uint32_t nib = (ch >= '0' && ch <= '9') ? uint32_t(ch - '0')
+                         : (ch >= 'a' && ch <= 'f') ? uint32_t(10 + ch - 'a')
+                         : (ch >= 'A' && ch <= 'F') ? uint32_t(10 + ch - 'A')
+                                                    : 0u;
+            cs_tag = (cs_tag << 4) | nib;
+        }
+        gpu_busy_compute_begin(cb, cs_tag);
+    }
     if (!gpu_args || !written_indirect(cb, args)) p_vkCmdDispatch(cb, x, y, z);
+    if (gpu_busy_on() && cs_tag) gpu_busy_compute_end(cb);
     if (gpu_profile_on()) gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
 
     // Defer compute barrier until vertex/graphics consumption, read-after-write, or transfer.
@@ -1571,6 +1604,17 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     if (g_rendering && (need_break || targets_changed)) {
         (targets_changed ? g_stats.breaks_targets : g_stats.breaks_textures)++;
+        if (!targets_changed) {
+            static int s_tb_logs = 0;
+            if (s_tb_logs < 40) {
+                s_tb_logs++;
+                const uint32_t c0_fmt = (g_pass.color_count && g_pass_images[0]) ? g_pass_images[0]->nvn_format : 0u;
+                log("nvn/diag tex-break #%d f%llu: pass %ux%u c%u(f%#x w=%#x) vs=%s fs=%s g=%#x",
+                    s_tb_logs, (unsigned long long)g_frame.load(std::memory_order_relaxed),
+                    g_pass_extent.width, g_pass_extent.height, g_pass.color_count, c0_fmt, g_pass_written,
+                    vs ? vs->hash.c_str() : "-", fs ? fs->hash.c_str() : "-", gathered);
+            }
+        }
         // NX_CLEARS_V2: pending clears wait for the pass that takes them, or for one on their images (begin_rendering).
         if (clears_keep_pending())
             pass_end_only(cb, 1);
@@ -2302,6 +2346,31 @@ void draw_log_stats() {
             (unsigned long long)g_draw_prof.pipe_mru_hits,
             (unsigned long long)g_draw_prof.pipe_full_hits);
         g_draw_prof = {};
+        if (!g_pass_hist.empty()) {
+            std::vector<std::pair<uint64_t, uint64_t>> hv(g_pass_hist.begin(), g_pass_hist.end());
+            std::sort(hv.begin(), hv.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            uint64_t total_p = 0;
+            for (const auto& kv : hv) total_p += kv.second;
+            static constexpr char kOp[4] = {'L', 'C', 'D', '-'};
+            std::string hs;
+            const size_t n = std::min<size_t>(hv.size(), 10);
+            for (size_t i = 0; i < n; i++) {
+                const uint64_t pk = hv[i].first;
+                const uint32_t w = uint32_t((pk >> 51) & 0x1FFFu);
+                const uint32_t h = uint32_t((pk >> 38) & 0x1FFFu);
+                const uint32_t cc = uint32_t((pk >> 35) & 0x7u);
+                const uint32_t l0 = uint32_t((pk >> 33) & 0x3u);
+                const uint32_t dl = uint32_t((pk >> 31) & 0x3u);
+                const uint32_t f0 = uint32_t((pk >> 22) & 0x1FFu);
+                const uint32_t df = uint32_t((pk >> 13) & 0x1FFu);
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "%s%ux%u(c%u f%u/%u %c%c)=%.1f/f",
+                              i ? " " : "", w, h, cc, f0, df, kOp[l0], kOp[dl], double(hv[i].second) * inv_f);
+                hs += buf;
+            }
+            log("nvn pass-hist (%.1f/f, %zu keys): %s", double(total_p) * inv_f, hv.size(), hs.c_str());
+            g_pass_hist.clear();
+        }
     }
 }
 
@@ -2314,6 +2383,7 @@ void pass_end_only(VkCommandBuffer cb, int reason) {
         p_vkCmdEndRenderPass(cb);
     else
         p_vkCmdEndRendering(cb);
+    gpu_busy_pass_end(cb);
     g_rendering = false;
     s_pass_fresh_bake = false;
     s_pass_targets_ver = 0;
