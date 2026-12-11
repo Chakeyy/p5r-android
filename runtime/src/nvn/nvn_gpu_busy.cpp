@@ -4,6 +4,7 @@
 // own query pool, and the results are read when the slot is retired (no wait). When NX_GPU_PROFILE=4 or a draw trace
 // is active, per-pass and per-compute timestamps are also recorded into g_pass_pools[slot] and summarized on retire.
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -30,6 +31,7 @@ int32_t g_open_pass = -1;
 int32_t g_open_compute = -1;
 double g_period_ns = 1.0;
 double g_busy_ns = 0, g_span_ns = 0, g_present_ns = 0;  // present: the parts of submits that replay nothing
+std::atomic<int64_t> g_last_gpu_frame_ns{0};
 uint64_t g_parts = 0, g_not_ready = 0;
 
 struct PassGpuStat {
@@ -233,6 +235,16 @@ void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay) {
         first = std::min(first, t[0]), last = std::max(last, t[1]);
     }
     if (last > first) g_span_ns += double(last - first) * g_period_ns;
+    static int64_t s_cur_frame_gpu_ns = 0;
+    if (slot_parts_ms > 0.0) {
+        if (replay) {
+            s_cur_frame_gpu_ns += int64_t(slot_parts_ms * 1e6);
+        } else {
+            const int64_t total_ns = s_cur_frame_gpu_ns + int64_t(slot_parts_ms * 1e6);
+            s_cur_frame_gpu_ns = 0;
+            g_last_gpu_frame_ns.store(total_ns, std::memory_order_relaxed);
+        }
+    }
     const uint32_t pcnt = g_pass_cnt[slot];
     const bool was_traced = g_slot_traced[slot];
     g_slot_traced[slot] = false;
@@ -317,6 +329,10 @@ void gpu_busy_log(uint64_t frames) {
         g_trace_frames = 0;
     }
     g_busy_ns = g_span_ns = g_present_ns = 0, g_parts = g_not_ready = 0;
+}
+
+int64_t gpu_busy_last_frame_ns() {
+    return g_last_gpu_frame_ns.load(std::memory_order_relaxed);
 }
 
 }  // namespace nx::nvn

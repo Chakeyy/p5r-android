@@ -976,7 +976,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     const uint32_t cnt = std::min<uint32_t>(t.color_count, 8);
     const bool ui_draw = live_ui_draw(t);
     bool all = !b.has_dynamic;
-    if (!all && !live_flags() && !s_keep_hud_alpha && !s_exp3d &&
+    if (!all && !live_flags() && !s_exp3d &&
         b.dynamic_version == replay::g_dynamic_state_version &&
         b.last_mode == mode && b.last_indexed == indexed && b.last_tex_empty == tex_empty &&
         b.last_ui_draw == ui_draw &&
@@ -1053,7 +1053,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
         if (differs(b.depth_test != dt)) dc.set_depth_test_enable(cb, dt), b.depth_test = dt;
     }
     if (dc.depth_write_enable) {
-        const VkBool32 dw = (has_depth && eff_depth.depth_write) ? VK_TRUE : VK_FALSE;
+        const VkBool32 dw = (has_depth && eff_depth.depth_test && eff_depth.depth_write) ? VK_TRUE : VK_FALSE;
         if (differs(b.depth_write != dw)) dc.set_depth_write_enable(cb, dw), b.depth_write = dw;
     }
     if (dc.depth_compare_op) {
@@ -1190,7 +1190,10 @@ uint32_t compute_dont_care_color_mask(const Targets& tt, const ShaderInfo* vs, c
     }
     if (extent.width == UINT32_MAX || extent.width == 0 || extent.height == 0) return 0;
 
-    const bool window_only = (tt.color_count == 1 && !tt.depth && imgs[0] && imgs[0]->is_window_target);
+    uint32_t active_colors = 0;
+    for (uint32_t k = 0; k < tt.color_count; k++)
+        if (imgs[k]) active_colors++;
+    const bool window_only = (active_colors == 1 && !tt.depth && imgs[0] && imgs[0]->is_window_target);
     bool fullscreen_geom = fs->is_known_fullscreen_fs || vs->refl.inputs.empty() || (fs->is_copy_fs && window_only);
     if (!fullscreen_geom && fs->is_copy_fs && vs->is_passthrough_vs &&
         !g_state.attribs.empty() && !g_state.streams.empty()) {
@@ -1307,7 +1310,11 @@ uint32_t compute_dont_care_color_mask(const Targets& tt, const ShaderInfo* vs, c
     uint32_t dc_mask = 0;
     for (uint32_t k = 0; k < tt.color_count; k++) {
         if (!imgs[k]) continue;
-        if (g_state.color.blend_enable[k]) continue;
+        if (g_state.color.blend_enable[k]) {
+            const BlendTarget& bt = g_state.blend[k];
+            const bool opaque_blend = (bt.dst_rgb == 1 && bt.dst_a == 1 && bt.eq_rgb <= 1 && bt.eq_a <= 1);
+            if (!opaque_blend) continue;
+        }
         if (!(fs->refl.output_mask >> k & 1)) continue;
         const uint8_t req = format_channels_mask(fmts[k]);
         if ((g_state.mask.mask[k] & req) != req) continue;
@@ -1434,25 +1441,33 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     if (__builtin_expect(debug_shader_overrides_active(), 0)) {
         if (!debug_shader_overrides(shaders, fs, s_swapped_shaders)) return false;
     }
-    // NX_DISABLE_BLOOM=1 on P5R: skip the 12x/frame L0 RGBA16F separable bloom Gaussian blur passes (bcb82de5fe6caa5d).
-    // Clear each skipped target to black once after any real pass writes it so downstream combine/tonemap sees clean 0.
-    if (bloom_disabled_env() && fs && fs->is_p5r_bloom_blur && t.color_count == 1 && !t.depth && t.colors[0]) {
-        if (GpuImage* bimg = image_of(t.colors[0]);
-            bimg && bimg->format == VK_FORMAT_R16G16B16A16_SFLOAT && bimg->width <= 480 && bimg->height <= 270) {
-            if (clears_pending_image(bimg)) {
-                pass_end_for_transfer(cb);
-                clears_flush_image(cb, t.colors[0]);
-                bimg->bloom_cleared = false;
+    // NX_DISABLE_BLOOM=1 on P5R: skip the L0 separable bloom Gaussian blur passes (bcb82de5fe6caa5d).
+    // P5R binds color_count=2 with slot 1 null (VK_ATTACHMENT_UNUSED), so check that only slot 0 is non-null,
+    // and accept both RGBA16F and native B10G11R11_UFLOAT_PACK32.
+    if (bloom_disabled_env() && fs && fs->is_p5r_bloom_blur && t.color_count >= 1 && !t.depth && t.colors[0]) {
+        bool only_c0 = true;
+        for (uint32_t k = 1; k < t.color_count && k < 8; k++)
+            if (t.colors[k]) { only_c0 = false; break; }
+        if (only_c0) {
+            if (GpuImage* bimg = image_of(t.colors[0]);
+                bimg &&
+                (bimg->format == VK_FORMAT_R16G16B16A16_SFLOAT || bimg->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32) &&
+                bimg->width <= 480 && bimg->height <= 270) {
+                if (clears_pending_image(bimg)) {
+                    pass_end_for_transfer(cb);
+                    clears_flush_image(cb, t.colors[0]);
+                    bimg->bloom_cleared = false;
+                }
+                if (!bimg->bloom_cleared || bimg->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    pass_end_for_transfer(cb);
+                    clear_image(cb, *bimg);
+                    transition(cb, *bimg, VK_IMAGE_LAYOUT_GENERAL);
+                    bimg->rendered = true;
+                    bimg->bloom_cleared = true;
+                }
+                g_bloom_blur_skipped++;
+                return skip_draw();
             }
-            if (!bimg->bloom_cleared || bimg->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                pass_end_for_transfer(cb);
-                clear_image(cb, *bimg);
-                transition(cb, *bimg, VK_IMAGE_LAYOUT_GENERAL);
-                bimg->rendered = true;
-                bimg->bloom_cleared = true;
-            }
-            g_bloom_blur_skipped++;
-            return skip_draw();
         }
     }
     const ProgramLayout& layout = (shaders == s_cached_shaders) ? *layout_ptr : program_layout(*shaders);
@@ -1517,7 +1532,9 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     Targets detached;
     const Targets* tp = &t;
     const DepthStencilInfo& d = g_state.depth;
-    if (!d.depth_test && !d.depth_write && !d.stencil_test) {
+    // Per Vulkan/NVN semantics, depth_test == 0 disables depth writes even when depth_write == 1
+    // (P5R leaves depth_write=1 on 2D HUD draws, which otherwise splits P30->P31->P32 into 3 passes).
+    if (!d.depth_test && !d.stencil_test) {
         if (t.depth != 0) {
             GpuImage* dimg = image_of(t.depth);
             bool sampled = false;
@@ -2014,7 +2031,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 
     const bool exp_draw = s_exp3d && g_state.depth.depth_test && g_pass_extent.width == 960;
     const bool skip_dynamic =
-        g_bound.has_dynamic && !live_flags() && !s_keep_hud_alpha && !s_exp3d &&
+        g_bound.has_dynamic && !live_flags() && !s_exp3d &&
         g_bound.dynamic_version == replay::g_dynamic_state_version &&
         g_bound.last_mode == mode && g_bound.last_indexed == indexed &&
         g_bound.last_tex_empty == tex_empty && g_bound.last_ui_draw == ui_draw &&
@@ -2424,6 +2441,11 @@ void draw_end_rendering(VkCommandBuffer cb, int reason) {  // and the pending cl
     clears_flush(cb);
 }
 bool pass_open() { return g_rendering; }
+
+void draw_invalidate_compute_state() {
+    g_last_compute_pipeline = VK_NULL_HANDLE;
+    sets_invalidate_compute();
+}
 // A layout change (and the clear or upload after it) about to be recorded while a pass is open in the same command
 // buffer: Vulkan allows neither inside a render pass instance (VUID-vkCmdPipelineBarrier-None-07889,
 // VUID-vkCmdClearColorImage-renderpass). Textures made or first filled while the draw's descriptor sets are built

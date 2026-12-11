@@ -375,10 +375,10 @@ static uint64_t s_stream_evict_epoch = 0;
 static const uint8_t* s_stream_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 static const uint8_t* s_stream_hi = nullptr;
 
-constexpr size_t kVertexCacheSlots = 512;
+constexpr size_t kVertexCacheSlots = 2048;
 static StreamCacheEntry s_vertex_cache[kVertexCacheSlots];
 static uint64_t s_vertex_valid_words[kVertexCacheSlots / 64] = {};
-static uint32_t s_vertex_group_mask = 0;
+static uint64_t s_vertex_group_mask = 0;
 static uint64_t s_vertex_page_bloom = 0;
 
 inline uint64_t vertex_bloom_bit(const uint8_t* p) {
@@ -419,9 +419,9 @@ void stream_cache_invalidate(const uint8_t* p, uint64_t size) {
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16) &&
         !(s_vertex_page_bloom & vertex_bloom_bit(p)))
         return;
-    uint32_t gm = s_vertex_group_mask;
+    uint64_t gm = s_vertex_group_mask;
     while (gm) {
-        const size_t w = uint32_t(__builtin_ctz(gm));
+        const size_t w = uint32_t(__builtin_ctzll(gm));
         gm &= gm - 1;
         uint64_t vm = s_vertex_valid_words[w];
         while (vm) {
@@ -436,7 +436,7 @@ void stream_cache_invalidate(const uint8_t* p, uint64_t size) {
                 s_vertex_valid_words[w] &= ~(1ull << bit);
             }
         }
-        if (!s_vertex_valid_words[w]) s_vertex_group_mask &= ~(1u << w);
+        if (!s_vertex_valid_words[w]) s_vertex_group_mask &= ~(1ull << w);
     }
 }
 
@@ -530,7 +530,7 @@ bool draw_inputs(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, const C
                 s_vertex_cache[put_idx] = s_stream_cache[s];
                 const size_t w = put_idx >> 6;
                 s_vertex_valid_words[w] |= 1ull << (put_idx & 63);
-                s_vertex_group_mask |= 1u << w;
+                s_vertex_group_mask |= 1ull << w;
                 if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p + r.size) - 1) >> 16))
                     s_vertex_page_bloom |= vertex_bloom_bit(p);
                 else

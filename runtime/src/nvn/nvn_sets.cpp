@@ -532,10 +532,10 @@ static const uint8_t* s_ubo_hi = nullptr;
 static const uint8_t* s_ssbo_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 static const uint8_t* s_ssbo_hi = nullptr;
 
-constexpr size_t kAddrUboCacheSlots = 256;
+constexpr size_t kAddrUboCacheSlots = 1024;
 static SlotBufferCache s_addr_ubo_cache[kAddrUboCacheSlots];
 static uint64_t s_addr_ubo_valid_words[kAddrUboCacheSlots / 64] = {};
-static uint32_t s_addr_ubo_group_mask = 0;
+static uint64_t s_addr_ubo_group_mask = 0;
 static uint64_t s_addr_ubo_page_bloom = 0;
 
 inline uint64_t ubo_bloom_bit(const uint8_t* p) {
@@ -984,7 +984,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         s_addr_ubo_cache[put_idx] = s_ubo_cache[st][b.nvn.index];
                         const size_t w = put_idx >> 6;
                         s_addr_ubo_valid_words[w] |= 1ull << (put_idx & 63);
-                        s_addr_ubo_group_mask |= 1u << w;
+                        s_addr_ubo_group_mask |= 1ull << w;
                         if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p + copy_sz) - 1) >> 16))
                             s_addr_ubo_page_bloom |= ubo_bloom_bit(p);
                         else
@@ -1202,6 +1202,10 @@ uint64_t g_sets_bind_calls = 0, g_sets_bound = 0, g_sets_bind_skipped = 0;
 
 void sets_invalidate_bound() {
     g_bound_sets[0] = BoundSets{};
+    g_bound_sets[1] = BoundSets{};
+}
+
+void sets_invalidate_compute() {
     g_bound_sets[1] = BoundSets{};
 }
 
@@ -1727,10 +1731,10 @@ struct LastIndexEntry {
     bool is_cached = false;
     Upload upload{};
 };
-constexpr size_t kIndexCacheSlots = 512;
+constexpr size_t kIndexCacheSlots = 2048;
 static LastIndexEntry s_index_cache[kIndexCacheSlots];
 static uint64_t s_index_valid_words[kIndexCacheSlots / 64] = {};
-static uint32_t s_index_group_mask = 0;
+static uint64_t s_index_group_mask = 0;
 static uint64_t s_index_frame_id = 0;
 static uint64_t s_index_evict_epoch = 0;
 static const uint8_t* s_index_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
@@ -1748,9 +1752,9 @@ void index_cache_invalidate(const uint8_t* p, uint64_t size) {
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16) &&
         !(s_index_page_bloom & index_bloom_bit(p)))
         return;
-    uint32_t gm = s_index_group_mask;
+    uint64_t gm = s_index_group_mask;
     while (gm) {
-        const size_t w = uint32_t(__builtin_ctz(gm));
+        const size_t w = uint32_t(__builtin_ctzll(gm));
         gm &= gm - 1;
         uint64_t m = s_index_valid_words[w];
         while (m) {
@@ -1765,7 +1769,7 @@ void index_cache_invalidate(const uint8_t* p, uint64_t size) {
                 s_index_valid_words[w] &= ~(1ull << bit);
             }
         }
-        if (!s_index_valid_words[w]) s_index_group_mask &= ~(1u << w);
+        if (!s_index_valid_words[w]) s_index_group_mask &= ~(1ull << w);
     }
 }
 
@@ -1794,9 +1798,9 @@ void sets_invalidate_range(const uint8_t* p, uint64_t size) {
         if (s_addr_ubo_group_mask) {
             const bool same_page = (reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16);
             if (!same_page || (s_addr_ubo_page_bloom & ubo_bloom_bit(p))) {
-                uint32_t gm = s_addr_ubo_group_mask;
+                uint64_t gm = s_addr_ubo_group_mask;
                 while (gm) {
-                    const size_t w = uint32_t(__builtin_ctz(gm));
+                    const size_t w = uint32_t(__builtin_ctzll(gm));
                     gm &= gm - 1;
                     uint64_t m = s_addr_ubo_valid_words[w];
                     while (m) {
@@ -1810,7 +1814,7 @@ void sets_invalidate_range(const uint8_t* p, uint64_t size) {
                             s_addr_ubo_valid_words[w] &= ~(1ull << bit);
                         }
                     }
-                    if (!s_addr_ubo_valid_words[w]) s_addr_ubo_group_mask &= ~(1u << w);
+                    if (!s_addr_ubo_valid_words[w]) s_addr_ubo_group_mask &= ~(1ull << w);
                 }
             }
         }
@@ -1878,7 +1882,7 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
     s_index_cache[put_idx] = {p, c.a[0], bytes, c.mask, cur_gen, cur_frame_id, cur_evict_epoch, cached_buf, in.index};
     const size_t w = put_idx >> 6;
     s_index_valid_words[w] |= 1ull << (put_idx & 63);
-    s_index_group_mask |= 1u << w;
+    s_index_group_mask |= 1ull << w;
     if (p < s_index_lo) s_index_lo = p;
     if (p + bytes > s_index_hi) s_index_hi = p + bytes;
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p + bytes) - 1) >> 16))

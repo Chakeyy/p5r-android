@@ -192,6 +192,7 @@ std::vector<WriteBack>& separate_write_backs();  // NX_COMPUTE_SEPARATE=1: a wri
 void sets_begin_submit();
 void sets_abort_draw();
 void sets_invalidate_bound();
+void sets_invalidate_compute();
 void sets_invalidate_range(const uint8_t* p, uint64_t size);
 void sets_log();
 // nvn_draw.cpp: `img` is a target of the open pass that a draw or clear of the pass wrote.

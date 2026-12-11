@@ -297,10 +297,62 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             (unsigned long long)t.storage_size);
         return;
     }
-    if (decode) {  // every level's blocks -> texels, tightly packed, then copied as an uncompressed image
-        uint32_t tb = bc_decoded_bytes(t.format), slices = img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : img.layers;
+    if (decode) {  // every level's blocks -> texels (or ASTC 4x4 blocks on Mali), tightly packed, then copied
+        const bool is_3d = img.view_type == VK_IMAGE_VIEW_TYPE_3D;
+        const bool astc_out = bc_astc_transcode(t.format);
+        const uint32_t tb = bc_decoded_bytes(t.format);
+        const uint32_t slices = is_3d ? layers : img.layers;
+        if (!pass_open() && bc_gpu_can_decode(t.format)) {
+            const uint32_t src_bpb = bc_gpu_src_block_bytes(t.format);
+            std::vector<BcGpuLevel> gpu_lvls;
+            gpu_lvls.reserve(levels.size());
+            uint64_t total_blocks = 0;
+            for (uint32_t k = 0; k < levels.size() && k < img.levels; k++) {
+                const uint32_t lbw = (levels[k].width + 3u) / 4u;
+                const uint32_t lbh = (levels[k].height + 3u) / 4u;
+                BcGpuLevel gl{};
+                gl.src_block_offset = uint32_t(total_blocks);
+                gl.width = levels[k].width;
+                gl.height = levels[k].height;
+                gl.slices = slices;
+                gl.mip_level = k;
+                gl.base_layer = 0;
+                gl.is_3d = is_3d;
+                gpu_lvls.push_back(gl);
+                total_blocks += uint64_t(lbw) * lbh * slices;
+            }
+            if (src_bpb && total_blocks >= 64ull && !gpu_lvls.empty()) {
+                const uint64_t raw_bytes = total_blocks * src_bpb;
+                Upload u = texture_stage(raw_bytes);
+                if (u.ptr) {
+                    for (size_t i = 0; i < gpu_lvls.size(); i++) {
+                        const BcGpuLevel& gl = gpu_lvls[i];
+                        const uint64_t lb_blocks =
+                            uint64_t((gl.width + 3u) / 4u) * ((gl.height + 3u) / 4u) * gl.slices;
+                        const uint64_t lb_bytes = lb_blocks * src_bpb;
+                        uint8_t* dst = u.ptr + uint64_t(gl.src_block_offset) * src_bpb;
+                        if (levels[i].offset + lb_bytes <= linear.size()) {
+                            plat::fast_memcpy(dst, linear.data() + levels[i].offset, lb_bytes);
+                        } else {
+                            const uint64_t avail =
+                                levels[i].offset < linear.size() ? linear.size() - levels[i].offset : 0ull;
+                            if (avail) plat::fast_memcpy(dst, linear.data() + levels[i].offset, avail);
+                            if (avail < lb_bytes) std::memset(dst + avail, 0, lb_bytes - avail);
+                        }
+                    }
+                    if (bc_gpu_decode_levels(cb, t.format, img, u, raw_bytes, gpu_lvls.data(),
+                                             uint32_t(gpu_lvls.size()))) {
+                        return;
+                    }
+                }
+            }
+        }
+        auto level_bytes = [&](uint32_t lw, uint32_t lh, uint32_t sl) -> uint64_t {
+            if (astc_out) return uint64_t((lw + 3u) / 4u) * ((lh + 3u) / 4u) * sl * 16ull;
+            return uint64_t(lw) * lh * sl * tb;
+        };
         uint64_t total = 0;
-        for (const auto& l : levels) total += uint64_t(l.width) * l.height * slices * tb;
+        for (const auto& l : levels) total += level_bytes(l.width, l.height, slices);
         Upload u = texture_stage(total);
         if (!u.ptr) return;
         uint64_t at = 0;
@@ -308,10 +360,10 @@ void upload_texture(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint64_
             bc_decode(t.format, linear.data() + levels[k].offset, levels[k].width, levels[k].height, slices, u.ptr + at);
             VkBufferImageCopy r{};
             r.bufferOffset = u.offset + at;
-            r.imageSubresource = {img.aspect, k, 0, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? 1u : img.layers};
-            r.imageExtent = {levels[k].width, levels[k].height, img.view_type == VK_IMAGE_VIEW_TYPE_3D ? layers : 1u};
+            r.imageSubresource = {img.aspect, k, 0, is_3d ? 1u : img.layers};
+            r.imageExtent = {levels[k].width, levels[k].height, is_3d ? layers : 1u};
             copies.push_back(r);
-            at += uint64_t(levels[k].width) * levels[k].height * slices * tb;
+            at += level_bytes(levels[k].width, levels[k].height, slices);
         }
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         p_vkCmdCopyBufferToImage(cb, u.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(copies.size()),
@@ -361,9 +413,62 @@ bool upload_region(VkCommandBuffer cb, const Texture& t, GpuImage& img, uint32_t
     const bool widen = t.format == 0x3f && img.format == VK_FORMAT_R16G16B16A16_SFLOAT && !img.alpha_from_r;
     Upload u;
     uint32_t texel_w = bw, texel_h = bh;  // the staged data's block, in texels
-    if (bc_host_decode(t.format)) {
+    if (bc_astc_transcode(t.format)) {
+        if (!pass_open() && bc_gpu_can_decode(t.format) && blocks >= 64ull) {
+            const uint32_t src_bpb = bc_gpu_src_block_bytes(t.format);
+            const uint64_t raw_bytes = blocks * src_bpb;
+            Upload u_gpu = src_bpb ? texture_stage(raw_bytes) : Upload{};
+            if (u_gpu.ptr) {
+                plat::fast_memcpy(u_gpu.ptr, src, raw_bytes);
+                const uint32_t layer = is3d ? 0u : std::min(z + layer0, img.layers - 1u);
+                const uint32_t copy_slices = is3d ? d : std::min(d, img.layers - layer);
+                BcGpuLevel gl{};
+                gl.src_block_offset = 0;
+                gl.width = w;
+                gl.height = h;
+                gl.slices = copy_slices;
+                gl.mip_level = level;
+                gl.base_layer = layer;
+                gl.dst_x = x;
+                gl.dst_y = y;
+                gl.dst_z = is3d ? z : 0u;
+                gl.copy_width = std::min(w, lw - x);
+                gl.copy_height = std::min(h, lh - y);
+                gl.is_3d = is3d;
+                if (bc_gpu_decode_levels(cb, t.format, img, u_gpu, raw_bytes, &gl, 1u)) return true;
+            }
+        }
+        u = texture_stage(blocks * 16ull);
+        if (!u.ptr) return false;
+        bc_decode(t.format, src, w, h, d, u.ptr);
+        texel_w = 4, texel_h = 4;
+    } else if (bc_host_decode(t.format)) {
+        if (!pass_open() && bc_gpu_can_decode(t.format) && blocks >= 64ull) {
+            const uint64_t raw_bytes = blocks * 16ull;
+            Upload u_gpu = texture_stage(raw_bytes);
+            if (u_gpu.ptr) {
+                plat::fast_memcpy(u_gpu.ptr, src, raw_bytes);
+                const uint32_t layer = is3d ? 0u : std::min(z + layer0, img.layers - 1u);
+                const uint32_t copy_slices = is3d ? d : std::min(d, img.layers - layer);
+                BcGpuLevel gl{};
+                gl.src_block_offset = 0;
+                gl.width = w;
+                gl.height = h;
+                gl.slices = copy_slices;
+                gl.mip_level = level;
+                gl.base_layer = layer;
+                gl.dst_x = x;
+                gl.dst_y = y;
+                gl.dst_z = is3d ? z : 0u;
+                gl.copy_width = std::min(w, lw - x);
+                gl.copy_height = std::min(h, lh - y);
+                gl.is_3d = is3d;
+                if (bc_gpu_decode_levels(cb, t.format, img, u_gpu, raw_bytes, &gl, 1u)) return true;
+            }
+        }
         uint32_t tb = bc_decoded_bytes(t.format);
         u = texture_stage(uint64_t(w) * h * d * tb);
+        if (!u.ptr) return false;
         bc_decode(t.format, src, w, h, d, u.ptr);
         texel_w = texel_h = 1;
     } else if (astc_decoded(t.format)) {

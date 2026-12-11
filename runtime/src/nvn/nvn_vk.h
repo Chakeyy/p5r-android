@@ -177,11 +177,12 @@ void present_pass_release();  // its views of the swapchain images, before the s
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).
-bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample (BC6H excepted)
+bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample
+bool bc_astc_transcode(uint32_t nvn_format);      // BC1/BC1a/BC3/BC7 transcoded to native ASTC 4x4 on Mali
 VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instead
-uint32_t bc_decoded_bytes(uint32_t nvn_format);   // bytes per texel of that
+uint32_t bc_decoded_bytes(uint32_t nvn_format);   // bytes per texel (or 16 per 4x4 block when bc_astc_transcode)
 void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t slices,
-               uint8_t* out);  // tightly packed blocks -> tightly packed texels
+               uint8_t* out, bool* all_opaque_out = nullptr);  // tightly packed blocks -> tightly packed texels
 bool bc_view_format(const GpuImage& img, uint32_t nvn, VkFormat& out);  // a view of a decoded image
 
 // Per-submit upload memory (host visible, coherent), reset at every submit: data the replayed commands read from
@@ -191,6 +192,28 @@ struct Upload {
     uint64_t offset = 0;
     uint8_t* ptr = nullptr;
 };
+
+// nvn_bc_gpu.cpp: GPU compute BC7/BC6H/BC1/BC1a/BC3 -> ASTC 4x4 transcoder/decoder.
+struct BcGpuLevel {
+    uint32_t src_block_offset = 0;  // offset in source blocks from Upload::offset
+    uint32_t width = 0;             // source block grid width in texels
+    uint32_t height = 0;            // source block grid height in texels
+    uint32_t slices = 1;            // layerCount (2D/array/cube) or depth (3D)
+    uint32_t mip_level = 0;
+    uint32_t base_layer = 0;
+    uint32_t dst_x = 0;
+    uint32_t dst_y = 0;
+    uint32_t dst_z = 0;
+    uint32_t copy_width = 0;        // 0 = use width
+    uint32_t copy_height = 0;       // 0 = use height
+    bool is_3d = false;
+};
+uint32_t bc_gpu_src_block_bytes(uint32_t nvn_format);
+bool bc_gpu_can_decode(uint32_t nvn_format);
+bool bc_gpu_blocks_all_opaque(uint32_t nvn_format, const uint8_t* blocks, uint64_t block_count);
+bool bc_gpu_decode_levels(VkCommandBuffer cb, uint32_t nvn_format, GpuImage& img, const Upload& src,
+                          uint64_t total_raw_bytes, const BcGpuLevel* levels, uint32_t level_count);
+void draw_invalidate_compute_state();
 // What it is bound as, and GPU copies within it and dispatch arguments read from it (nvn_written.cpp).
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -217,6 +240,7 @@ VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorSet ssbo_descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorPool make_descriptor_pool();
 bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&by_type)[16]);  // descriptors of a layout, by VkDescriptorType (nvn_pipeline.cpp)
+void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count);
 
 // A lost device or a submit running past 2 s: the process ends at once (docs/nvn/DEBUG.md #22).
 [[noreturn]] void gpu_hung(const char* why);
@@ -464,6 +488,7 @@ void gpu_busy_compute_begin(VkCommandBuffer cb, uint64_t shader_tag);
 void gpu_busy_compute_end(VkCommandBuffer cb);
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay);
 void gpu_busy_log(uint64_t frames);
+int64_t gpu_busy_last_frame_ns();
 // NX_GPU_PROBE=1: fixed compute jobs timed in each present, the GPU clock and its memory bandwidth from inside
 // (nvn_gpu_probe.cpp).
 bool gpu_probe_on();

@@ -12,9 +12,11 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "nvn_pipeline.h"
+#include "nvn_vk.h"
 
 namespace nx::nvn {
 
@@ -804,7 +806,196 @@ bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::ve
     return true;
 }
 
-std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
+// Rewrite GLSL.std.450 FMin/FMax/FClamp -> NMin/NMax/NClamp (Maxwell NaN semantics) and clamp scalar Log2 inputs to
+// FLT_MIN (1.175e-38f) so 0 * Log2(0) never generates NaN on Mali/Xclipse fragment shaders.
+bool patch_maxwell_nan_safe(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImport = 11, OpExtInst = 12, OpEntryPointOp = 15, OpConstant = 43, ModelFragment = 4,
+        GlslLog2 = 30, GlslFMin = 37, GlslFMax = 40, GlslFClamp = 43,
+        GlslNMin = 79, GlslNMax = 80, GlslNClamp = 81,
+    };
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t glsl_id = 0, f32 = 0;
+    bool is_fragment = false;
+    size_t first_function = in.size();
+    bool has_minmax = false, has_log2_f32 = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInstImport && n.len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (n.op == OpEntryPointOp && n.len >= 3) {
+            is_fragment |= (w[1] == ModelFragment);
+        } else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) {
+            f32 = w[1];
+        } else if (n.op == OpFunction) {
+            first_function = std::min(first_function, n.at);
+        } else if (n.op == OpExtInst && n.len >= 6 && glsl_id && w[3] == glsl_id) {
+            if (w[4] == GlslFMin || w[4] == GlslFMax || w[4] == GlslFClamp) has_minmax = true;
+            else if (w[4] == GlslLog2 && n.len == 6 && f32 && w[1] == f32) has_log2_f32 = true;
+        }
+    }
+    if (!is_fragment || !glsl_id || first_function >= in.size() || (!has_minmax && !has_log2_f32)) return false;
+
+    uint32_t bound = in[3];
+    const uint32_t eps_id = has_log2_f32 ? bound++ : 0u;
+    out.clear();
+    out.reserve(in.size() + (has_log2_f32 ? 64 : 0));
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (n.at == first_function && eps_id) {
+            out.insert(out.end(), {(4u << 16) | OpConstant, f32, eps_id, 0x00800000u});
+        }
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInst && n.len >= 6 && w[3] == glsl_id) {
+            if (w[4] == GlslFMin || w[4] == GlslFMax || w[4] == GlslFClamp) {
+                const uint32_t repl = w[4] == GlslFMin ? GlslNMin : (w[4] == GlslFMax ? GlslNMax : GlslNClamp);
+                out.insert(out.end(), w, w + n.len);
+                out[out.size() - n.len + 4] = repl;
+                continue;
+            }
+            if (w[4] == GlslLog2 && n.len == 6 && w[1] == f32 && eps_id) {
+                const uint32_t clamped = bound++;
+                out.insert(out.end(), {(7u << 16) | OpExtInst, f32, clamped, glsl_id, GlslNMax, w[5], eps_id});
+                out.insert(out.end(), {w[0], w[1], w[2], w[3], w[4], clamped});
+                continue;
+            }
+        }
+        out.insert(out.end(), w, w + n.len);
+    }
+    out[3] = bound;
+    return true;
+}
+
+// Clamp fragment outputs targeting R11G11B10F (NVN 0x3f) via GLSL NClamp(0.0, 64512.0) so NaN/negative/Inf values
+// cannot corrupt native B10G11R11_UFLOAT_PACK32 or poison downstream RGBA16F blurs on Mali/Xclipse.
+bool clamp_ufloat_fragment_outputs(const std::vector<uint32_t>& in, uint32_t ufloat_mask, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPointOp = 15,
+        OpConstant = 43, OpConstantComposite = 44, OpStore = 62,
+        StorageOutput = 3, ModelFragment = 4, GlslNClamp = 81,
+    };
+    if (in.size() < 5 || !ufloat_mask) return false;
+
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+
+    uint32_t glsl_id = 0, f32 = 0, v4f = 0, ptr_f32 = 0, ptr_v4f = 0;
+    bool is_fragment = false;
+    size_t mem_model_at = in.size();
+    size_t first_function = in.size();
+    std::unordered_map<uint32_t, uint32_t> location;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInstImport && n.len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (n.op == OpMemoryModel) {
+            mem_model_at = std::min(mem_model_at, n.at);
+        } else if (n.op == OpEntryPointOp && n.len >= 3) {
+            is_fragment |= (w[1] == ModelFragment);
+        } else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) {
+            location[w[1]] = w[3];
+        } else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) {
+            f32 = w[1];
+        } else if (n.op == OpTypeVector && n.len == 4 && f32 && w[2] == f32 && w[3] == 4) {
+            v4f = w[1];
+        } else if (n.op == OpTypePointer && n.len == 4 && w[2] == StorageOutput) {
+            if (f32 && w[3] == f32) ptr_f32 = w[1];
+            else if (v4f && w[3] == v4f) ptr_v4f = w[1];
+        } else if (n.op == OpFunction) {
+            first_function = std::min(first_function, n.at);
+        }
+    }
+    if (!is_fragment || !f32 || first_function == in.size() || (!glsl_id && mem_model_at == in.size())) return false;
+
+    std::unordered_map<uint32_t, bool> out_ptrs;  // ptr id -> true if vec4, false if scalar f32
+    bool need_vec4 = false;
+    bool any_store = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpVariable && n.len >= 4 && w[3] == StorageOutput) {
+            const bool is_vec = (ptr_v4f && w[1] == ptr_v4f);
+            if (!is_vec && !(ptr_f32 && w[1] == ptr_f32)) continue;
+            auto lit = location.find(w[2]);
+            if (lit == location.end() || lit->second >= 8 || !((ufloat_mask >> lit->second) & 1u)) continue;
+            out_ptrs[w[2]] = is_vec;
+        } else if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 5 && out_ptrs.count(w[3])) {
+            if (out_ptrs[w[3]]) out_ptrs[w[2]] = false;
+        } else if (n.op == OpStore && n.len >= 3) {
+            auto pit = out_ptrs.find(w[1]);
+            if (pit != out_ptrs.end()) {
+                any_store = true;
+                need_vec4 |= pit->second;
+            }
+        }
+    }
+    if (!any_store) return false;
+
+    uint32_t bound = in[3];
+    const bool inject_glsl = (glsl_id == 0);
+    if (inject_glsl) glsl_id = bound++;
+    const uint32_t c_zero_f = bound++;
+    const uint32_t c_max_f = bound++;
+    uint32_t c_zero_v4 = 0, c_max_v4 = 0;
+    std::vector<uint32_t> consts;
+    consts.insert(consts.end(), {
+        (4u << 16) | OpConstant, f32, c_zero_f, 0x00000000u,  // 0.0f
+        (4u << 16) | OpConstant, f32, c_max_f, 0x477C0000u,   // 64512.0f (max finite 10-bit B in B10G11R11_UFLOAT)
+    });
+    if (need_vec4 && v4f) {
+        c_zero_v4 = bound++;
+        c_max_v4 = bound++;
+        consts.insert(consts.end(), {
+            (7u << 16) | OpConstantComposite, v4f, c_zero_v4, c_zero_f, c_zero_f, c_zero_f, c_zero_f,
+            (7u << 16) | OpConstantComposite, v4f, c_max_v4, c_max_f, c_max_f, c_max_f, c_max_f,
+        });
+    }
+
+    out.clear();
+    out.reserve(in.size() + consts.size() + 48);
+    out.assign(in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (inject_glsl && n.at == mem_model_at) {
+            out.insert(out.end(), {(6u << 16) | OpExtInstImport, glsl_id,
+                                   0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u});
+        }
+        if (n.at == first_function) out.insert(out.end(), consts.begin(), consts.end());
+        if (n.op == OpStore && n.len >= 3) {
+            auto pit = out_ptrs.find(in[n.at + 1]);
+            if (pit != out_ptrs.end()) {
+                const bool is_vec = pit->second;
+                const uint32_t ty = is_vec ? v4f : f32;
+                const uint32_t lo = is_vec ? c_zero_v4 : c_zero_f;
+                const uint32_t hi = is_vec ? c_max_v4 : c_max_f;
+                const uint32_t clamped = bound++;
+                out.insert(out.end(), {(8u << 16) | OpExtInst, ty, clamped, glsl_id, GlslNClamp, in[n.at + 2], lo, hi});
+                std::vector<uint32_t> w(in.begin() + long(n.at), in.begin() + long(n.at + n.len));
+                w[2] = clamped;
+                out.insert(out.end(), w.begin(), w.end());
+                continue;
+            }
+        }
+        out.insert(out.end(), in.begin() + long(n.at), in.begin() + long(n.at + n.len));
+    }
+    out[3] = bound;
+    return true;
+}
+
+std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs,
+                                    uint32_t ufloat_outputs) {
     std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
     if (strip_interlock(code, next)) code.swap(next);
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
@@ -882,6 +1073,21 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         static int fp16_logs = 0;
         if (fp16_logs++ < 10) log("nvn/vk: shader %s (%s): injected FP16 RelaxedPrecision decorations",
                                   s->hash.c_str(), is_bloom_postfx ? "bloom/postfx" : "general");
+    }
+    static const bool maxwell_nan_safe = [] {
+        if (const char* e = std::getenv("NX_MAXWELL_NAN_SAFE")) return e[0] != '0';
+        return is_mali() || is_xclipse();
+    }();
+    if (maxwell_nan_safe && s->stage == ShaderStage::Fragment && patch_maxwell_nan_safe(code, next)) {
+        code.swap(next);
+    }
+    if ((is_mali() || is_xclipse()) && s->stage == ShaderStage::Fragment && ufloat_outputs &&
+        clamp_ufloat_fragment_outputs(code, ufloat_outputs, next)) {
+        code.swap(next);
+        static int ufloat_logs = 0;
+        if (ufloat_logs++ < 10)
+            log("nvn/vk: shader %s: clamped R11G11B10F HDR output(s) %#x with NClamp(0, 64512)",
+                s->hash.c_str(), ufloat_outputs);
     }
     return code;
 }
