@@ -375,7 +375,7 @@ static uint64_t s_stream_evict_epoch = 0;
 static const uint8_t* s_stream_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 static const uint8_t* s_stream_hi = nullptr;
 
-constexpr size_t kVertexCacheSlots = 2048;
+constexpr size_t kVertexCacheSlots = 1024;
 static StreamCacheEntry s_vertex_cache[kVertexCacheSlots];
 static uint64_t s_vertex_valid_words[kVertexCacheSlots / 64] = {};
 static uint64_t s_vertex_group_mask = 0;

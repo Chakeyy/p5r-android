@@ -452,11 +452,19 @@ void draw_trace_line(const Targets& t, bool indexed, const Cmd& c, const ShaderI
                       (unsigned long long)v[0], (unsigned long long)v[2]);
         cond = b;
     }
+    std::string c1_info;
+    if (t.color_count >= 2 && t.colors[1]) {
+        const Texture* t1 = get<Texture>(t.colors[1]);
+        char b[64];
+        std::snprintf(b, sizeof b, " c1 %llx f%x", (unsigned long long)t.colors[1], t1 ? t1->format : 0);
+        c1_info = b;
+    }
     verts = cond + verts;
-    log("td: frame %llu draw %llu tgt %llx %ux%u f%x depth %llx f%x test %u write %u func %u stencil %u offset %u "
+    log("td: frame %llu draw %llu tgt %llx %ux%u f%x%s depth %llx f%x test %u write %u func %u stencil %u offset %u "
         "(%g %g %g) blend %u (%u %u %u %u) eq %u %u mask %x sc %d %d %d %d alpha %u vp %d %d %d %d vs %s fs %s %s %d%s |%s",
         (unsigned long long)g_frame.load(), (unsigned long long)g_stats.done, (unsigned long long)t.colors[0],
-        t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0, (unsigned long long)t.depth, dt ? dt->format : 0,
+        t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0, c1_info.c_str(),
+        (unsigned long long)t.depth, dt ? dt->format : 0,
         d.depth_test, d.depth_write, d.depth_func, d.stencil_test, g_state.polygon.offset_enables, g_state.bias_factor,
         g_state.bias_units, g_state.bias_clamp, g_state.color.blend_enable[0], b0.src_rgb, b0.dst_rgb, b0.src_a, b0.dst_a,
         b0.eq_rgb, b0.eq_a, g_state.mask.mask[0], g_state.has_scissor ? g_state.scissor[0] : -1, g_state.scissor[1],

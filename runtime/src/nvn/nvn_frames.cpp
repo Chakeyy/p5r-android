@@ -882,9 +882,9 @@ uint64_t frame_descriptor_epoch(bool force_rotate) {
 uint64_t frame_ssbo_descriptor_epoch(bool force_rotate) {
     if (!async_gpu()) return ++g_ssbo_desc_epoch;
     DescBank& b = g_ssbo_desc_banks[g_active_ssbo_bank];
-    const bool near_full = b.sets_used >= 24576 ||
-                           b.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] >= 49152 ||
-                           b.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC] >= 49152;
+    const bool near_full = b.sets_used >= 40960 ||
+                           b.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] >= 114688 ||
+                           b.descs_used[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC] >= 57344;
     if (force_rotate || near_full) {
         g_active_ssbo_bank = (g_active_ssbo_bank + 1) % kDescBanks;
         DescBank& next = g_ssbo_desc_banks[g_active_ssbo_bank];
@@ -921,7 +921,7 @@ VkDescriptorSet frame_descriptor_set(VkDescriptorSetLayout layout) {
 VkDescriptorSet frame_ssbo_descriptor_set(VkDescriptorSetLayout layout) {
     if (!g_current) return VK_NULL_HANDLE;
     DescBank& b = g_ssbo_desc_banks[g_active_ssbo_bank];
-    if (!b.pool) b.pool = make_descriptor_pool();
+    if (!b.pool) b.pool = make_ssbo_descriptor_pool();
     {
         uint32_t c[16] = {};
         descriptor_layout_counts(layout, c);

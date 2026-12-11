@@ -726,20 +726,33 @@ bool inject_early_fragment_tests_mali(const std::vector<uint32_t>& in, std::vect
     return true;
 }
 
-// Inject RelaxedPrecision (FP16 / mediump) for ARM Mali GPUs (e.g. Mali-G57 MC2 Bifrost/Valhall).
-// Mali execution engines have 2x peak throughput for FP16 ALU instructions and halved register pressure.
-// We decorate fragment color ALU (OpFAdd, OpFSub, OpFMul, OpVectorTimesScalar, OpDot) and
-// sampled texel outputs (OpImageSampleImplicitLod, OpImageSampleExplicitLod) with RelaxedPrecision.
-// Vertex positions, UV interpolation, OpFDiv, and depth calculations remain in full FP32.
-bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+// Dataflow-taint-protected RelaxedPrecision (FP16 / mediump) injector for ARM Mali GPUs (Mali-G57 MC2 Valhall).
+// Protects all texture coordinates, Dref, LOD/bias, FragDepth, BuiltIns, OpFDiv (when protect_div=true),
+// InverseSqrt, Floor/Fract, constants outside safe normal FP16 range (>16384 or <1e-4), and float->int bitcast
+// chains consumed by integer/bitwise/pack ops in exact FP32, while relaxing pure color ALU to FP16 (2x Mali ALU).
+bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>& out,
+                                        bool is_vertex = false, bool allow_gamma_fp16 = false,
+                                        bool protect_gbuf_normal = false, bool protect_div = false) {
     if (in.size() < 5) return false;
 
     uint32_t f32_type = 0;
+    uint32_t glsl_id = 0;
     std::unordered_set<uint32_t> fp32_types;
     std::unordered_set<uint32_t> already_relaxed;
     std::unordered_set<uint32_t> builtins;
-    std::vector<uint32_t> targets;
-    targets.reserve(128);
+    std::unordered_set<uint32_t> builtin_types;
+    std::unordered_set<uint32_t> frag_depth_vars;
+    std::unordered_set<uint32_t> func_vars;
+    std::unordered_set<uint32_t> non_func_vars;
+    std::unordered_set<uint32_t> output_vars;
+    std::unordered_set<uint32_t> vs_protected_outputs;
+    std::unordered_map<uint32_t, uint32_t> ptr_elem_type;
+    std::unordered_map<uint32_t, uint32_t> var_location;
+    std::unordered_map<uint32_t, uint32_t> ptr_base;
+    std::unordered_map<uint32_t, uint32_t> type_of;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> all_stores;
+    std::unordered_set<uint32_t> int_op_args;
+    std::unordered_set<uint32_t> fp16_unsafe_consts;
 
     size_t insert_pos = 0;
 
@@ -751,40 +764,231 @@ bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::ve
         if (!insert_pos && ((op >= 19 && op <= 39) || (op >= 41 && op <= 52) || op == 59)) {
             insert_pos = i;
         }
-
-        if (op == 22 /* OpTypeFloat */ && len == 3 && w[2] == 32) {
+        if (op == 11 /* OpExtInstImport */ && len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (op == 22 /* OpTypeFloat */ && len == 3 && w[2] == 32) {
             f32_type = w[1];
             fp32_types.insert(w[1]);
+        } else if (op == 43 /* OpConstant */ && len == 4 && f32_type && w[1] == f32_type) {
+            float fv = 0.0f;
+            std::memcpy(&fv, &w[3], sizeof(fv));
+            const float af = fv < 0.0f ? -fv : fv;
+            if (af > 16384.0f || (af > 0.0f && af < 1e-4f)) {
+                fp16_unsafe_consts.insert(w[2]);
+            }
         } else if (op == 23 /* OpTypeVector */ && len == 4) {
             if (f32_type && w[2] == f32_type) {
                 fp32_types.insert(w[1]);
             }
+        } else if (op == 32 /* OpTypePointer */ && len == 4) {
+            ptr_elem_type[w[1]] = w[3];
+        } else if (op == 72 /* OpMemberDecorate */ && len >= 4 && w[3] == 11 /* BuiltIn */) {
+            builtin_types.insert(w[1]);
         } else if (op == 71 /* OpDecorate */ && len >= 3) {
             if (w[2] == 0 /* DecorationRelaxedPrecision */) {
                 already_relaxed.insert(w[1]);
             } else if (w[2] == 11 /* DecorationBuiltIn */) {
                 builtins.insert(w[1]);
+                if (len >= 4 && w[3] == 22 /* FragDepth */) {
+                    frag_depth_vars.insert(w[1]);
+                }
+            } else if (w[2] == 30 /* DecorationLocation */ && len >= 4) {
+                var_location[w[1]] = w[3];
             }
-        } else if (len >= 3) {
-            // OpImageSampleImplicitLod (87), OpImageSampleExplicitLod (88)
-            // OpFAdd (129), OpFSub (131), OpFMul (133), OpVectorTimesScalar (142), OpDot (148)
-            if (op == 87 || op == 88 || op == 129 || op == 131 || op == 133 || op == 142 || op == 148) {
-                uint32_t res_type = w[1];
-                uint32_t res_id = w[2];
-                if (fp32_types.count(res_type)) {
-                    targets.push_back(res_id);
+        } else if (op == 59 /* OpVariable */ && len >= 4) {
+            ptr_base[w[2]] = w[2];
+            if (w[3] == 7 /* StorageClass Function */) {
+                func_vars.insert(w[2]);
+            } else if (w[3] == 6 /* Private */ || w[3] == 12 /* StorageBuffer */ || w[3] == 2 /* Uniform */) {
+                non_func_vars.insert(w[2]);
+            } else if (w[3] == 3 /* StorageClass Output */) {
+                output_vars.insert(w[2]);
+                auto pit = ptr_elem_type.find(w[1]);
+                if (pit != ptr_elem_type.end() && builtin_types.count(pit->second)) {
+                    builtins.insert(w[2]);
                 }
             }
+        } else if ((op == 65 /* OpAccessChain */ || op == 66 /* OpInBoundsAccessChain */) && len >= 4) {
+            auto it = ptr_base.find(w[3]);
+            if (it != ptr_base.end()) ptr_base[w[2]] = it->second;
+        } else if (op == 62 /* OpStore */ && len >= 3) {
+            auto it = ptr_base.find(w[1]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[1];
+            all_stores[base].push_back(w[2]);
+        }
+        if (len >= 3 && op != 62 && op != 71 && op != 72 && op != 248 && op != 54 && (op < 246 || op > 256)) {
+            type_of[w[2]] = w[1];
+        }
+        if ((op == 128 || op == 130 || op == 132 || op == 134 || op == 135 ||
+             (op >= 137 && op <= 140) || (op >= 170 && op <= 179) || (op >= 194 && op <= 205)) &&
+            len >= 4) {
+            for (uint32_t k = 3; k < len; k++) int_op_args.insert(w[k]);
+        } else if (op == 12 /* OpExtInst */ && len >= 5 && glsl_id && w[3] == glsl_id &&
+                   w[4] >= 58 && w[4] <= 61 /* Pack* */) {
+            for (uint32_t k = 5; k < len; k++) int_op_args.insert(w[k]);
         }
         i += len;
     }
 
-    if (targets.empty() || !insert_pos) return false;
+    if (!f32_type || !insert_pos) return false;
+    if (is_vertex) {
+        for (uint32_t vid : output_vars) {
+            auto lit = var_location.find(vid);
+            if (lit != var_location.end() && lit->second == 0) vs_protected_outputs.insert(vid);
+        }
+    } else if (protect_gbuf_normal) {
+        for (uint32_t vid : output_vars) {
+            auto lit = var_location.find(vid);
+            if (lit != var_location.end() && lit->second == 1) vs_protected_outputs.insert(vid);
+        }
+    }
+
+    std::unordered_map<uint32_t, uint32_t> last_bb_store;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> deps;
+    std::vector<uint32_t> taint_stack;
+    std::unordered_set<uint32_t> tainted;
+    std::vector<uint32_t> candidates;
+    candidates.reserve(1024);
+
+    auto mark_taint = [&](uint32_t id) {
+        if (id && tainted.insert(id).second) taint_stack.push_back(id);
+    };
+
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        const uint32_t* w = &in[i];
+
+        if (op == 248 /* OpLabel */) {
+            last_bb_store.clear();
+        } else if (op == 62 /* OpStore */ && len >= 3) {
+            auto it = ptr_base.find(w[1]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[1];
+            if (func_vars.count(base) && w[1] == base) {
+                last_bb_store[base] = w[2];
+            } else {
+                last_bb_store.erase(base);
+            }
+            if (frag_depth_vars.count(base) || builtins.count(base) || non_func_vars.count(base) ||
+                vs_protected_outputs.count(base)) {
+                mark_taint(w[2]);
+            }
+        } else if (op == 61 /* OpLoad */ && len >= 4) {
+            auto it = ptr_base.find(w[3]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[3];
+            auto lbit = last_bb_store.find(base);
+            if (lbit != last_bb_store.end() && w[3] == base) {
+                deps[w[2]] = {lbit->second};
+            } else if (auto sit = all_stores.find(base); sit != all_stores.end()) {
+                deps[w[2]] = sit->second;
+            }
+            if (func_vars.count(base) && fp32_types.count(w[1])) {
+                candidates.push_back(w[2]);
+            }
+        } else if (op >= 87 && op <= 97 && len >= 5) {
+            mark_taint(w[4]);
+            const bool has_dref_or_comp = (op == 89 || op == 90 || op == 93 || op == 94 || op == 96 || op == 97);
+            if (has_dref_or_comp && len >= 6 && op != 96) {
+                mark_taint(w[5]);
+            }
+            const uint32_t extra_start = has_dref_or_comp ? 7u : 6u;
+            for (uint32_t k = extra_start; k < len; k++) {
+                mark_taint(w[k]);
+            }
+            if ((op == 87 || op == 88) && fp32_types.count(w[1])) {
+                candidates.push_back(w[2]);
+            }
+        } else if ((op == 109 /* OpConvertFToU */ || op == 110 /* OpConvertFToS */) && len >= 4) {
+            mark_taint(w[3]);
+            deps[w[2]] = {w[3]};
+        } else if (op == 124 /* OpBitcast */ && len >= 4) {
+            auto tit = type_of.find(w[3]);
+            if (tit != type_of.end() && fp32_types.count(tit->second) &&
+                !fp32_types.count(w[1]) && int_op_args.count(w[2])) {
+                mark_taint(w[3]);
+            }
+            deps[w[2]] = {w[3]};
+        } else if ((op == 111 /* OpConvertSToF */ || op == 112 /* OpConvertUToF */) && len >= 4) {
+            deps[w[2]] = {w[3]};
+        } else if (op >= 180 && op <= 191 && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+        } else if (op == 12 /* OpExtInst */ && len >= 5 && glsl_id && w[3] == glsl_id) {
+            const uint32_t ext = w[4];
+            auto& d = deps[w[2]];
+            bool uses_unsafe_const = false;
+            for (uint32_t k = 5; k < len; k++) {
+                d.push_back(w[k]);
+                if (fp16_unsafe_consts.count(w[k])) uses_unsafe_const = true;
+            }
+            if (uses_unsafe_const || ext == 8 /* Floor */ || ext == 10 /* Fract */) {
+                mark_taint(w[2]);
+            } else if (fp32_types.count(w[1]) &&
+                       (ext == 4 || ext == 31 || ext == 37 || ext == 40 || ext == 43 ||
+                        ext == 46 || ext == 48 || ext == 49 || ext == 50 || ext == 62 ||
+                        (allow_gamma_fp16 && (ext == 29 || ext == 30)))) {
+                candidates.push_back(w[2]);
+            }
+        } else if ((op == 127 || op == 129 || op == 131 || op == 133 || op == 136 ||
+                    op == 142 || op == 143 || op == 144 || op == 145 || op == 148) &&
+                   len >= 4) {
+            auto& d = deps[w[2]];
+            bool uses_unsafe_const = false;
+            for (uint32_t k = 3; k < len; k++) {
+                d.push_back(w[k]);
+                if (fp16_unsafe_consts.count(w[k])) uses_unsafe_const = true;
+            }
+            if (uses_unsafe_const || (protect_div && op == 136 /* OpFDiv */)) {
+                mark_taint(w[2]);
+            } else if (fp32_types.count(w[1]) &&
+                       (op == 127 || op == 129 || op == 131 || op == 133 || op == 142 || op == 148)) {
+                candidates.push_back(w[2]);
+            }
+        } else if (op == 79 /* OpVectorShuffle */ && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 80 /* OpCompositeConstruct */ && len >= 4) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k < len; k++) d.push_back(w[k]);
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if ((op == 81 /* OpCompositeExtract */ || op == 83 /* OpCopyObject */) && len >= 4) {
+            deps[w[2]] = {w[3]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 82 /* OpCompositeInsert */ && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 169 /* OpSelect */ && len >= 6) {
+            deps[w[2]] = {w[3], w[4], w[5]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 245 /* OpPhi */ && len >= 5) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k + 1 < len; k += 2) d.push_back(w[k]);
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if ((op == 128 || op == 130 || op == 132 || op == 134 || op == 135 ||
+                    (op >= 137 && op <= 140) || (op >= 170 && op <= 179) || (op >= 194 && op <= 205)) &&
+                   len >= 4) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k < len; k++) d.push_back(w[k]);
+        }
+        i += len;
+    }
+
+    if (candidates.empty()) return false;
+
+    while (!taint_stack.empty()) {
+        uint32_t cur = taint_stack.back();
+        taint_stack.pop_back();
+        auto dit = deps.find(cur);
+        if (dit == deps.end()) continue;
+        for (uint32_t d : dit->second) {
+            mark_taint(d);
+        }
+    }
 
     std::vector<uint32_t> final_targets;
-    final_targets.reserve(targets.size());
-    for (uint32_t id : targets) {
-        if (!already_relaxed.count(id) && !builtins.count(id)) {
+    final_targets.reserve(candidates.size());
+    for (uint32_t id : candidates) {
+        if (!tainted.count(id) && !already_relaxed.count(id) && !builtins.count(id)) {
             already_relaxed.insert(id);
             final_targets.push_back(id);
         }
@@ -797,9 +1001,9 @@ bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::ve
     out.assign(in.begin(), in.begin() + insert_pos);
 
     for (uint32_t id : final_targets) {
-        out.push_back((3u << 16) | 71u); // OpDecorate
+        out.push_back((3u << 16) | 71u);  // OpDecorate
         out.push_back(id);
-        out.push_back(0u);              // DecorationRelaxedPrecision
+        out.push_back(0u);               // DecorationRelaxedPrecision
     }
 
     out.insert(out.end(), in.begin() + insert_pos, in.end());
@@ -1064,15 +1268,41 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         const char* e = std::getenv("NX_MALI_FP16");
         return e && e[0] == '1';
     }();
-    // Protect character 3D cel-shading outlines by restricting default FP16 RelaxedPrecision
-    // strictly to post-processing, bloom, blur, and tone mapping passes (which declare <= 2 vertex inputs).
+    // Verified P5R-specific taint-protected Mali FP16 allowlist (NOT global FP16):
+    // covers P01 deferred light volumes, Post-FX (excl. FXAA dfe4e3fd), 1280x720 HUD, and verified
+    // Bitcast=0/Int=0 3D diffuse/transparent shaders. Override with NX_MALI_P5R_FP16=0.
+    static const bool mali_p5r_fp16 = [] {
+        if (const char* e = std::getenv("NX_MALI_P5R_FP16")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    const std::string_view sh_h = s->hash;
+    const bool is_p5r_safe_fp16 =
+        mali_p5r_fp16 && s->stage == ShaderStage::Fragment &&
+        (sh_h == "40869c9ceff9e22a" || sh_h == "608c8d3818e4b8ea" ||  // P01 deferred light volumes
+         sh_h == "343e791d00d94c05" || sh_h == "17b0f13bc4d11dc7" ||  // P03 fog/AO composite, 15-tap DOF blur
+         sh_h == "57ebc0498b042cb4" || sh_h == "516830bf09f02443" ||  // DOF/bloom combine
+         sh_h == "36a7ca45557070c5" || sh_h == "292221e7fcea8c48" ||  // 13-tap wide blur, half-res downsample
+         sh_h == "b82193e4d7196f5f" || sh_h == "5d1a13754d451b3c" ||  // quarter-res downsample, tonemap
+         sh_h == "969a412cc29ff34d" ||                                // Shibuya tonemap/combine
+         sh_h == "d586c22f9c5bc8cd" || sh_h == "6103f5f6cb2c2247" ||  // 1280x720 HUD shaders
+         sh_h == "dca5370899684042" || sh_h == "379da9a75a76687b" ||  // P02 Bitcast=0/Int=0 3D diffuse
+         sh_h == "928fffee0737924f" || sh_h == "25662835aff9dab3" ||  // P02/P04 Bitcast=0/Int=0 diffuse/transp
+         sh_h == "9016d81d14270515" || sh_h == "549255bdc3d78362" ||  // P04/P02 Bitcast=0/Int=0
+         sh_h == "3431e2c1b4dd3a4f" || sh_h == "c436b6fddb085a29" ||
+         sh_h == "fed22c18f911b0b3" || sh_h == "1998ab4c1217029f");
     bool is_bloom_postfx = (s->refl.inputs.size() <= 2);
-    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx)) &&
-        s->stage == ShaderStage::Fragment && inject_fp16_relaxed_precision_mali(code, next)) {
+    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx) || is_p5r_safe_fp16) &&
+        s->stage == ShaderStage::Fragment &&
+        inject_fp16_relaxed_precision_mali(code, next, false, false, false, /*protect_div=*/true)) {
         code.swap(next);
         static int fp16_logs = 0;
-        if (fp16_logs++ < 10) log("nvn/vk: shader %s (%s): injected FP16 RelaxedPrecision decorations",
-                                  s->hash.c_str(), is_bloom_postfx ? "bloom/postfx" : "general");
+        if (fp16_logs++ < 24)
+            log("nvn/vk: shader %s (%s): injected taint-protected FP16 RelaxedPrecision",
+                s->hash.c_str(), is_p5r_safe_fp16 ? "p5r-allowlist" : (is_bloom_postfx ? "bloom/postfx" : "general"));
     }
     static const bool maxwell_nan_safe = [] {
         if (const char* e = std::getenv("NX_MAXWELL_NAN_SAFE")) return e[0] != '0';
@@ -1088,6 +1318,70 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         if (ufloat_logs++ < 10)
             log("nvn/vk: shader %s: clamped R11G11B10F HDR output(s) %#x with NClamp(0, 64512)",
                 s->hash.c_str(), ufloat_outputs);
+    }
+    // Under NX_SHADOWS=0, fold OpImageSampleDrefImplicitLod/ExplicitLod (89/90) -> 1.0f and
+    // OpImageDrefGather (97) -> vec4(1.0f) so the driver eliminates dead shadow map fetches & PCF math.
+    static const bool fold_shadow_dref = [] {
+        const char* se = std::getenv("NX_SHADOWS");
+        if (!(se && se[0] == '0')) return false;
+        const char* no = std::getenv("NX_NO_SHADOW_FOLD");
+        return !(no && no[0] == '1');
+    }();
+    if (fold_shadow_dref && s->stage == ShaderStage::Fragment && code.size() >= 5) {
+        uint32_t f32_ty = 0, v4f_ty = 0;
+        size_t first_fn = code.size();
+        uint32_t dref_scalar = 0, dref_gather = 0;
+        for (size_t i = 5; i < code.size();) {
+            const uint32_t len = code[i] >> 16, op = code[i] & 0xffff;
+            if (!len || i + len > code.size()) {
+                dref_scalar = dref_gather = 0;
+                break;
+            }
+            if (op == OpTypeFloat && len == 3 && code[i + 2] == 32) f32_ty = code[i + 1];
+            else if (op == OpTypeVector && len == 4 && f32_ty && code[i + 2] == f32_ty && code[i + 3] == 4)
+                v4f_ty = code[i + 1];
+            else if (op == OpFunction) first_fn = std::min(first_fn, i);
+            else if ((op == 89u /* OpImageSampleDrefImplicitLod */ || op == 90u /* OpImageSampleDrefExplicitLod */) &&
+                     len >= 6 && f32_ty && code[i + 1] == f32_ty) {
+                dref_scalar++;
+            } else if (op == 97u /* OpImageDrefGather */ && len >= 6 && v4f_ty && code[i + 1] == v4f_ty) {
+                dref_gather++;
+            }
+            i += len;
+        }
+        if (f32_ty && (dref_scalar > 0 || dref_gather > 0) && first_fn < code.size()) {
+            uint32_t bound = code[3];
+            const uint32_t one_f = bound++;
+            const uint32_t one_v4 = (dref_gather > 0 && v4f_ty) ? bound++ : 0u;
+            next.clear();
+            next.reserve(code.size() + 12);
+            next.assign(code.begin(), code.begin() + 5);
+            for (size_t i = 5; i < code.size();) {
+                const uint32_t len = code[i] >> 16, op = code[i] & 0xffff;
+                if (!len || i + len > code.size()) break;
+                if (i == first_fn) {
+                    next.insert(next.end(), {(4u << 16) | 43u /* OpConstant */, f32_ty, one_f, 0x3f800000u});
+                    if (one_v4) {
+                        next.insert(next.end(), {(7u << 16) | 44u /* OpConstantComposite */, v4f_ty, one_v4,
+                                                 one_f, one_f, one_f, one_f});
+                    }
+                }
+                if ((op == 89u || op == 90u) && len >= 6 && code[i + 1] == f32_ty) {
+                    next.insert(next.end(), {(4u << 16) | 83u /* OpCopyObject */, f32_ty, code[i + 2], one_f});
+                } else if (op == 97u && len >= 6 && one_v4 && code[i + 1] == v4f_ty) {
+                    next.insert(next.end(), {(4u << 16) | 83u /* OpCopyObject */, v4f_ty, code[i + 2], one_v4});
+                } else {
+                    next.insert(next.end(), code.begin() + i, code.begin() + i + len);
+                }
+                i += len;
+            }
+            next[3] = bound;
+            code.swap(next);
+            static int dref_logs = 0;
+            if (dref_logs++ < 15)
+                log("nvn/vk: shader %s: NX_SHADOWS=0 folded %u Dref + %u DrefGather tap(s) to 1.0",
+                    s->hash.c_str(), dref_scalar, dref_gather);
+        }
     }
     return code;
 }

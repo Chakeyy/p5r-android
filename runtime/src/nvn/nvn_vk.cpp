@@ -728,6 +728,18 @@ VkDescriptorPool make_descriptor_pool() {
     return pool;
 }
 
+VkDescriptorPool make_ssbo_descriptor_pool() {
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 131072},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 65536}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 49152;
+    dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
+    dpi.pPoolSizes = sizes;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool);
+    return pool;
+}
+
 namespace {
 
 void make_upload_buffer(uint64_t size) {

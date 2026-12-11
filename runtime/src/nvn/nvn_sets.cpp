@@ -532,7 +532,7 @@ static const uint8_t* s_ubo_hi = nullptr;
 static const uint8_t* s_ssbo_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 static const uint8_t* s_ssbo_hi = nullptr;
 
-constexpr size_t kAddrUboCacheSlots = 1024;
+constexpr size_t kAddrUboCacheSlots = 256;
 static SlotBufferCache s_addr_ubo_cache[kAddrUboCacheSlots];
 static uint64_t s_addr_ubo_valid_words[kAddrUboCacheSlots / 64] = {};
 static uint64_t s_addr_ubo_group_mask = 0;
@@ -1731,7 +1731,7 @@ struct LastIndexEntry {
     bool is_cached = false;
     Upload upload{};
 };
-constexpr size_t kIndexCacheSlots = 2048;
+constexpr size_t kIndexCacheSlots = 1024;
 static LastIndexEntry s_index_cache[kIndexCacheSlots];
 static uint64_t s_index_valid_words[kIndexCacheSlots / 64] = {};
 static uint64_t s_index_group_mask = 0;

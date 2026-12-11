@@ -239,6 +239,7 @@ Upload upload(const void* data, uint64_t size, uint64_t align);
 VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorSet ssbo_descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorPool make_descriptor_pool();
+VkDescriptorPool make_ssbo_descriptor_pool();
 bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&by_type)[16]);  // descriptors of a layout, by VkDescriptorType (nvn_pipeline.cpp)
 void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count);
 

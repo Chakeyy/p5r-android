@@ -1733,7 +1733,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         bool uw_scaled = false;
         bool uw_frag_wide = false;
     };
-    static constexpr size_t kPipeFastBuckets = 256;
+    static constexpr size_t kPipeFastBuckets = 512;
     static constexpr int kPipeFastWays = 4;
     static PipeMru s_pipe_mru[kPipeFastBuckets][kPipeFastWays]{};
     static uint32_t s_last_pipe_state_ver = 0;
