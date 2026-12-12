@@ -1584,56 +1584,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     //    without a tile flush/reload on Mali TBDR.
     Targets detached;
     const Targets* tp = &t;
-    const DepthStencilInfo& d = g_state.depth;
-    // Per Vulkan/NVN semantics, depth_test == 0 disables depth writes even when depth_write == 1
-    // (P5R leaves depth_write=1 on 2D HUD draws), and (depth_test=1, depth_write=0, depth_func=ALWAYS)
-    // is a pure no-op (P19 FXAA dfe4e3fd binds D32_S8 with test=1 write=0 func=8).
-    const bool depth_noop = !d.depth_test || (!d.depth_write && d.depth_func == 8);
-    if (depth_noop && !d.stencil_test) {
-        if (t.depth != 0) {
-            GpuImage* dimg = image_of(t.depth);
-            bool sampled = false;
-            for (const ResolvedTexture& r : g_textures.active_resolved()) {
-                if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == dimg) {
-                    sampled = true;
-                    break;
-                }
-            }
-            const bool keep_color_only_pass = g_rendering && g_pass.depth == 0 &&
-                                              dimg && !clears_pending_image(dimg);
-            const bool detach_fullscreen_fx = !g_rendering && fs && fs->is_known_fullscreen_fs &&
-                                              dimg && !clears_pending_image(dimg);
-            if (sampled || keep_color_only_pass || detach_fullscreen_fx) {
-                detached = t;
-                detached.depth = 0;
-                tp = &detached;
-            }
-        } else if (g_rendering && g_pass.depth != 0 && t.color_count == g_pass.color_count) {
-            GpuImage* pimg = image_of(g_pass.depth);
-            if (pimg && !clears_pending_image(pimg)) {
-                bool sampled = false;
-                for (const ResolvedTexture& r : g_textures.active_resolved()) {
-                    if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == pimg) {
-                        sampled = true;
-                        break;
-                    }
-                }
-                if (!sampled) {
-                    detached = t;
-                    detached.depth = g_pass.depth;
-                    detached.views.level[8] = g_pass.views.level[8];
-                    detached.views.layer[8] = g_pass.views.layer[8];
-                    detached.views.format[8] = g_pass.views.format[8];
-                    if (targets_same(g_pass, detached)) {
-                        tp = &detached;
-                    }
-                }
-            }
-        }
-    }
-    // Trim trailing never-sampled MRT color attachments on Mali (e.g. P5R P00 c1=500a1c2718 A2B10G10R10,
-    // which is written across 1,172 draws/frame and never sampled). Auto-recovers within 2 s if any scene
-    // samples c1; preserves any already-open multi-MRT pass prefix. Override: NX_P5R_TRIM_UNUSED_MRT=0/1.
+    // Trim trailing never-sampled / null MRT color attachments FIRST (before depth-detach / inheritance)
+    // so HUD draws with color_count=2, c1=0 trim to color_count=1 and match g_pass.color_count=1 for
+    // depth inheritance (merging P25->P26->P27 into one 1280x720 pass), while P00 trims unsampled c1.
+    // Auto-recovers within 2 s if any scene samples c1; preserves any already-open multi-MRT pass prefix.
     static const bool trim_unused_mrt = [] {
         if (const char* e = std::getenv("NX_P5R_TRIM_UNUSED_MRT")) return e[0] != '0';
 #if defined(__ANDROID__)
@@ -1683,6 +1637,54 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             if (s_trim_logs++ < 12)
                 log("nvn: trimmed unsampled trailing MRT %u -> %u (c0=%llx fs=%s; NX_P5R_TRIM_UNUSED_MRT=0 to disable)",
                     t.color_count, new_cnt, (unsigned long long)detached.colors[0], fs ? fs->hash.c_str() : "-");
+        }
+    }
+    const DepthStencilInfo& d = g_state.depth;
+    // Per Vulkan/NVN semantics, depth_test == 0 disables depth writes even when depth_write == 1
+    // (P5R leaves depth_write=1 on 2D HUD draws), and (depth_test=1, depth_write=0, depth_func=ALWAYS)
+    // is a pure no-op (P19 FXAA dfe4e3fd binds D32_S8 with test=1 write=0 func=8).
+    const bool depth_noop = !d.depth_test || (!d.depth_write && d.depth_func == 8);
+    if (depth_noop && !d.stencil_test) {
+        if (tp->depth != 0) {
+            GpuImage* dimg = image_of(tp->depth);
+            bool sampled = false;
+            for (const ResolvedTexture& r : g_textures.active_resolved()) {
+                if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == dimg) {
+                    sampled = true;
+                    break;
+                }
+            }
+            const bool keep_color_only_pass = g_rendering && g_pass.depth == 0 &&
+                                              dimg && !clears_pending_image(dimg);
+            const bool detach_fullscreen_fx = fs && fs->is_known_fullscreen_fs &&
+                                              dimg && !clears_pending_image(dimg);
+            if (sampled || keep_color_only_pass || detach_fullscreen_fx) {
+                if (tp != &detached) detached = *tp;
+                detached.depth = 0;
+                tp = &detached;
+            }
+        } else if (g_rendering && g_pass.depth != 0 && tp->color_count == g_pass.color_count) {
+            GpuImage* pimg = image_of(g_pass.depth);
+            if (pimg && !clears_pending_image(pimg)) {
+                bool sampled = false;
+                for (const ResolvedTexture& r : g_textures.active_resolved()) {
+                    if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == pimg) {
+                        sampled = true;
+                        break;
+                    }
+                }
+                if (!sampled) {
+                    Targets cand = *tp;
+                    cand.depth = g_pass.depth;
+                    cand.views.level[8] = g_pass.views.level[8];
+                    cand.views.layer[8] = g_pass.views.layer[8];
+                    cand.views.format[8] = g_pass.views.format[8];
+                    if (targets_same(g_pass, cand)) {
+                        detached = cand;
+                        tp = &detached;
+                    }
+                }
+            }
         }
     }
     const Targets& tt = *tp;

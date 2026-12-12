@@ -339,7 +339,15 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     }
     static const uint32_t max_dynamic_ssbo = [] {
         const char* e = std::getenv("NX_DYNAMIC_SSBO");
-        if (!e || e[0] != '1') return 0u;
+        bool on = false;
+        if (e) {
+            on = (e[0] == '1');
+        } else {
+#if defined(__ANDROID__)
+            on = is_mali() && !is_mali_legacy_driver();
+#endif
+        }
+        if (!on) return 0u;
         VkPhysicalDeviceProperties p{};
         p_vkGetPhysicalDeviceProperties(vk_physical(), &p);
         log("nvn/vk: storage buffers bound with dynamic offsets (up to %u per layout)",

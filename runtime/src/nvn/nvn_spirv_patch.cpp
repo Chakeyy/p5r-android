@@ -1378,59 +1378,9 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         const char* e = std::getenv("NX_MALI_FP16");
         return e && e[0] == '1';
     }();
-    // Verified P5R-specific taint-protected Mali FP16 allowlist (NOT global FP16):
-    // covers P01 deferred light volumes, Post-FX (excl. FXAA dfe4e3fd), 1280x720 HUD, and verified
-    // Bitcast=0/Int=0 3D diffuse/transparent shaders. Override with NX_MALI_P5R_FP16=0.
-    static const bool mali_p5r_fp16 = [] {
-        if (const char* e = std::getenv("NX_MALI_P5R_FP16")) return e[0] != '0';
-#if defined(__ANDROID__)
-        return is_mali() && !is_mali_legacy_driver();
-#else
-        return false;
-#endif
-    }();
-    const std::string_view sh_h = s->hash;
-    const bool is_p5r_safe_fp16 =
-        mali_p5r_fp16 && s->stage == ShaderStage::Fragment &&
-        (sh_h == "40869c9ceff9e22a" || sh_h == "608c8d3818e4b8ea" ||  // P01 deferred light volumes
-         sh_h == "343e791d00d94c05" || sh_h == "17b0f13bc4d11dc7" ||  // P03 fog/AO composite, 15-tap DOF blur
-         sh_h == "57ebc0498b042cb4" || sh_h == "516830bf09f02443" ||  // DOF/bloom combine
-         sh_h == "36a7ca45557070c5" || sh_h == "292221e7fcea8c48" ||  // 13-tap wide blur, half-res downsample
-         sh_h == "b82193e4d7196f5f" || sh_h == "5d1a13754d451b3c" ||  // quarter-res downsample, tonemap
-         sh_h == "969a412cc29ff34d" ||                                // Shibuya tonemap/combine
-         sh_h == "d586c22f9c5bc8cd" || sh_h == "6103f5f6cb2c2247" ||  // 1280x720 HUD shaders
-         sh_h == "dca5370899684042" || sh_h == "379da9a75a76687b" ||  // P02 Bitcast=0/Int=0 3D diffuse
-         sh_h == "928fffee0737924f" || sh_h == "25662835aff9dab3" ||  // P02/P04 Bitcast=0/Int=0 diffuse/transp
-         sh_h == "9016d81d14270515" || sh_h == "549255bdc3d78362" ||  // P04/P02 Bitcast=0/Int=0
-         sh_h == "3431e2c1b4dd3a4f" || sh_h == "c436b6fddb085a29" ||
-         sh_h == "fed22c18f911b0b3" || sh_h == "1998ab4c1217029f");
-    bool is_bloom_postfx = (s->refl.inputs.size() <= 2);
-    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx) || is_p5r_safe_fp16) &&
-        s->stage == ShaderStage::Fragment &&
-        inject_fp16_relaxed_precision_mali(code, next, false, false, false, /*protect_div=*/true)) {
-        code.swap(next);
-        static int fp16_logs = 0;
-        if (fp16_logs++ < 24)
-            log("nvn/vk: shader %s (%s): injected taint-protected FP16 RelaxedPrecision",
-                s->hash.c_str(), is_p5r_safe_fp16 ? "p5r-allowlist" : (is_bloom_postfx ? "bloom/postfx" : "general"));
-    }
-    static const bool maxwell_nan_safe = [] {
-        if (const char* e = std::getenv("NX_MAXWELL_NAN_SAFE")) return e[0] != '0';
-        return is_mali() || is_xclipse();
-    }();
-    if (maxwell_nan_safe && s->stage == ShaderStage::Fragment && patch_maxwell_nan_safe(code, next)) {
-        code.swap(next);
-    }
-    if ((is_mali() || is_xclipse()) && s->stage == ShaderStage::Fragment && ufloat_outputs &&
-        clamp_ufloat_fragment_outputs(code, ufloat_outputs, next)) {
-        code.swap(next);
-        static int ufloat_logs = 0;
-        if (ufloat_logs++ < 10)
-            log("nvn/vk: shader %s: clamped R11G11B10F HDR output(s) %#x with NClamp(0, 64512)",
-                s->hash.c_str(), ufloat_outputs);
-    }
     // Under NX_SHADOWS=0, fold OpImageSampleDrefImplicitLod/ExplicitLod (89/90) -> 1.0f and
-    // OpImageDrefGather (97) -> vec4(1.0f) so the driver eliminates dead shadow map fetches & PCF math.
+    // OpImageDrefGather (97) -> vec4(1.0f) BEFORE FP16 taint analysis so dead shadow fetches
+    // neither execute nor taint downstream lighting math.
     static const bool fold_shadow_dref = [] {
         const char* se = std::getenv("NX_SHADOWS");
         if (!(se && se[0] == '0')) return false;
@@ -1492,6 +1442,60 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
                 log("nvn/vk: shader %s: NX_SHADOWS=0 folded %u Dref + %u DrefGather tap(s) to 1.0",
                     s->hash.c_str(), dref_scalar, dref_gather);
         }
+    }
+    // Verified P5R-specific taint-protected Mali FP16 allowlist (NOT global FP16):
+    // covers P00 normal-buffer shaders (6-bit B10G11R11F output), P01 deferred light volumes, Post-FX
+    // (excl. FXAA dfe4e3fd), 1280x720 HUD, and verified 3D diffuse/transparent shaders. Override: NX_MALI_P5R_FP16=0.
+    static const bool mali_p5r_fp16 = [] {
+        if (const char* e = std::getenv("NX_MALI_P5R_FP16")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    const std::string_view sh_h = s->hash;
+    const bool is_p5r_safe_fp16 =
+        mali_p5r_fp16 && s->stage == ShaderStage::Fragment &&
+        (sh_h == "20ad01e01c546e78" || sh_h == "752f1897e5527f42" ||  // P00 normal-buffer Z-prepass (B10G11R11F)
+         sh_h == "24961ad83cbcf45e" ||                                // P00 textured normal-buffer Z-prepass
+         sh_h == "40869c9ceff9e22a" || sh_h == "608c8d3818e4b8ea" ||  // P01 deferred light volumes
+         sh_h == "343e791d00d94c05" || sh_h == "17b0f13bc4d11dc7" ||  // P03 fog/AO composite, 15-tap DOF blur
+         sh_h == "57ebc0498b042cb4" || sh_h == "516830bf09f02443" ||  // DOF/bloom combine
+         sh_h == "36a7ca45557070c5" || sh_h == "292221e7fcea8c48" ||  // 13-tap wide blur, half-res downsample
+         sh_h == "b82193e4d7196f5f" || sh_h == "5d1a13754d451b3c" ||  // quarter-res downsample, tonemap
+         sh_h == "969a412cc29ff34d" ||                                // Shibuya tonemap/combine
+         sh_h == "d586c22f9c5bc8cd" || sh_h == "6103f5f6cb2c2247" ||  // 1280x720 HUD shaders
+         sh_h == "dca5370899684042" || sh_h == "379da9a75a76687b" ||  // P02 Bitcast=0/Int=0 3D diffuse
+         sh_h == "928fffee0737924f" || sh_h == "25662835aff9dab3" ||  // P02/P04 Bitcast=0/Int=0 diffuse/transp
+         sh_h == "9016d81d14270515" || sh_h == "549255bdc3d78362" ||  // P04/P02 Bitcast=0/Int=0
+         sh_h == "3431e2c1b4dd3a4f" || sh_h == "c436b6fddb085a29" ||
+         sh_h == "fed22c18f911b0b3" || sh_h == "1998ab4c1217029f" ||
+         (fold_shadow_dref && (sh_h == "88c31928f862731b" || sh_h == "03043323811aa8ab")));
+    bool is_bloom_postfx = (s->refl.inputs.size() <= 2);
+    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx) || is_p5r_safe_fp16) &&
+        s->stage == ShaderStage::Fragment &&
+        inject_fp16_relaxed_precision_mali(code, next, false, false, false, /*protect_div=*/true)) {
+        code.swap(next);
+        static int fp16_logs = 0;
+        if (fp16_logs++ < 32)
+            log("nvn/vk: shader %s (%s): injected taint-protected FP16 RelaxedPrecision",
+                s->hash.c_str(), is_p5r_safe_fp16 ? "p5r-allowlist" : (is_bloom_postfx ? "bloom/postfx" : "general"));
+    }
+    static const bool maxwell_nan_safe = [] {
+        if (const char* e = std::getenv("NX_MAXWELL_NAN_SAFE")) return e[0] != '0';
+        return is_mali() || is_xclipse();
+    }();
+    if (maxwell_nan_safe && s->stage == ShaderStage::Fragment && patch_maxwell_nan_safe(code, next)) {
+        code.swap(next);
+    }
+    if ((is_mali() || is_xclipse()) && s->stage == ShaderStage::Fragment && ufloat_outputs &&
+        clamp_ufloat_fragment_outputs(code, ufloat_outputs, next)) {
+        code.swap(next);
+        static int ufloat_logs = 0;
+        if (ufloat_logs++ < 10)
+            log("nvn/vk: shader %s: clamped R11G11B10F HDR output(s) %#x with NClamp(0, 64512)",
+                s->hash.c_str(), ufloat_outputs);
     }
     return code;
 }

@@ -140,7 +140,7 @@ static void scan_list_ds_hint(const CmdList& list, size_t start_idx, int call_de
     }
 }
 
-static void scan_ds_store_hint(const CmdList& list, size_t idx, int depth, bool more_lists, const Targets& st) {
+static DsHintState scan_ds_store_hint(const CmdList& list, size_t idx, int depth, bool more_lists, const Targets& st) {
     DsHintState s;
     s.reads_depth = replay::g_state.depth.depth_test != 0;
     s.writes_depth = (replay::g_state.depth.depth_test != 0 && replay::g_state.depth.depth_write != 0);
@@ -154,10 +154,13 @@ static void scan_ds_store_hint(const CmdList& list, size_t idx, int depth, bool 
         s.writes_stencil = true;
     }
     pass_set_ds_store_hint(s.reads_depth, s.writes_depth, s.uses_stencil, s.writes_stencil);
+    return s;
 }
 
 void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth, bool more_lists) {
     if (skin_lists_on()) skin_list_replayed(list, depth);
+    uint32_t hint_cache_ver = 0;
+    DsHintState hint_cache{};
     for (size_t idx = 0; idx < list.cmds.size(); idx++) {
         const Cmd& c = list.cmds[idx];
         cb = frame_chunk(cb, replay::g_stats.done, pass_open());  // part of the submit queued early (PLAN.md R1)
@@ -183,8 +186,12 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 break;
             }
             case Cmd::ClearColor:
-            case Cmd::ClearDepthStencil: draw_clear(cb, st, c); break;
+            case Cmd::ClearDepthStencil:
+                hint_cache_ver = 0;
+                draw_clear(cb, st, c);
+                break;
             case Cmd::CallList:
+                hint_cache_ver = 0;
                 if (depth < 8) {
                     if (auto l = submit_command_list(c.a[0])) {
                         replay_list(cb, st, *l, depth + 1, more_lists || (idx + 1 < list.cmds.size()));
@@ -199,6 +206,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 }
                 break;
             case Cmd::CopyTextureToTexture:
+                hint_cache_ver = 0;
                 if (clears_keep_pending()) {
                     pass_end_only(cb, 5);
                     clears_flush_reason(5);
@@ -212,6 +220,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 if (gpu_profile_on()) gpu_profile_mark(cb, "outside passes (clears, uploads, copies)");
                 break;
             case Cmd::CopyBufferToTexture:
+                hint_cache_ver = 0;
                 if (clears_keep_pending()) {
                     pass_end_only(cb, 5);
                     clears_flush_reason(5);
@@ -222,6 +231,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 replay_buffer_copy(cb, c, list);
                 break;
             case Cmd::ClearTexture:
+                hint_cache_ver = 0;
                 if ((c.mask & 15) != 15) break;
                 if (clears_keep_pending()) {
                     pass_end_only(cb, 5);
@@ -234,12 +244,28 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 break;
             default: {
                 const bool hinted = (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements) &&
-                                    !pass_open_for_hint(st) && st.depth != 0 && vk_load_store_op_none();
-                if (hinted) scan_ds_store_hint(list, idx, depth, more_lists, st);
+                                    st.depth != 0 && vk_load_store_op_none() && !pass_open_for_hint(st) &&
+                                    !shadow_draw_skipped(st) && !bloom_draw_skipped(st);
+                if (hinted) {
+                    const uint32_t tv = replay::g_targets_version;
+                    if (hint_cache_ver == tv && tv != 0) {
+                        pass_set_ds_store_hint(hint_cache.reads_depth, hint_cache.writes_depth,
+                                               hint_cache.uses_stencil, hint_cache.writes_stencil);
+                    } else {
+                        hint_cache = scan_ds_store_hint(list, idx, depth, more_lists, st);
+                        hint_cache_ver = tv;
+                    }
+                }
                 draw_command(cb, c, list, st);
-                if (hinted) pass_clear_ds_store_hint();
+                if (hinted) {
+                    pass_clear_ds_store_hint();
+                    if (pass_open()) hint_cache_ver = 0;
+                }
                 // NX_PIPELINED: after the submit's last dispatch the rest goes into a second command buffer.
-                if (c.op == Cmd::DispatchCompute) cb = frame_after_dispatch(cb);
+                if (c.op == Cmd::DispatchCompute) {
+                    hint_cache_ver = 0;
+                    cb = frame_after_dispatch(cb);
+                }
                 break;
             }
         }
