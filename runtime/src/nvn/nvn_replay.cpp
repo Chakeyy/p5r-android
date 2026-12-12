@@ -233,8 +233,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 replay_clear_texture(cb, c, list);
                 break;
             default: {
-                const bool hinted = (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements ||
-                                     c.op == Cmd::DrawArraysIndirect || c.op == Cmd::DrawElementsIndirect) &&
+                const bool hinted = (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements) &&
                                     !pass_open_for_hint(st) && st.depth != 0 && vk_load_store_op_none();
                 if (hinted) scan_ds_store_hint(list, idx, depth, more_lists, st);
                 draw_command(cb, c, list, st);
