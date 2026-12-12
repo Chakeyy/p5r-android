@@ -1198,10 +1198,120 @@ bool clamp_ufloat_fragment_outputs(const std::vector<uint32_t>& in, uint32_t ufl
     return true;
 }
 
+// Rewrite fragment Output locations in `unused_mask` (trimmed/unbound MRT slots) to StorageClass Private so
+// the Vulkan driver's compiler dead-code-eliminates all shader math feeding unused MRT outputs.
+bool strip_unused_fragment_outputs(const std::vector<uint32_t>& in, uint32_t unused_mask, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpName = 5, OpMemberName = 6, OpEntryPointOp = 15, OpStore = 62, OpMemberDecorate = 72,
+        StorageOutput = 3, StoragePrivate = 6, ModelFragment = 4,
+    };
+    if (in.size() < 5 || !unused_mask) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    std::map<uint32_t, uint32_t> location;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> ptr;
+    std::map<uint32_t, size_t> defined_at;
+    bool fragment = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpEntryPointOp && n.len >= 3) fragment |= w[1] == ModelFragment;
+        else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
+        else if (n.op == OpTypePointer && n.len == 4) ptr[w[1]] = {w[2], w[3]};
+        if (n.op >= 19 && n.op <= 39 && n.len >= 2) defined_at[w[1]] = n.at;
+    }
+    if (!fragment) return false;
+
+    std::unordered_set<uint32_t> patched_vars;
+    std::map<uint32_t, uint32_t> patched;  // var or access-chain id -> pointee type id
+    size_t insert_at = in.size();
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op != OpVariable || n.len < 4 || w[3] != StorageOutput) continue;
+        auto l = location.find(w[2]);
+        if (l == location.end() || l->second >= 32 || !(unused_mask >> l->second & 1)) continue;
+        auto p = ptr.find(w[1]);
+        if (p == ptr.end() || p->second.first != StorageOutput) return false;
+        patched_vars.insert(w[2]);
+        patched[w[2]] = p->second.second;
+        insert_at = std::min(insert_at, n.at);
+    }
+    if (patched_vars.empty()) return false;
+
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4 && patched.count(w[3])) {
+            auto p = ptr.find(w[1]);
+            if (p == ptr.end()) return false;
+            patched[w[2]] = p->second.second;
+        } else if (n.op == OpLoad && n.len >= 4 && patched.count(w[3])) {
+            // Reading a Private variable is valid with the original load type.
+        } else if (n.op == OpStore && n.len >= 3) {
+            if (patched.count(w[2])) return false;
+        } else if (n.op != OpName && n.op != OpMemberName && n.op != OpEntryPointOp &&
+                   n.op != OpDecorate && n.op != OpMemberDecorate && n.op != OpVariable) {
+            for (const auto& [id, pointee] : patched) {
+                for (uint32_t k = 1; k < n.len; k++)
+                    if (w[k] == id && (other_pointer_use(w, n.op, n.len, id, false) || n.op == 169 || n.op == 245))
+                        return false;
+            }
+        }
+    }
+
+    uint32_t bound = in[3];
+    std::map<uint32_t, uint32_t> private_ptr;
+    std::vector<uint32_t> globals;
+    for (const auto& [id, pointee] : patched) {
+        auto& pid = private_ptr[pointee];
+        if (!pid) {
+            if (defined_at.count(pointee) && defined_at[pointee] >= insert_at) return false;
+            pid = bound++;
+            globals.insert(globals.end(), {(4u << 16) | OpTypePointer, pid, StoragePrivate, pointee});
+        }
+    }
+
+    const bool interface_private = in[1] >= 0x10400;
+    out.assign(in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (n.at == insert_at) out.insert(out.end(), globals.begin(), globals.end());
+        std::vector<uint32_t> w(in.begin() + n.at, in.begin() + n.at + n.len);
+        if (n.op == OpEntryPointOp && !interface_private) {
+            size_t k = 3;
+            while (k < w.size() && (w[k] >> 24) != 0) k++;
+            std::vector<uint32_t> e(w.begin(), w.begin() + std::min(k + 1, w.size()));
+            for (size_t j = k + 1; j < w.size(); j++)
+                if (!patched_vars.count(w[j])) e.push_back(w[j]);
+            e[0] = uint32_t(e.size()) << 16 | OpEntryPointOp;
+            w = std::move(e);
+        } else if (n.op == OpDecorate && n.len >= 3 && patched_vars.count(w[1])) {
+            continue;
+        } else if (n.op == OpVariable && n.len >= 4 && patched_vars.count(w[2])) {
+            w[1] = private_ptr[patched[w[2]]];
+            w[3] = StoragePrivate;
+        } else if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4 && patched.count(w[2])) {
+            w[1] = private_ptr[patched[w[2]]];
+        }
+        out.insert(out.end(), w.begin(), w.end());
+    }
+    out[3] = bound;
+    return true;
+}
+
 std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs,
-                                    uint32_t ufloat_outputs) {
+                                    uint32_t ufloat_outputs, uint32_t unused_outputs) {
     std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
     if (strip_interlock(code, next)) code.swap(next);
+    if (s->stage == ShaderStage::Fragment && unused_outputs &&
+        strip_unused_fragment_outputs(code, unused_outputs, next)) {
+        code.swap(next);
+        static int strip_logs = 0;
+        if (strip_logs++ < 12)
+            log("nvn/vk: shader %s: stripped unused MRT output(s) %#x", s->hash.c_str(), unused_outputs);
+    }
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
     if (is_int) code.swap(next);
     if (int_inputs) *int_inputs = is_int;

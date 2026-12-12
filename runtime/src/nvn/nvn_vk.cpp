@@ -63,6 +63,7 @@ struct PresentOrigin { uint32_t id = 0; uint64_t origin = 0; };
 PresentOrigin g_present_origins[64];
 std::atomic<uint64_t> g_picture_latency{0};  // ns, smoothed
 bool g_dynamic_rendering = true;  // vkCmdBeginRendering (core 1.3); else render pass objects
+bool g_load_store_op_none = false;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 bool g_mali_legacy_driver = false;
@@ -348,6 +349,18 @@ bool init() {
             }
         }
     }
+
+    const bool want_store_none = !(std::getenv("NX_NO_STORE_OP_NONE") && std::getenv("NX_NO_STORE_OP_NONE")[0] != '0');
+    if (want_store_none) {
+        if (has_extension(dext, "VK_KHR_load_store_op_none")) {
+            dexts.push_back("VK_KHR_load_store_op_none");
+            g_load_store_op_none = true;
+        } else if (has_extension(dext, "VK_EXT_load_store_op_none")) {
+            dexts.push_back("VK_EXT_load_store_op_none");
+            g_load_store_op_none = true;
+        }
+    }
+    log("nvn/vk: attachment storeOp NONE %s", g_load_store_op_none ? "enabled" : "disabled");
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -645,6 +658,7 @@ bool vk_depth_clip_control() { return g_depth_clip_control; }
 bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
 bool vk_dynamic_rendering() { return g_dynamic_rendering; }
+bool vk_load_store_op_none() { return g_load_store_op_none; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 const DynamicStateCaps& vk_dynamic_caps() { return g_dyn_caps; }
 bool is_xclipse() {
@@ -874,7 +888,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     const FrameTimes f0 = frame_times();
     Targets st;
     for (size_t k = 0; k < lists.size(); k++) {
-        replay_list(g_cb, st, *lists[k], 0);
+        replay_list(g_cb, st, *lists[k], 0, k + 1 < lists.size());
         // After the last list with a dispatch, unless nothing follows it (replay_list may have split inside a list).
         g_cb = k == split_after && k + 1 < lists.size() ? frame_split(g_cb) : frame_cb(g_cb);
     }

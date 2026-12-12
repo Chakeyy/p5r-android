@@ -58,9 +58,108 @@ std::shared_ptr<CmdList> submit_command_list(uint64_t handle) {
     return l;
 }
 
-void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth) {
+static bool targets_equal_cmd(const Targets& st, const Cmd& nc, const CmdList& list) {
+    if (nc.n != st.color_count || nc.a[8] != st.depth) return false;
+    for (uint32_t k = 0; k < st.color_count && k < 8; k++)
+        if (nc.a[k] != st.colors[k]) return false;
+    TargetViews nv{};
+    if (nc.blob < list.blobs.size() && list.blob_size(nc.blob) == sizeof(TargetViews))
+        std::memcpy(&nv, list.blob_ptr(nc.blob, sizeof(TargetViews)), sizeof nv);
+    return std::memcmp(&nv, &st.views, sizeof(TargetViews)) == 0;
+}
+
+static inline bool ds_stencil_writes(const DepthStencilInfo& d) {
+    if (!d.stencil_test) return false;
+    auto op_w = [](uint32_t op) { return op >= 2u && op <= 8u; };
+    for (int f = 0; f < 2; f++) {
+        if (op_w(d.stencil_fail[f]) || op_w(d.depth_fail[f]) || op_w(d.depth_pass[f])) return true;
+    }
+    return false;
+}
+
+struct DsHintState {
+    bool reads_depth = false;
+    bool writes_depth = false;
+    bool uses_stencil = false;
+    bool writes_stencil = false;
+    bool exited_pass = false;
+    int budget = 32768;
+};
+
+static void scan_list_ds_hint(const CmdList& list, size_t start_idx, int call_depth, const Targets& st,
+                              DsHintState& s) {
+    if (call_depth >= 6) {
+        s.reads_depth = s.writes_depth = s.uses_stencil = s.writes_stencil = true;
+        s.exited_pass = true;
+        return;
+    }
+    for (size_t j = start_idx; j < list.cmds.size() && (!s.writes_depth || !s.uses_stencil) && !s.exited_pass; j++) {
+        if (--s.budget <= 0) {
+            s.reads_depth = s.writes_depth = s.uses_stencil = s.writes_stencil = true;
+            s.exited_pass = true;
+            break;
+        }
+        const Cmd& nc = list.cmds[j];
+        if (nc.op == Cmd::BindDepthStencilState) {
+            if (const auto* nd = reinterpret_cast<const DepthStencilInfo*>(list.blob_ptr(nc.blob, sizeof(DepthStencilInfo)))) {
+                s.reads_depth |= (nd->depth_test != 0);
+                s.writes_depth |= (nd->depth_test != 0 && nd->depth_write != 0);
+                s.uses_stencil |= (nd->stencil_test != 0);
+                s.writes_stencil |= ds_stencil_writes(*nd);
+            }
+        } else if (nc.op == Cmd::SetRenderTargets) {
+            if (!targets_equal_cmd(st, nc, list)) {
+                s.exited_pass = true;
+                break;
+            }
+        } else if (nc.op == Cmd::ClearDepthStencil) {
+            s.reads_depth = true;
+            s.writes_depth = true;
+            s.uses_stencil = true;
+            s.writes_stencil = true;
+            s.exited_pass = true;
+            break;
+        } else if (nc.op == Cmd::CallList) {
+            if (call_depth < 5) {
+                if (auto sub = submit_command_list(nc.a[0])) {
+                    scan_list_ds_hint(*sub, 0, call_depth + 1, st, s);
+                    continue;
+                }
+            }
+            s.reads_depth = true;
+            s.writes_depth = true;
+            s.uses_stencil = true;
+            s.writes_stencil = true;
+            s.exited_pass = true;
+            break;
+        } else if (nc.op == Cmd::CopyTextureToTexture || nc.op == Cmd::CopyBufferToTexture ||
+                   nc.op == Cmd::ClearTexture || nc.op == Cmd::DispatchCompute) {
+            s.exited_pass = true;
+            break;
+        }
+    }
+}
+
+static void scan_ds_store_hint(const CmdList& list, size_t idx, int depth, bool more_lists, const Targets& st) {
+    DsHintState s;
+    s.reads_depth = replay::g_state.depth.depth_test != 0;
+    s.writes_depth = (replay::g_state.depth.depth_test != 0 && replay::g_state.depth.depth_write != 0);
+    s.uses_stencil = replay::g_state.depth.stencil_test != 0;
+    s.writes_stencil = ds_stencil_writes(replay::g_state.depth);
+    scan_list_ds_hint(list, idx + 1, 0, st, s);
+    if (!s.exited_pass && (depth > 0 || more_lists)) {
+        s.reads_depth = true;
+        s.writes_depth = true;
+        s.uses_stencil = true;
+        s.writes_stencil = true;
+    }
+    pass_set_ds_store_hint(s.reads_depth, s.writes_depth, s.uses_stencil, s.writes_stencil);
+}
+
+void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth, bool more_lists) {
     if (skin_lists_on()) skin_list_replayed(list, depth);
-    for (const Cmd& c : list.cmds) {
+    for (size_t idx = 0; idx < list.cmds.size(); idx++) {
+        const Cmd& c = list.cmds[idx];
         cb = frame_chunk(cb, replay::g_stats.done, pass_open());  // part of the submit queued early (PLAN.md R1)
         // NX_TRACE_CMDS=<first draw>: the ops replayed from that draw on (20000), with n, mask and a[0].
         static const char* tc = std::getenv("NX_TRACE_CMDS");
@@ -88,7 +187,7 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
             case Cmd::CallList:
                 if (depth < 8) {
                     if (auto l = submit_command_list(c.a[0])) {
-                        replay_list(cb, st, *l, depth + 1);
+                        replay_list(cb, st, *l, depth + 1, more_lists || (idx + 1 < list.cmds.size()));
                         cb = frame_cb(cb);  // NX_PIPELINED: the called list may have split the submit
                     } else {
                         static uint64_t missing = 0;
@@ -133,11 +232,17 @@ void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth
                 }
                 replay_clear_texture(cb, c, list);
                 break;
-            default:
+            default: {
+                const bool hinted = (c.op == Cmd::DrawArrays || c.op == Cmd::DrawElements ||
+                                     c.op == Cmd::DrawArraysIndirect || c.op == Cmd::DrawElementsIndirect) &&
+                                    !pass_open_for_hint(st) && st.depth != 0 && vk_load_store_op_none();
+                if (hinted) scan_ds_store_hint(list, idx, depth, more_lists, st);
                 draw_command(cb, c, list, st);
+                if (hinted) pass_clear_ds_store_hint();
                 // NX_PIPELINED: after the submit's last dispatch the rest goes into a second command buffer.
                 if (c.op == Cmd::DispatchCompute) cb = frame_after_dispatch(cb);
                 break;
+            }
         }
     }
 }

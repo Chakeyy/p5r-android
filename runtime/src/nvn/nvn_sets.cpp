@@ -385,7 +385,7 @@ std::vector<SetWrite> g_set_arena;
 uint64_t g_set_generation = 1, g_set_hits = 0, g_set_misses = 0;
 uint32_t g_set_used = 0;
 
-constexpr uint32_t kSet1Slots = 32768;  // separate Set 1 (SSBO) cache so compute skinning ring churn never wipes Set 0 / Set 2
+constexpr uint32_t kSet1Slots = 131072;  // matches widened 49152-set / 131072-SSBO bank without premature 16K rotation
 CachedSet g_set1_cache[kSet1Slots];
 std::vector<SetWrite> g_set1_arena;
 uint64_t g_set1_generation = 1;

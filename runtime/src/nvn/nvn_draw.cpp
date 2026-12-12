@@ -81,7 +81,8 @@ bool narrow_pass_barrier() {
 // A vertex shader sampling a rendered image after a narrow pass-end barrier: the pass ends (it cannot take a barrier
 // inside) and the writes so far are made visible to the vertex stages.
 void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs);  // the open pass is a render pass object (nvn_renderpass.cpp), not dynamic rendering
-Targets g_pass;           // what the open pass renders to
+Targets g_pass;           // what the open pass renders to (may have trimmed MRTs or detached depth)
+Targets g_pass_orig;      // the untrimmed Targets that opened g_pass (for O(1) pass_open_for_hint)
 GpuImage* g_pass_images[9];  // their images (8: depth), resolved once per pass for gather_textures
 uint32_t g_pass_written = 0;  // targets the open pass's draws wrote: bit c colour c, bit 8 depth
 uint64_t g_pass_draws = 0;    // draws in the open pass (NX_EXP_RP split)
@@ -89,6 +90,21 @@ static thread_local bool s_pass_linear_noted = false;
 uint64_t g_pass_ends[8];  // passes ended, by draw_end_rendering reason
 uint64_t g_dont_care_loads = 0;    // color attachments upgraded from LOAD to DONT_CARE on fullscreen opaque passes
 uint64_t g_bloom_blur_skipped = 0; // P5R L0 bloom blur passes skipped under NX_DISABLE_BLOOM=1
+uint64_t g_depth_store_none = 0;
+uint64_t g_stencil_store_none = 0;
+uint64_t g_stencil_load_none = 0;
+bool g_pass_hint_valid = false;
+bool g_pass_hint_reads_depth = true;
+bool g_pass_hint_writes_depth = true;
+bool g_pass_hint_uses_stencil = true;
+bool g_pass_hint_writes_stencil = true;
+#if defined(VK_ATTACHMENT_LOAD_OP_NONE)
+constexpr VkAttachmentLoadOp kLoadOpNone = VK_ATTACHMENT_LOAD_OP_NONE;
+#elif defined(VK_ATTACHMENT_LOAD_OP_NONE_EXT)
+constexpr VkAttachmentLoadOp kLoadOpNone = VK_ATTACHMENT_LOAD_OP_NONE_EXT;
+#else
+constexpr VkAttachmentLoadOp kLoadOpNone = VkAttachmentLoadOp(1000400000);
+#endif
 std::unordered_map<uint64_t, uint64_t> g_pass_hist;
 uint64_t g_submit_ns = 0;  // when the submit being replayed started
 VkExtent2D g_pass_extent{};
@@ -289,7 +305,13 @@ void pass_census(const Targets& t, const VkRenderingAttachmentInfo* colors, cons
     e.passes++, e.load += load, e.store += store;
 }
 
-void begin_rendering(VkCommandBuffer cb, const Targets& t, uint32_t dont_care_color_mask = 0) {
+void begin_rendering(VkCommandBuffer cb, const Targets& t, uint32_t dont_care_color_mask = 0,
+                     const Targets* orig_t = nullptr) {
+    const bool use_hint = g_pass_hint_valid && vk_load_store_op_none();
+    const bool hint_reads_depth = g_pass_hint_reads_depth;
+    const bool hint_writes_depth = g_pass_hint_writes_depth;
+    const bool hint_uses_stencil = g_pass_hint_uses_stencil;
+    g_pass_hint_valid = false;
     if (clears_pending_other(t)) {  // other targets' clears first, in order (NX_CLEARS_V2: only those on its images)
         if (live_clears_why()) clears_log_mismatch("pass", t);
         clears_flush_reason(10), clears_flush_other(cb, t);
@@ -360,6 +382,34 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, uint32_t dont_care_co
     VkRenderingAttachmentInfo stencil = depth;  // same view, its own loadOp
     stencil.storeOp = g_shadow_target ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
     uint32_t cleared = clears_apply(t, colors, depth, stencil);  // pending clears of these targets: loadOp CLEAR
+    if (use_hint && dimg && !(fresh & (1u << 8))) {
+        if (!hint_writes_depth && depth.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+            g_depth_store_none++;
+            if (!hint_reads_depth && depth.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                depth.loadOp = kLoadOpNone;
+            }
+        }
+        if (!hint_uses_stencil && stencil.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            stencil.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+            g_stencil_store_none++;
+            if (stencil.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                stencil.loadOp = kLoadOpNone;
+                g_stencil_load_none++;
+            }
+        }
+    }
+    // P5R P00 Z-prepass clears D32_S8 and writes normals into 0x3f c0 (never blended with previous frame);
+    // clearing c0 to 0 in tile RAM avoids loading 2.07 MB of stale normals from LPDDR every frame.
+    static const bool no_p00_clear = std::getenv("NX_NO_P00_CLEAR") != nullptr || is_mali_legacy_driver();
+    if (!no_p00_clear && dimg && depth.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        t.color_count >= 1 && colors[0].imageView && colors[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        g_pass_images[0] && g_pass_images[0]->nvn_format == 0x3f) {
+        colors[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        colors[0].clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        cleared |= 1u;
+        g_dont_care_loads++;
+    }
     if (dont_care_color_mask) {
         for (uint32_t k = 0; k < t.color_count && k < 8; k++) {
             if ((dont_care_color_mask >> k & 1) && colors[k].imageView &&
@@ -425,6 +475,7 @@ void begin_rendering(VkCommandBuffer cb, const Targets& t, uint32_t dont_care_co
     s_pass_linear_noted = false;
     trace_pass("begin: cleared, fresh", t, cleared, fresh);
     g_pass = t;
+    g_pass_orig = orig_t ? *orig_t : t;
     g_pass_extent = extent;
 }
 
@@ -1162,7 +1213,9 @@ uint32_t compute_dont_care_color_mask(const Targets& tt, const ShaderInfo* vs, c
                                       uint32_t mode, bool indexed, const Cmd& c) {
     static const bool s_no_dont_care = std::getenv("NX_NO_DONT_CARE_LOAD") != nullptr || is_mali_legacy_driver();
     if (s_no_dont_care || !vs || !fs || fs->refl.uses_discard || !tt.color_count || tt.color_count > 8) return 0;
-    if (g_state.depth.depth_test || g_state.depth.stencil_test || g_state.alpha_to_coverage || g_state.cond_on || s_exp3d)
+    const bool depth_noop = !g_state.depth.depth_test ||
+                            (!g_state.depth.depth_write && g_state.depth.depth_func == 8);
+    if (!depth_noop || g_state.depth.stencil_test || g_state.alpha_to_coverage || g_state.cond_on || s_exp3d)
         return 0;
     if (g_state.color.alpha_test != 0 && g_state.color.alpha_test != 8) return 0;  // NVN_ALPHA_FUNC_ALWAYS = 8
     if (vk_features().fillModeNonSolid && g_state.polygon.mode < 2) return 0;      // must be FILL
@@ -1533,8 +1586,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     const Targets* tp = &t;
     const DepthStencilInfo& d = g_state.depth;
     // Per Vulkan/NVN semantics, depth_test == 0 disables depth writes even when depth_write == 1
-    // (P5R leaves depth_write=1 on 2D HUD draws, which otherwise splits P30->P31->P32 into 3 passes).
-    if (!d.depth_test && !d.stencil_test) {
+    // (P5R leaves depth_write=1 on 2D HUD draws), and (depth_test=1, depth_write=0, depth_func=ALWAYS)
+    // is a pure no-op (P19 FXAA dfe4e3fd binds D32_S8 with test=1 write=0 func=8).
+    const bool depth_noop = !d.depth_test || (!d.depth_write && d.depth_func == 8);
+    if (depth_noop && !d.stencil_test) {
         if (t.depth != 0) {
             GpuImage* dimg = image_of(t.depth);
             bool sampled = false;
@@ -1544,9 +1599,11 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                     break;
                 }
             }
-            bool keep_color_only_pass = g_rendering && g_pass.depth == 0 &&
-                                        dimg && !clears_pending_image(dimg);
-            if (sampled || keep_color_only_pass) {
+            const bool keep_color_only_pass = g_rendering && g_pass.depth == 0 &&
+                                              dimg && !clears_pending_image(dimg);
+            const bool detach_fullscreen_fx = !g_rendering && fs && fs->is_known_fullscreen_fs &&
+                                              dimg && !clears_pending_image(dimg);
+            if (sampled || keep_color_only_pass || detach_fullscreen_fx) {
                 detached = t;
                 detached.depth = 0;
                 tp = &detached;
@@ -1572,6 +1629,60 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                     }
                 }
             }
+        }
+    }
+    // Trim trailing never-sampled MRT color attachments on Mali (e.g. P5R P00 c1=500a1c2718 A2B10G10R10,
+    // which is written across 1,172 draws/frame and never sampled). Auto-recovers within 2 s if any scene
+    // samples c1; preserves any already-open multi-MRT pass prefix. Override: NX_P5R_TRIM_UNUSED_MRT=0/1.
+    static const bool trim_unused_mrt = [] {
+        if (const char* e = std::getenv("NX_P5R_TRIM_UNUSED_MRT")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    if (trim_unused_mrt && tp->color_count >= 2 && g_frame.load(std::memory_order_relaxed) >= 6) {
+        uint32_t min_cnt = 1u;
+        if (g_rendering && g_pass.color_count >= 2u && g_pass.color_count <= tp->color_count &&
+            g_pass.depth == tp->depth) {
+            bool same_prefix = true;
+            for (uint32_t k = 0; k < g_pass.color_count; k++) {
+                if (g_pass.colors[k] != tp->colors[k]) {
+                    same_prefix = false;
+                    break;
+                }
+            }
+            if (same_prefix) min_cnt = g_pass.color_count;
+        }
+        uint32_t new_cnt = tp->color_count;
+        if (new_cnt > min_cnt) {
+            const uint64_t now_ns = submit_start_ns();
+            while (new_cnt > min_cnt) {
+                const uint64_t ctex = tp->colors[new_cnt - 1];
+                if (!ctex) {
+                    new_cnt--;
+                    continue;
+                }
+                const Texture* ctx = get<Texture>(ctex);
+                if (!ctx) break;
+                if (GpuImage* cimg = ctx->image.get(); cimg && (cimg->is_window_target || clears_pending_image(cimg)))
+                    break;
+                const uint64_t last_ns = ctx->last_sampled.load(std::memory_order_relaxed);
+                const bool unsampled = (!last_ns || (now_ns > last_ns && now_ns - last_ns > 2'000'000'000ull));
+                if (!unsampled) break;
+                new_cnt--;
+            }
+        }
+        if (new_cnt < tp->color_count) {
+            if (tp != &detached) detached = *tp;
+            for (uint32_t k = new_cnt; k < detached.color_count && k < 8; k++) detached.colors[k] = 0;
+            detached.color_count = new_cnt;
+            tp = &detached;
+            static int s_trim_logs = 0;
+            if (s_trim_logs++ < 12)
+                log("nvn: trimmed unsampled trailing MRT %u -> %u (c0=%llx fs=%s; NX_P5R_TRIM_UNUSED_MRT=0 to disable)",
+                    t.color_count, new_cnt, (unsigned long long)detached.colors[0], fs ? fs->hash.c_str() : "-");
         }
     }
     const Targets& tt = *tp;
@@ -1679,7 +1790,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             gpu_profile_mark(cb, label);
         }
         const uint32_t dc_mask = compute_dont_care_color_mask(tt, vs, fs, mode, indexed, c);
-        begin_rendering(cb, tt, dc_mask);
+        begin_rendering(cb, tt, dc_mask, &t);
         s_pass_targets_ver = used_detached ? 0 : cur_t_ver;
     }
 
@@ -1865,10 +1976,12 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     const bool uw_frag_wide = g_uw_wide && uw_fs_uses_fragcoord(fs);
     static const bool s_diag_stats_on = std::getenv("NX_RESTART_STATS") != nullptr || std::getenv("NX_FRAME_DRAWS") != nullptr;
     const bool allow_fast_pipe = !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
-    const size_t pf_bucket = (((reinterpret_cast<uintptr_t>(vs) >> 4) ^ (reinterpret_cast<uintptr_t>(fs) >> 3) ^
-                               (reinterpret_cast<uintptr_t>(fs) >> 11) ^ (s_cached_pipe_hash_lo >> 17) ^ eff_mode ^
-                               (uint64_t(uw_frag_wide) << 1)) &
-                              (kPipeFastBuckets - 1));
+    uint64_t pf_h = (reinterpret_cast<uintptr_t>(vs) * 0x9E3779B97F4A7C15ull) ^
+                    (reinterpret_cast<uintptr_t>(fs) * 0xBF58476D1CE4E5B9ull) ^
+                    s_cached_pipe_hash_lo ^ (uint64_t(eff_mode) << 3) ^ (uint64_t(uw_frag_wide) << 1);
+    pf_h ^= pf_h >> 30;
+    pf_h *= 0xBF58476D1CE4E5B9ull;
+    const size_t pf_bucket = size_t((pf_h >> 27) & (kPipeFastBuckets - 1));
     if (allow_fast_pipe) {
         PipeMru* ways = s_pipe_mru[pf_bucket];
         for (int w = 0; w < kPipeFastWays; w++) {
@@ -2281,6 +2394,7 @@ void draw_begin_submit() {
     s_cached_shaders = nullptr, s_cached_vs = nullptr, s_cached_fs = nullptr, s_cached_layout = nullptr;
     g_rendering = false;
     g_pass_cb = VK_NULL_HANDLE;
+    g_pass_hint_valid = false;
     s_pass_targets_ver = 0;
     s_format_targets_ver = 0;
     g_linear_targets.clear(), g_late_write_backs.clear();
@@ -2326,20 +2440,25 @@ void draw_log_stats() {
     log("nvn passes: %llu ended by a draw's texture uploads or layout changes, %llu by new targets, %llu dispatches",
         (unsigned long long)t.breaks_textures, (unsigned long long)t.breaks_targets, (unsigned long long)t.dispatches);
     static uint64_t s_prev_total = 0, s_prev_done = 0, s_prev_breaks_tex = 0, s_prev_linear = 0;
-    static uint64_t s_prev_dc = 0, s_prev_bloom = 0;
+    static uint64_t s_prev_dc = 0, s_prev_bloom = 0, s_prev_dsn = 0, s_prev_ssn = 0, s_prev_sln = 0;
     const uint64_t d_total = t.total - s_prev_total;
     const uint64_t d_done = t.done - s_prev_done;
     const uint64_t d_btex = t.breaks_textures - s_prev_breaks_tex;
     const uint64_t d_lin = g_linear_copies - s_prev_linear;
     const uint64_t d_dc = g_dont_care_loads - s_prev_dc;
     const uint64_t d_bloom = g_bloom_blur_skipped - s_prev_bloom;
+    const uint64_t d_dsn = g_depth_store_none - s_prev_dsn;
+    const uint64_t d_ssn = g_stencil_store_none - s_prev_ssn;
+    const uint64_t d_sln = g_stencil_load_none - s_prev_sln;
     s_prev_total = t.total, s_prev_done = t.done, s_prev_breaks_tex = t.breaks_textures, s_prev_linear = g_linear_copies;
     s_prev_dc = g_dont_care_loads, s_prev_bloom = g_bloom_blur_skipped;
-    log("nvn window: +%llu draws (%llu done, %llu occluded), +%llu tex-breaks, +%llu linear write-backs, +%llu dont_care, +%llu bloom_skip",
+    s_prev_dsn = g_depth_store_none, s_prev_ssn = g_stencil_store_none, s_prev_sln = g_stencil_load_none;
+    log("nvn window: +%llu draws (%llu done, %llu occluded), +%llu tex-breaks, +%llu linear write-backs, +%llu dont_care, +%llu bloom_skip, +%llu/%llu/%llu ds_none",
         (unsigned long long)d_total, (unsigned long long)d_done,
         (unsigned long long)(d_total >= d_done ? d_total - d_done : 0),
         (unsigned long long)d_btex, (unsigned long long)d_lin,
-        (unsigned long long)d_dc, (unsigned long long)d_bloom);
+        (unsigned long long)d_dc, (unsigned long long)d_bloom,
+        (unsigned long long)d_dsn, (unsigned long long)d_ssn, (unsigned long long)d_sln);
     {
         static uint64_t s_prev_prof_frame = 0;
         const uint64_t cur_prof_frame = g_frame.load(std::memory_order_relaxed);
@@ -2458,6 +2577,17 @@ void pass_end_for_transfer(VkCommandBuffer cb) {
     draw_end_rendering(cb, 5);
 }
 bool pass_open_on(const Targets& t) { return g_rendering && targets_same(g_pass, t); }
+bool pass_open_for_hint(const Targets& t) {
+    return g_rendering && (targets_same(g_pass, t) || targets_same(g_pass_orig, t));
+}
+void pass_set_ds_store_hint(bool reads_depth, bool writes_depth, bool uses_stencil, bool writes_stencil) {
+    g_pass_hint_valid = true;
+    g_pass_hint_reads_depth = reads_depth;
+    g_pass_hint_writes_depth = writes_depth;
+    g_pass_hint_uses_stencil = uses_stencil;
+    g_pass_hint_writes_stencil = writes_stencil;
+}
+void pass_clear_ds_store_hint() { g_pass_hint_valid = false; }
 VkExtent2D pass_extent() { return g_pass_extent; }
 void pass_begin(VkCommandBuffer cb, const Targets& t) {
     s_pass_targets_ver = 0;

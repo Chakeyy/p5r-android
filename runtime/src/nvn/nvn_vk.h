@@ -91,6 +91,7 @@ bool vk_depth_clip_control();
 bool vk_indirect_count();  // VK_KHR_draw_indirect_count enabled (nvn_occlusion.cpp)
 bool vk_list_restart();  // VK_EXT_primitive_topology_list_restart enabled (nvn_draw.cpp)
 bool vk_dynamic_rendering();  // core 1.3 dynamic rendering; without it, render pass objects (nvn_renderpass.cpp)
+bool vk_load_store_op_none();  // VK_KHR/EXT_load_store_op_none enabled for read-only depth/stencil passes
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
 struct DynamicStateCaps {
@@ -404,6 +405,9 @@ void render_pass_log();
 void pass_end_only(VkCommandBuffer cb, int reason);  // draw_end_rendering without the pending clears
 void pass_end_for_transfer(VkCommandBuffer cb);  // ends a pass open in `cb` before a layout change is recorded
 bool pass_open_on(const Targets& t);
+bool pass_open_for_hint(const Targets& t);
+void pass_set_ds_store_hint(bool reads_depth, bool writes_depth, bool uses_stencil, bool writes_stencil = true);
+void pass_clear_ds_store_hint();
 VkExtent2D pass_extent();
 void pass_begin(VkCommandBuffer cb, const Targets& t);
 void pass_mark_written(uint32_t bits);
@@ -412,7 +416,7 @@ void pass_mark_written(uint32_t bits);
 bool mask_clear(VkCommandBuffer cb, const Targets& t, uint32_t slot, uint32_t mask, const float rgba[4],
                 const VkRect2D& rect);
 // nvn_replay.cpp: a command list into `cb` (`depth`: CallList nesting).
-void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth);
+void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth, bool more_lists = false);
 std::shared_ptr<CmdList> submit_command_list(uint64_t handle);  // command_list(), once per handle per submit
 void submit_lists_reset();  // at each submit's start (draw_begin_submit)
 
