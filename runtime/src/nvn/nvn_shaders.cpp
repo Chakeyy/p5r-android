@@ -314,8 +314,19 @@ static_assert(uint32_t(DescriptorType::Sampler) == VK_DESCRIPTOR_TYPE_SAMPLER &&
 
 uint64_t dynamic_uniform_bindings(const ShaderInfo* s);  // nvn_spirv_patch.cpp
 uint64_t written_storage_bindings(const ShaderInfo* s);
+bool optimize_spirv_dce(std::vector<uint32_t>& words);
 
 namespace {
+
+bool spirv_dce_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_SPIRV_DCE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+std::atomic<uint64_t> g_dce_shaders{0}, g_dce_words_in{0}, g_dce_words_out{0};
 
 bool read_whole(const std::string& path, std::string& out) {
     FILE* f = plat::fopen_utf8(path, "rb");
@@ -335,6 +346,7 @@ bool read_whole(const std::string& path, std::string& out) {
 // NX_SHADER_PAK=0 disables and reads loose .spv files directly.
 struct ShaderPak {
     static constexpr uint32_t kFileMagic = 0x314B5053u;   // "SPK1"
+    static constexpr uint32_t kPakVersion = 2u;           // v2: includes in-tree SPIR-V mem2reg + DCE
     static constexpr uint32_t kRecMagic = 0x52485350u;    // "PSHR"
     static constexpr uint32_t kSpirvMagic = 0x07230203u;
     struct FileHeader {
@@ -395,6 +407,7 @@ struct ShaderPak {
         std::call_once(init_flag, [&] {
 #if !defined(_WIN32)
             if (const char* e = std::getenv("NX_SHADER_PAK"); e && e[0] == '0') return;
+            if (!spirv_dce_enabled()) return;
             path = dir + "shaders_cache.pak";
             enabled = true;
             int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -413,7 +426,7 @@ struct ShaderPak {
             const auto* bytes = static_cast<const uint8_t*>(p);
             FileHeader fh{};
             std::memcpy(&fh, bytes, sizeof fh);
-            if (fh.magic != kFileMagic || fh.version != 1) {
+            if (fh.magic != kFileMagic || fh.version != kPakVersion) {
                 munmap(p, fsz);
                 close(fd);
                 return;
@@ -544,7 +557,7 @@ struct ShaderPak {
                 bool ok = true;
                 if (disk_end == 0) {
                     if (ftruncate(fd, 0) != 0) ok = false;
-                    FileHeader fh{kFileMagic, 1u, 0ull};
+                    FileHeader fh{kFileMagic, kPakVersion, 0ull};
                     if (ok && pwrite_all(0, reinterpret_cast<const uint8_t*>(&fh), sizeof fh))
                         disk_end = sizeof fh;
                     else
@@ -598,6 +611,14 @@ struct ShaderPak {
         const uint64_t m = misses.load(std::memory_order_relaxed);
         if (h || m) log("nvn: shader pak: prewarm %llu pak hits, %llu loose .spv reads",
                         (unsigned long long)h, (unsigned long long)m);
+        const uint64_t dce_n = g_dce_shaders.load(std::memory_order_relaxed);
+        const uint64_t dce_in = g_dce_words_in.load(std::memory_order_relaxed);
+        const uint64_t dce_out = g_dce_words_out.load(std::memory_order_relaxed);
+        if (dce_n && dce_in) {
+            log("nvn: spirv dce: optimized %llu shaders (%.2f MB -> %.2f MB, -%.1f%%; NX_SPIRV_DCE=0 to disable)",
+                (unsigned long long)dce_n, double(dce_in * 4) / (1024.0 * 1024.0),
+                double(dce_out * 4) / (1024.0 * 1024.0), 100.0 * double(dce_in - dce_out) / double(dce_in));
+        }
         if (mapped && mapped_size) {
             madvise(const_cast<uint8_t*>(mapped), mapped_size, MADV_DONTNEED);
         }
@@ -617,6 +638,19 @@ bool read_shader_spv(const std::string& dir, const std::string& hash, std::vecto
     if (!read_whole(dir + hash + ".spv", bytes) || (bytes.size() & 3u) != 0 || bytes.size() < 20) return false;
     words.resize(bytes.size() / 4);
     std::memcpy(words.data(), bytes.data(), bytes.size());
+    if (spirv_dce_enabled()) {
+        const uint64_t before_w = words.size();
+        std::vector<uint32_t> opt = words;
+        if (optimize_spirv_dce(opt)) {
+            ShaderReflection check_refl;
+            if (reflect_spirv(opt.data(), opt.size(), check_refl, nullptr)) {
+                g_dce_shaders.fetch_add(1, std::memory_order_relaxed);
+                g_dce_words_in.fetch_add(before_w, std::memory_order_relaxed);
+                g_dce_words_out.fetch_add(opt.size(), std::memory_order_relaxed);
+                words.swap(opt);
+            }
+        }
+    }
     shader_pak().queue_append(hash, words);
     return true;
 }

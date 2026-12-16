@@ -673,6 +673,13 @@ void apply_write_back(const WriteBack& w) {
     static const bool s_wb_bulk = !(std::getenv("NX_WB_BULK") && std::getenv("NX_WB_BULK")[0] == '0');
     const uint64_t t0 = plat::monotonic_ns();
     g_wb_count++, g_wb_bytes += w.size;
+    if (w.need_invalidate && w.memory && w.mem_size && nx::vk::p_vkInvalidateMappedMemoryRanges) {
+        VkMappedMemoryRange mr{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        mr.memory = w.memory;
+        mr.offset = w.mem_offset;
+        mr.size = w.mem_size;
+        nx::vk::p_vkInvalidateMappedMemoryRanges(vk_device(), 1, &mr);
+    }
     if (s_wb_whole || !w.before || w.before->size() < w.size) {
         plat::fast_memcpy(w.to, w.from, w.size);
         g_wb_ns += plat::monotonic_ns() - t0;

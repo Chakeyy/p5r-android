@@ -142,6 +142,7 @@ void perf_hint_frame(int64_t ns) {
     static int64_t cur_target = static_target > 0 ? static_target : (adaptive_30 ? 19'000'000LL : 16'666'667LL);
     static int64_t ema_ns = 0;
     static uint32_t frames_since_update = 0;
+    static uint32_t light_streak = 0;
 
     if (g_dirty && !g_tids.empty()) {  // a new thread made part of the frame: a session with all of them
         if (g_session) a.close(g_session);
@@ -157,13 +158,19 @@ void perf_hint_frame(int64_t ns) {
             const int64_t clamped = std::clamp<int64_t>(ns, 2'000'000LL, 60'000'000LL);
             ema_ns = ema_ns ? (ema_ns * 7 + clamped) / 8 : clamped;
             frames_since_update++;
-            // Stay tight enough (16.67..19 ms) during active 3D so MediaTek DVFS never oscillates,
-            // relax to 22 ms only in genuinely light menus/Leblanc, and add thermal backoff only at >= 0.85.
+            if (ema_ns < 11'000'000LL && clamped < 13'000'000LL) {
+                if (light_streak < 1000u) light_streak++;
+            } else {
+                light_streak = 0;
+            }
+            // Keep MediaTek DVFS clocks steady during 3D exploration and 360 camera panning: engage 16.67 ms early
+            // before frame times approach 33.3 ms, and only relax to 22 ms after 6+ sustained seconds (180 frames)
+            // of genuinely light menus/title/Leblanc scenes.
             int64_t desired = 19'000'000LL;
-            if (ema_ns >= 21'000'000LL || clamped >= 22'000'000LL)
-                desired = 16'666'667LL;  // heavy 3D corridor: full clocks before 33.3 ms ceiling
-            else if (ema_ns < 12'000'000LL && clamped < 15'000'000LL)
-                desired = 22'000'000LL;  // light scene / menus / title: save power & heat
+            if (ema_ns >= 18'000'000LL || clamped >= 19'000'000LL)
+                desired = 16'666'667LL;
+            else if (light_streak >= 180u)
+                desired = 22'000'000LL;
             const float th = thermal_headroom();
             if (th >= 0.85f) desired = std::min<int64_t>(desired + 3'000'000LL, 28'000'000LL);
             const bool urgent_tighten = (desired < cur_target && clamped > cur_target);

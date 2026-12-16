@@ -1675,6 +1675,8 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_FPS_BG");
         unsetenv("NX_TOUCH_HIDDEN");
         unsetenv("NX_TOUCH_LAYOUT");
+        unsetenv("NX_TOUCH_LAYOUT_SIZE");
+        unsetenv("NX_MALI_TRILINEAR");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {

@@ -13,6 +13,7 @@
 #define USE_ARM_CRC32 1
 #endif
 
+#include "nvn_flat_map.h"
 #include "nvn_pipeline.h"
 
 namespace nx::nvn {
@@ -40,6 +41,7 @@ VkSamplerAddressMode vk_wrap(uint32_t w) {  // NVN: 0 clamp, 1 repeat, 2 mirror 
 namespace {
 std::atomic<float> g_lod_bias_add{0.0f};
 std::atomic<float> g_aniso_cap{1.0f};
+std::atomic<int> g_mali_trilinear_mode{1};
 std::atomic<uint32_t> g_sampler_cfg_gen{0};
 }  // namespace
 
@@ -53,37 +55,64 @@ void sampler_refresh_config() {
     const float def_aniso = 16.0f;
 #endif
     const float aniso = std::clamp(ae ? float(std::atof(ae)) : def_aniso, 1.0f, 16.0f);
+    // NX_MALI_TRILINEAR:
+    //   0: force MIPMAP_MODE_NEAREST everywhere (fastest on Mali Valhall, visible mip seams)
+    //   1: allow MIPMAP_MODE_LINEAR everywhere (default: avoids mipmap pop lines on P5R curbs & light rays)
+    //   2: allow MIPMAP_MODE_LINEAR on 3D depth-tested draws only
+    //   3: allow MIPMAP_MODE_LINEAR on 3D base/secondary diffuse slots (bindings 128-130) & BC7 maps only
+    int def_trilin = 1;
+    const char* te = std::getenv("NX_MALI_TRILINEAR");
+    const int trilin = (te && *te && std::strcmp(te, "auto") != 0) ? std::clamp(std::atoi(te), 0, 3) : def_trilin;
     const uint32_t prev_gen = g_sampler_cfg_gen.load(std::memory_order_relaxed);
     if (prev_gen == 0 || lod != g_lod_bias_add.load(std::memory_order_relaxed) ||
-        aniso != g_aniso_cap.load(std::memory_order_relaxed)) {
+        aniso != g_aniso_cap.load(std::memory_order_relaxed) ||
+        trilin != g_mali_trilinear_mode.load(std::memory_order_relaxed)) {
         g_lod_bias_add.store(lod, std::memory_order_relaxed);
         g_aniso_cap.store(aniso, std::memory_order_relaxed);
+        g_mali_trilinear_mode.store(trilin, std::memory_order_relaxed);
         g_sampler_cfg_gen.fetch_add(1, std::memory_order_release);
     }
 }
 
-VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
+uint32_t sampler_config_gen() {
+    uint32_t g = g_sampler_cfg_gen.load(std::memory_order_acquire);
+    if (g == 0) {
+        sampler_refresh_config();
+        g = g_sampler_cfg_gen.load(std::memory_order_acquire);
+    }
+    return g;
+}
+
+VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased, bool trilinear_slot) {
     if (g_sampler_cfg_gen.load(std::memory_order_acquire) == 0) sampler_refresh_config();
     const uint32_t cfg_gen = g_sampler_cfg_gen.load(std::memory_order_relaxed);
     // Asked per texture binding of every draw: the key is the state's bytes, flags, and config generation.
-    using Key = ByteKey<sizeof(SamplerInfo) + 6>;
-    static std::unordered_map<Key, VkSampler, ByteKeyHash> cache;
-    static thread_local Key s_last_key{};
-    static thread_local VkSampler s_last_sampler = VK_NULL_HANDLE;
+    using Key = ByteKey<sizeof(SamplerInfo) + 7>;
+    static FlatMap<Key, VkSampler, ByteKeyHash> cache = [] {
+        FlatMap<Key, VkSampler, ByteKeyHash> m;
+        m.reserve(256);
+        return m;
+    }();
+    struct SamplerFastSlot {
+        Key key{};
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    static thread_local SamplerFastSlot s_fast[8]{};
 
     Key key;
     std::memcpy(key.b, &s, sizeof s);
     key.b[sizeof s] = shadow ? '1' : '0';
     key.b[sizeof s + 1] = biased ? '1' : '0';
-    std::memcpy(key.b + sizeof s + 2, &cfg_gen, 4);
+    key.b[sizeof s + 2] = trilinear_slot ? '1' : '0';
+    std::memcpy(key.b + sizeof s + 3, &cfg_gen, 4);
 
-    if (s_last_sampler && std::memcmp(s_last_key.b, key.b, sizeof(key.b)) == 0)
-        return s_last_sampler;
+    const size_t fidx = ByteKeyHash{}(key) & 7u;
+    if (s_fast[fidx].sampler && std::memcmp(s_fast[fidx].key.b, key.b, sizeof(key.b)) == 0)
+        return s_fast[fidx].sampler;
 
     auto it = cache.find(key);
     if (it != cache.end()) {
-        s_last_key = key;
-        s_last_sampler = it->second;
+        s_fast[fidx] = {key, it->second};
         return it->second;
     }
     VkSamplerCreateInfo ci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -92,7 +121,11 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     uint32_t m = s.min_filter;
     ci.minFilter = (m == 1 || m == 3 || m == 5) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     ci.magFilter = s.mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    ci.mipmapMode = (m == 4 || m == 5) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    const int trilin = g_mali_trilinear_mode.load(std::memory_order_relaxed);
+    const bool allow_trilinear =
+        (trilin == 1) || (trilin == 2 && biased) || (trilin == 3 && biased && trilinear_slot);
+    ci.mipmapMode =
+        ((m == 4 || m == 5) && allow_trilinear) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     ci.addressModeU = vk_wrap(s.wrap[0]);
     ci.addressModeV = vk_wrap(s.wrap[1]);
     ci.addressModeW = vk_wrap(s.wrap[2]);
@@ -118,8 +151,7 @@ VkSampler sampler_for(const SamplerInfo& s, bool shadow, bool biased) {
     VkSampler sm = VK_NULL_HANDLE;
     p_vkCreateSampler(vk_device(), &ci, nullptr, &sm);
     cache[key] = sm;
-    s_last_key = key;
-    s_last_sampler = sm;
+    s_fast[fidx] = {key, sm};
     return sm;
 }
 

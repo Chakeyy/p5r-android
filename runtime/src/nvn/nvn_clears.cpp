@@ -116,6 +116,27 @@ bool clears_pending_image(const GpuImage* img) {
     return false;
 }
 
+void clears_discard_color_image(const GpuImage* img) {
+    if (!img || g_list.empty() || !(g_pending_bloom & image_bloom_bit(img))) return;
+    bool changed = false;
+    for (auto it = g_list.begin(); it != g_list.end();) {
+        Pending& e = *it;
+        for (uint32_t k = 0; k < e.t.color_count && k < 8; k++) {
+            if ((e.colors >> k & 1) && e.imgs[k] == img) {
+                e.colors &= ~(1u << k);
+                e.imgs[k] = nullptr;
+                changed = true;
+            }
+        }
+        if (e.colors == 0 && e.ds == 0) {
+            it = g_list.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (changed) rebuild_pending_bloom();
+}
+
 namespace {
 
 // Where each pending cleared attachment of `e` is in `t` (slot, or -1): the same texture and view at the same render

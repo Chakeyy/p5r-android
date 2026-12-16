@@ -71,4 +71,10 @@ std::vector<LinearLevel> deswizzle_texture(const uint8_t* tiled, uint64_t tiled_
                                            uint32_t block_h, uint32_t bytes_per_block,
                                            std::vector<uint8_t>& linear_out, uint32_t block_height_gobs0 = 0);
 
+// Optional parallel-for runner registered by the runtime (nvn_bc.cpp LITTLE-core worker pool) so large untiles
+// fan out across LITTLE cores without adding any link dependency for standalone tiling_test.
+using TilingParallelForFn = void (*)(uint32_t count, uint32_t chunk,
+                                     void (*fn)(uint32_t begin, uint32_t end, void* ctx), void* ctx);
+void set_tiling_parallel_runner(TilingParallelForFn fn);
+
 }  // namespace nx::nvn

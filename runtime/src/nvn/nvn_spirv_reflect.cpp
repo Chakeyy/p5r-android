@@ -220,6 +220,8 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         case OpExecutionMode:
             if (n >= 5 && w[0] == entry_id && w[1] == kExecutionModeLocalSize)
                 out.local_size[0] = w[2], out.local_size[1] = w[3], out.local_size[2] = w[4];
+            if (n >= 2 && w[0] == entry_id && (w[1] == 12 || w[1] == 14 || w[1] == 15))
+                out.writes_depth = true;
             break;
         case OpName:
             if (n >= 2) names[w[0]] = spirv_string(w + 1, n - 1, nullptr);
@@ -370,7 +372,13 @@ bool reflect_spirv(const uint32_t* words, size_t count, ShaderReflection& out, s
         }
         derive_meaning(b, out.stage);
         if (b.nvn.source == NvnSource::SupportBuffer) out.uses_support_buffer = true;
+        if (b.type == DescriptorType::StorageImage || b.type == DescriptorType::StorageBuffer ||
+            b.type == DescriptorType::StorageTexelBuffer)
+            out.has_side_effects = true;
         out.bindings.push_back(std::move(b));
+    }
+    for (uint32_t bi : out.builtins_out) {
+        if (bi == 22) out.writes_depth = true;  // BuiltIn FragDepth
     }
     std::sort(out.bindings.begin(), out.bindings.end(), [](const DescriptorBinding& a, const DescriptorBinding& b) {
         return a.set != b.set ? a.set < b.set : a.binding < b.binding;

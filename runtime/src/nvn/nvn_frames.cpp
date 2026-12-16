@@ -47,6 +47,7 @@
 #include <tuple>
 #include <vector>
 
+#include "nvn_flat_map.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
@@ -274,18 +275,29 @@ struct FreeImageKey {
     uint32_t width = 0, height = 0, depth = 0, levels = 0, layers = 0;
     VkImageViewType view_type = VK_IMAGE_VIEW_TYPE_2D;
     bool mutable_format = false, storage = false, cube_compat = false, alpha_from_r = false;
-    bool operator<(const FreeImageKey& o) const {
-        return std::tie(format, aspect, width, height, depth, levels, layers, view_type, mutable_format, storage,
-                        cube_compat, alpha_from_r) <
-               std::tie(o.format, o.aspect, o.width, o.height, o.depth, o.levels, o.layers, o.view_type,
-                        o.mutable_format, o.storage, o.cube_compat, o.alpha_from_r);
+    bool operator==(const FreeImageKey& o) const {
+        return format == o.format && aspect == o.aspect && width == o.width && height == o.height &&
+               depth == o.depth && levels == o.levels && layers == o.layers && view_type == o.view_type &&
+               mutable_format == o.mutable_format && storage == o.storage && cube_compat == o.cube_compat &&
+               alpha_from_r == o.alpha_from_r;
+    }
+};
+struct FreeImageKeyHash {
+    size_t operator()(const FreeImageKey& k) const noexcept {
+        uint64_t h = flat_mix64(uint64_t(k.format) | (uint64_t(k.aspect) << 32));
+        h ^= flat_mix64(uint64_t(k.width) | (uint64_t(k.height) << 32));
+        h ^= flat_mix64(uint64_t(k.depth) | (uint64_t(k.levels) << 16) | (uint64_t(k.layers) << 32) |
+                        (uint64_t(k.view_type) << 48));
+        const uint64_t flags = uint64_t(k.mutable_format) | (uint64_t(k.storage) << 1) |
+                               (uint64_t(k.cube_compat) << 2) | (uint64_t(k.alpha_from_r) << 3);
+        return size_t(flat_mix64(h ^ (flags * 0x9E3779B97F4A7C15ull)));
     }
 };
 FreeImageKey free_image_key(const GpuImage& img) {
     return {img.format,   img.aspect,     img.width,          img.height,  img.depth,      img.levels,
             img.layers,   img.view_type,  img.mutable_format, img.storage, img.cube_compat, img.alpha_from_r};
 }
-std::map<FreeImageKey, std::vector<std::shared_ptr<GpuImage>>> g_free_images;
+FlatMap<FreeImageKey, std::vector<std::shared_ptr<GpuImage>>, FreeImageKeyHash> g_free_images;
 uint32_t g_free_image_count = 0;
 constexpr uint32_t kMaxFreeImages = 256;
 
@@ -1056,8 +1068,7 @@ uint64_t drain_free_images(uint64_t target_bytes) {
     uint64_t queued_bytes = 0;
     {
         std::lock_guard lk(g_grave_lock);
-        for (auto it = g_free_images.begin(); it != g_free_images.end() && queued_bytes < target_bytes;) {
-            auto& vec = it->second;
+        g_free_images.erase_if([&](const FreeImageKey&, std::vector<std::shared_ptr<GpuImage>>& vec) -> bool {
             while (!vec.empty() && queued_bytes < target_bytes) {
                 auto img = std::move(vec.back());
                 vec.pop_back();
@@ -1066,11 +1077,8 @@ uint64_t drain_free_images(uint64_t target_bytes) {
                 queued_bytes += img->alloc_bytes;
                 drop.push_back(std::move(img));
             }
-            if (vec.empty())
-                it = g_free_images.erase(it);
-            else
-                ++it;
-        }
+            return vec.empty();
+        });
     }
     uint64_t freed = 0;
     for (auto& img : drop) {
@@ -1181,6 +1189,93 @@ Upload staging_alloc(uint64_t size) {
     StagingEntry e = alloc_or_reuse_staging(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     if (!e.ptr) return upload_alloc(size, 16);
     return {e.buffer, 0, e.ptr};
+}
+
+// Dedicated HOST_CACHED readback ring for linear render-target write-backs (P5R Hi-Z occlusion pyramid).
+// On Mali-G57 MC2, upload_alloc() uses uncached WC memory (0:DVC), making CPU reads ~10x slower (~0.75 ms/f).
+// Using HOST_VISIBLE | HOST_CACHED (1:DV$) with vkInvalidateMappedMemoryRanges cuts readback CPU time to <0.1 ms/f.
+// NX_CACHED_READBACK=0 disables and falls back to upload_alloc().
+ReadbackAlloc readback_alloc(uint64_t size, uint64_t align) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("NX_CACHED_READBACK");
+        return !(e && e[0] == '0');
+    }();
+    static constexpr uint64_t kRbSize = 16ull << 20;
+    if (!enabled || !size || size > (4ull << 20)) {
+        return {upload_alloc(size, align), VK_NULL_HANDLE, 0, 0, false};
+    }
+    static bool s_inited = false;
+    static bool s_ok = false;
+    static VkBuffer s_buf = VK_NULL_HANDLE;
+    static VkDeviceMemory s_mem = VK_NULL_HANDLE;
+    static uint8_t* s_ptr = nullptr;
+    static uint64_t s_head = 0;
+    static uint64_t s_atom = 64;
+    static bool s_need_inval = false;
+    if (!s_inited) {
+        s_inited = true;
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = kRbSize;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (p_vkCreateBuffer(vk_device(), &bi, nullptr, &s_buf) == VK_SUCCESS) {
+            VkMemoryRequirements req{};
+            p_vkGetBufferMemoryRequirements(vk_device(), s_buf, &req);
+            VkPhysicalDeviceMemoryProperties mp{};
+            p_vkGetPhysicalDeviceMemoryProperties(vk_physical(), &mp);
+            VkPhysicalDeviceProperties props{};
+            p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
+            s_atom = std::max<uint64_t>(1u, props.limits.nonCoherentAtomSize);
+            uint32_t chosen = UINT32_MAX;
+            const VkMemoryPropertyFlags coh_cached =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            const VkMemoryPropertyFlags cached_only =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                if ((req.memoryTypeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & coh_cached) == coh_cached) {
+                    chosen = i;
+                    s_need_inval = false;
+                    break;
+                }
+            }
+            if (chosen == UINT32_MAX) {
+                for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+                    if ((req.memoryTypeBits & (1u << i)) &&
+                        (mp.memoryTypes[i].propertyFlags & cached_only) == cached_only) {
+                        chosen = i;
+                        s_need_inval = true;
+                        break;
+                    }
+                }
+            }
+            if (chosen != UINT32_MAX) {
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = chosen;
+                void* mapped = nullptr;
+                if (p_vkAllocateMemory(vk_device(), &ai, nullptr, &s_mem) == VK_SUCCESS &&
+                    p_vkBindBufferMemory(vk_device(), s_buf, s_mem, 0) == VK_SUCCESS &&
+                    p_vkMapMemory(vk_device(), s_mem, 0, kRbSize, 0, &mapped) == VK_SUCCESS && mapped) {
+                    s_ptr = static_cast<uint8_t*>(mapped);
+                    s_ok = true;
+                    log("nvn/vk: cached readback ring %llu MB (type %u, coherent=%d, atom=%llu; NX_CACHED_READBACK=0 to disable)",
+                        (unsigned long long)(kRbSize >> 20), chosen, s_need_inval ? 0 : 1, (unsigned long long)s_atom);
+                } else {
+                    if (s_mem) p_vkFreeMemory(vk_device(), s_mem, nullptr), s_mem = VK_NULL_HANDLE;
+                    p_vkDestroyBuffer(vk_device(), s_buf, nullptr), s_buf = VK_NULL_HANDLE;
+                }
+            } else {
+                p_vkDestroyBuffer(vk_device(), s_buf, nullptr), s_buf = VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (!s_ok) return {upload_alloc(size, align), VK_NULL_HANDLE, 0, 0, false};
+    const uint64_t eff_align = std::max<uint64_t>(std::max<uint64_t>(align, 16u), s_need_inval ? s_atom : 1u);
+    const uint64_t aligned_sz = s_need_inval ? (((size + s_atom - 1) / s_atom) * s_atom) : size;
+    uint64_t off = (s_head + eff_align - 1) & ~(eff_align - 1);
+    if (off + aligned_sz > kRbSize) off = 0;
+    s_head = off + aligned_sz;
+    return {Upload{s_buf, off, s_ptr + off}, s_mem, off, aligned_sz, s_need_inval};
 }
 
 std::shared_ptr<GpuImage> reuse_image(const Texture& t) {

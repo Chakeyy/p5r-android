@@ -36,11 +36,29 @@ constexpr uint32_t kPageBuckets = 1024;
 int32_t g_page_head[kPageBuckets];
 bool g_page_buckets_inited = false;
 std::vector<uint16_t> g_touched_buckets;
+struct LargeSpan {
+    const uint8_t* p = nullptr;
+    uint64_t size = 0;
+    uint64_t padded = 0;
+    Upload upload;
+};
 std::vector<DedupSpan> g_page_spans;
 std::vector<DedupSpan> g_multi_spans;
+std::vector<LargeSpan> g_large_spans;
 const uint8_t* g_multi_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 const uint8_t* g_multi_hi = nullptr;
+const uint8_t* g_large_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
+const uint8_t* g_large_hi = nullptr;
 uint64_t g_saved = 0, g_copied = 0;
+uint64_t g_subrange_hits = 0, g_subrange_saved = 0;
+
+bool subrange_dedup_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_DEDUP_SUBRANGE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 uint64_t g_uploads_since_inval = 0;
 const uint8_t* s_last_inval_p = nullptr;
 uint64_t s_last_inval_size = 0;
@@ -144,6 +162,26 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
             }
         }
     }
+    if (!off && subrange_dedup_on() && !g_large_spans.empty() && size >= 4096ull && p >= g_large_lo && p < g_large_hi) {
+        const uint8_t* p_end = p + size;
+        const uint8_t* p_pad_end = p + padded;
+        for (const LargeSpan& ls : g_large_spans) {
+            if (ls.p <= p && p_end <= ls.p + ls.size && p_pad_end <= ls.p + ls.padded) {
+                const uint64_t delta = uint64_t(p - ls.p);
+                if ((ls.upload.offset + delta) % align == 0) {
+                    Upload sub{ls.upload.buffer, ls.upload.offset + delta,
+                               ls.upload.ptr ? (ls.upload.ptr + delta) : nullptr};
+                    g_saved += padded;
+                    g_subrange_hits++;
+                    g_subrange_saved += padded;
+                    s_last_dedup_p = p;
+                    s_last_dedup_gen = g_generation;
+                    s_last_dedup_entry = {size, padded, sub};
+                    return sub;
+                }
+            }
+        }
+    }
     if (target_idx == kFrontSlots) target_idx = base_idx;
     frame_guest_read(p, size);  // deferred write-backs over these bytes land first (nvn_frames.cpp)
     auto record_entry = [&](const Upload& u) {
@@ -153,6 +191,21 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
         s_last_dedup_gen = g_generation;
         s_last_dedup_entry = ent;
         g_uploads_since_inval++;
+        if (!off && subrange_dedup_on() && size >= 65536ull) {
+            bool updated = false;
+            for (LargeSpan& ls : g_large_spans) {
+                if (ls.p == p) {
+                    if (size >= ls.size) ls = {p, size, padded, u};
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated && g_large_spans.size() < 256) {
+                g_large_spans.push_back({p, size, padded, u});
+            }
+            if (p < g_large_lo) g_large_lo = p;
+            if (p + size > g_large_hi) g_large_hi = p + size;
+        }
         if (!existing || size > prev_size) {
             ensure_page_buckets_init();
             const uintptr_t pg0 = uintptr_t(p) >> 16;
@@ -199,8 +252,11 @@ void dedup_reset() {
     g_touched_buckets.clear();
     g_page_spans.clear();
     g_multi_spans.clear();
+    g_large_spans.clear();
     g_multi_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
     g_multi_hi = nullptr;
+    g_large_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
+    g_large_hi = nullptr;
     g_generation++;
     g_uploads_since_inval = 0;
     s_last_inval_p = nullptr;
@@ -217,7 +273,7 @@ void dedup_invalidate(const uint8_t* p, uint64_t size) {
     index_cache_invalidate(p, size);
     sets_invalidate_range(p, size);
     s_last_dedup_p = nullptr;
-    if (!p || !size || (g_page_spans.empty() && g_multi_spans.empty())) return;
+    if (!p || !size || (g_page_spans.empty() && g_multi_spans.empty() && g_large_spans.empty())) return;
     ensure_page_buckets_init();
     const uint8_t* const end = p + size;
     const uintptr_t pg0 = uintptr_t(p) >> 16;
@@ -253,6 +309,22 @@ void dedup_invalidate(const uint8_t* p, uint64_t size) {
         }
         g_multi_spans.resize(kept);
     }
+    if (!g_large_spans.empty() && p < g_large_hi && end > g_large_lo) {
+        size_t kept = 0;
+        const uint8_t* lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
+        const uint8_t* hi = nullptr;
+        for (size_t i = 0; i < g_large_spans.size(); i++) {
+            const LargeSpan& ls = g_large_spans[i];
+            if (!(ls.p < end && ls.p + ls.size > p)) {
+                g_large_spans[kept++] = ls;
+                if (ls.p < lo) lo = ls.p;
+                if (ls.p + ls.size > hi) hi = ls.p + ls.size;
+            }
+        }
+        g_large_spans.resize(kept);
+        g_large_lo = lo;
+        g_large_hi = hi;
+    }
 }
 
 // c[0], the NVN driver's constants, as far as shaders read them (docs/nvn/TRANSLATOR.md): buffer descriptors
@@ -279,9 +351,15 @@ std::array<uint8_t, 0x1000> driver_constants(ShaderStage stage, int st) {
 }
 
 void dedup_log() {
-    if (g_copied + g_saved)
-        log("nvn: uploads copied %.1f MB, reused %.1f MB", double(g_copied) / 1e6, double(g_saved) / 1e6);
-    g_copied = g_saved = 0;
+    if (g_copied + g_saved) {
+        if (g_subrange_hits)
+            log("nvn: uploads copied %.1f MB, reused %.1f MB (sub-range %llu hits, %.1f MB)",
+                double(g_copied) / 1e6, double(g_saved) / 1e6,
+                (unsigned long long)g_subrange_hits, double(g_subrange_saved) / 1e6);
+        else
+            log("nvn: uploads copied %.1f MB, reused %.1f MB", double(g_copied) / 1e6, double(g_saved) / 1e6);
+    }
+    g_copied = g_saved = g_subrange_hits = g_subrange_saved = 0;
     static const char* names[kUploadKinds] = {"other", "vertex", "index", "uniform/storage"};
     for (int k = 0; k < kUploadKinds; k++) {
         KindStats& s = g_kind[k];

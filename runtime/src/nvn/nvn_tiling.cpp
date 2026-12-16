@@ -9,6 +9,8 @@
 #include "nvn_tiling.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 namespace nx::nvn {
@@ -16,6 +18,16 @@ namespace nx::nvn {
 namespace {
 
 constexpr uint32_t kPiece[4] = {0, 32, 256, 288};  // where the 16-byte pieces of a GOB row start
+
+std::atomic<TilingParallelForFn> g_parallel_runner{nullptr};
+
+bool parallel_untile_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_PARALLEL_UNTILE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 
 uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 
@@ -62,6 +74,10 @@ uint64_t block_linear_size(uint32_t width_blocks, uint32_t height_blocks, uint32
     return gobs_x * div_up(height_blocks, kGobHeight * bh) * div_up(depth, bd) * kGobSize * bh * bd;
 }
 
+void set_tiling_parallel_runner(TilingParallelForFn fn) {
+    g_parallel_runner.store(fn, std::memory_order_release);
+}
+
 void deswizzle_block_linear(const uint8_t* src, uint8_t* dst, uint32_t width_blocks, uint32_t height_blocks,
                             uint32_t depth, uint32_t bytes_per_block, uint32_t block_height_gobs,
                             uint32_t block_depth_gobs) {
@@ -76,26 +92,47 @@ void deswizzle_block_linear(const uint8_t* src, uint8_t* dst, uint32_t width_blo
     const uint64_t block_row = block * gobs_x;                                     // a row of blocks
     const uint64_t slab = block_row * div_up(height_blocks, kGobHeight << bh_shift);  // block_depth slices
     const uint64_t slice = pitch * height_blocks;                                  // linear slice
+    const uint32_t gob_rows_per_slice = uint32_t(div_up(height_blocks, kGobHeight));
+    const uint32_t total_gob_rows = depth * gob_rows_per_slice;
+    const uint64_t total_bytes = slice * uint64_t(depth);
 
-    for (uint32_t z = 0; z < depth; z++) {
-        // Slices inside a block are whole column-of-GOBs apart: GOB (gy, gz) of a block is at (gz * bh + gy) * 512.
-        const uint8_t* zsrc = src + (z >> bd_shift) * slab + (uint64_t(z & bd_mask) << (9 + bh_shift));
-        uint8_t* zdst = dst + z * slice;
-        for (uint32_t y = 0; y < height_blocks; y += kGobHeight) {
-            const uint32_t gy = y / kGobHeight;
-            const uint8_t* s = zsrc + (gy >> bh_shift) * block_row + (uint64_t(gy & bh_mask) << 9);
-            uint8_t* d = zdst + y * pitch;
-            const uint32_t rows = std::min<uint32_t>(kGobHeight, height_blocks - y);
+    struct UntileCtx {
+        const uint8_t* src;
+        uint8_t* dst;
+        uint32_t height_blocks, bh_shift, bd_shift, bh_mask, bd_mask, tail, gob_rows_per_slice;
+        uint64_t pitch, full_gobs, block, block_row, slab, slice;
+    } ctx{src, dst, height_blocks, bh_shift, bd_shift, bh_mask, bd_mask, tail, gob_rows_per_slice,
+          pitch, full_gobs, block, block_row, slab, slice};
+
+    auto run_range = [](uint32_t begin, uint32_t end, void* raw) {
+        const auto& c = *static_cast<const UntileCtx*>(raw);
+        for (uint32_t gr = begin; gr < end; gr++) {
+            const uint32_t z = gr / c.gob_rows_per_slice;
+            const uint32_t gy = gr % c.gob_rows_per_slice;
+            const uint32_t y = gy * kGobHeight;
+            const uint8_t* zsrc = c.src + (z >> c.bd_shift) * c.slab + (uint64_t(z & c.bd_mask) << (9 + c.bh_shift));
+            uint8_t* zdst = c.dst + z * c.slice;
+            const uint8_t* s = zsrc + (gy >> c.bh_shift) * c.block_row + (uint64_t(gy & c.bh_mask) << 9);
+            uint8_t* d = zdst + y * c.pitch;
+            const uint32_t rows = std::min<uint32_t>(kGobHeight, c.height_blocks - y);
             if (rows == kGobHeight) {
-                for (uint64_t gx = 0; gx < full_gobs; gx++) copy_gob(s + gx * block, d + gx * kGobWidth, pitch);
+                for (uint64_t gx = 0; gx < c.full_gobs; gx++) copy_gob(s + gx * c.block, d + gx * kGobWidth, c.pitch);
             } else {
-                for (uint64_t gx = 0; gx < full_gobs; gx++) {
-                    copy_gob_part(s + gx * block, d + gx * kGobWidth, pitch, rows, kGobWidth);
+                for (uint64_t gx = 0; gx < c.full_gobs; gx++) {
+                    copy_gob_part(s + gx * c.block, d + gx * kGobWidth, c.pitch, rows, kGobWidth);
                 }
             }
-            if (tail) copy_gob_part(s + full_gobs * block, d + full_gobs * kGobWidth, pitch, rows, tail);
+            if (c.tail) copy_gob_part(s + c.full_gobs * c.block, d + c.full_gobs * kGobWidth, c.pitch, rows, c.tail);
+        }
+    };
+
+    if (parallel_untile_enabled() && total_bytes >= (256ull << 10) && total_gob_rows >= 8u) {
+        if (TilingParallelForFn runner = g_parallel_runner.load(std::memory_order_acquire)) {
+            runner(total_gob_rows, std::max(1u, total_gob_rows / 16u), run_range, &ctx);
+            return;
         }
     }
+    run_range(0, total_gob_rows, &ctx);
 }
 
 uint32_t default_block_height_gobs(uint32_t rows) {
@@ -158,6 +195,28 @@ std::vector<LinearLevel> deswizzle_texture(const uint8_t* tiled, uint64_t tiled_
     // Level-major output (all layers of level 0, then of level 1, ...) while the source is layer-major: each
     // (level, layer) is still one contiguous source range, so the order of the walk does not matter for reads.
     for (const LinearLevel& l : t.levels) {
+        if (parallel_untile_enabled() && t.layers >= 4u && l.layer_size * t.layers >= (256ull << 10) &&
+            l.layer_size < (256ull << 10)) {
+            if (TilingParallelForFn runner = g_parallel_runner.load(std::memory_order_acquire)) {
+                struct LayerCtx {
+                    const uint8_t* tiled;
+                    uint8_t* linear;
+                    uint64_t tiled_layer_stride;
+                    LinearLevel l;
+                    uint32_t bytes_per_block;
+                } lctx{tiled, linear_out.data(), t.tiled_layer_stride, l, bytes_per_block};
+                auto run_layers = [](uint32_t begin, uint32_t end, void* raw) {
+                    const auto& c = *static_cast<const LayerCtx*>(raw);
+                    for (uint32_t layer = begin; layer < end; layer++) {
+                        deswizzle_block_linear(c.tiled + layer * c.tiled_layer_stride + c.l.tiled_offset,
+                                               c.linear + c.l.offset + layer * c.l.layer_size, c.l.width_blocks,
+                                               c.l.height_blocks, 1, c.bytes_per_block, c.l.block_height_gobs, 1);
+                    }
+                };
+                runner(t.layers, std::max(1u, t.layers / 8u), run_layers, &lctx);
+                continue;
+            }
+        }
         for (uint32_t layer = 0; layer < t.layers; layer++) {
             deswizzle_block_linear(tiled + layer * t.tiled_layer_stride + l.tiled_offset,
                                    linear_out.data() + l.offset + layer * l.layer_size, l.width_blocks,

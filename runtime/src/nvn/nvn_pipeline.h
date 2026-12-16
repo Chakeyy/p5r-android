@@ -58,6 +58,8 @@ struct ProgramLayout {
     // Set 1 bindings (< 64) that are STORAGE_BUFFER_DYNAMIC: their ring offset goes with vkCmdBindDescriptorSets, so
     // compute skinning ring churn does not invalidate Set 1 descriptor sets across frames. NX_DYNAMIC_SSBO=0: none.
     uint64_t dynamic_ssbo = 0;
+    // Set 0 created with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR (NX_PUSH_DESCRIPTORS=1).
+    bool push_set0 = false;
 };
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages);
 
@@ -200,7 +202,9 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout);
 
 // biased: NX_LOD_BIAS applies (a 3D draw: one that tests depth).
-VkSampler sampler_for(const SamplerInfo& info, bool shadow, bool biased);
+// trilinear_slot: true for base albedo (binding 128 / BC7) under NX_MALI_TRILINEAR=3.
+VkSampler sampler_for(const SamplerInfo& info, bool shadow, bool biased, bool trilinear_slot = true);
+uint32_t sampler_config_gen();
 // A storage-image view of the texture (single level of the pool view), or the dummy storage image. Layout GENERAL.
 VkImageView storage_view(VkCommandBuffer cb, uint64_t texture, const ImageShape& shape, const ViewInfo* view);
 

@@ -231,8 +231,12 @@ void drain_objects() {
     }
 }  // destructors run here, outside the lock (a Texture's takes the graveyard lock)
 
-std::unordered_map<uint64_t, std::unique_ptr<Object>>& objects() {
-    static std::unordered_map<uint64_t, std::unique_ptr<Object>> m;
+FlatMap<uint64_t, std::unique_ptr<Object>, FlatIntHash>& objects() {
+    static FlatMap<uint64_t, std::unique_ptr<Object>, FlatIntHash> m = [] {
+        FlatMap<uint64_t, std::unique_ptr<Object>, FlatIntHash> t;
+        t.reserve(4096);
+        return t;
+    }();
     return m;
 }
 

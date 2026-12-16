@@ -13,6 +13,7 @@
 #include <map>
 #include <vector>
 
+#include "nvn_flat_map.h"
 #include "nvn_vk.h"
 
 namespace nx::nvn {
@@ -27,15 +28,32 @@ constexpr uint32_t kNoStore = 0x100;  // in the count word: depth and stencil no
 constexpr uint32_t kDepthStoreNone = 0x200;
 constexpr uint32_t kStencilStoreNone = 0x400;
 constexpr uint32_t kStencilStoreDontCare = 0x800;
-std::map<PassKey, VkRenderPass> g_passes;
+struct PassKeyHash {
+    size_t operator()(const PassKey& k) const noexcept { return size_t(flat_hash_bytes(k.data(), sizeof(k))); }
+};
+FlatMap<PassKey, VkRenderPass, PassKeyHash> g_passes;
 
 struct FramebufferKey {
     VkRenderPass pass = VK_NULL_HANDLE;  // the compatible one
     VkImageView views[9] = {};
     uint32_t count = 0, width = 0, height = 0;
-    bool operator<(const FramebufferKey& o) const { return std::memcmp(this, &o, sizeof *this) < 0; }
+    bool operator==(const FramebufferKey& o) const {
+        if (pass != o.pass || count != o.count || width != o.width || height != o.height) return false;
+        for (uint32_t i = 0; i < count && i < 9; i++)
+            if (views[i] != o.views[i]) return false;
+        return true;
+    }
 };
-std::map<FramebufferKey, VkFramebuffer> g_framebuffers;
+struct FramebufferKeyHash {
+    size_t operator()(const FramebufferKey& k) const noexcept {
+        uint64_t h = flat_mix64(uint64_t(reinterpret_cast<uintptr_t>(k.pass)));
+        h ^= flat_mix64(uint64_t(k.count) | (uint64_t(k.width) << 16) | (uint64_t(k.height) << 40));
+        for (uint32_t i = 0; i < k.count && i < 9; i++)
+            h ^= flat_mix64(uint64_t(reinterpret_cast<uintptr_t>(k.views[i])) + 0x9E3779B97F4A7C15ull * (i + 1));
+        return size_t(flat_mix64(h));
+    }
+};
+FlatMap<FramebufferKey, VkFramebuffer, FramebufferKeyHash> g_framebuffers;
 uint64_t g_framebuffers_made = 0;
 FramebufferKey s_last_fk{};
 VkFramebuffer s_last_fb = VK_NULL_HANDLE;
@@ -198,7 +216,7 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
     fk.pass = pass_for(count, fmt, depth_format, nullptr);
     fk.count = n, fk.width = extent.width, fk.height = extent.height;
     VkFramebuffer fb = VK_NULL_HANDLE;
-    if (s_last_fb && std::memcmp(&s_last_fk, &fk, sizeof(FramebufferKey)) == 0) {
+    if (s_last_fb && s_last_fk == fk) {
         fb = s_last_fb;
     } else if (auto it = g_framebuffers.find(fk); it != g_framebuffers.end()) {
         fb = it->second;
@@ -242,16 +260,13 @@ void begin_render_pass(VkCommandBuffer cb, uint32_t count, const VkFormat* forma
 void forget_framebuffers(VkImageView view) {
     s_last_fb = VK_NULL_HANDLE;
     if (!view || g_framebuffers.empty()) return;
-    for (auto it = g_framebuffers.begin(); it != g_framebuffers.end();) {
+    g_framebuffers.erase_if([&](const FramebufferKey& k, VkFramebuffer& fb) -> bool {
         bool uses = false;
-        for (uint32_t k = 0; k < it->first.count; k++) uses = uses || it->first.views[k] == view;
-        if (!uses) {
-            ++it;
-            continue;
-        }
-        if (it->second) p_vkDestroyFramebuffer(vk_device(), it->second, nullptr);
-        it = g_framebuffers.erase(it);
-    }
+        for (uint32_t i = 0; i < k.count; i++) uses = uses || k.views[i] == view;
+        if (!uses) return false;
+        if (fb) p_vkDestroyFramebuffer(vk_device(), fb, nullptr);
+        return true;
+    });
 }
 
 void log_recent_passes() {

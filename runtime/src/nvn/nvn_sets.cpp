@@ -148,21 +148,15 @@ std::string explain_texture_slot(uint64_t handle) {
 
 namespace {
 
-// What a handle resolves to, once per submit (docs/nvn/PERF-PLAN.md step 4). The replay's mark (nvn_incarnation.cpp,
-// DEBUG.md #55-#57) makes (texture pool, sampler pool, handle) -> (texture, its object, view) constant within a
-// submit: every lookup answers as of the mark, and what the mark resolves to is freed only by drain_objects, between
-// replays. Sampler slots have no such history; one registered again during a replay keeps its first value here. The
-// image's state is not cached (sampled_ready and sampled_view run for every draw). Open addressing, no removal;
-// emptied by bumping the generation.
-struct HandleSlot {
+// Per-pool 16-bank direct-indexed texture/sampler descriptor caches (backported from trails-sky-1st r61).
+// Eliminates per-submit 8192-slot wipes by syncing only dirty pool slots and replaced Texture/DescriptorPool objects
+// at submit start under a single objects_lock() acquisition. NX_TEX_BANKS=0 falls back to full reset per mark/epoch.
+struct TexSlot {
     uint64_t generation = 0;  // g_handle_generation when filled
-    uint64_t handle = 0, texture_pool = 0, sampler_pool = 0;  // the key (handle: its 32 bits)
-    uint64_t texture = 0;       // as lookup_handle gives it
-    Texture* object = nullptr;  // get<Texture>(texture)
-    bool has_sampler = false;
-    SamplerInfo sampler;
-    ViewInfo view;
-    VkSampler vk_sampler[4] = {};  // sampler_for(sampler, shadow, biased) by shadow + 2 * biased, once a binding asked
+    uint64_t pool = 0;
+    uint64_t texture = 0;
+    Texture* object = nullptr;
+    ViewInfo view{};
     uint64_t last_sampled_ns = 0;
     VkImage vk_image = VK_NULL_HANDLE;
     VkImageView vk_view = VK_NULL_HANDLE;
@@ -170,42 +164,585 @@ struct HandleSlot {
     ImageShape vk_img_binding{};
     ViewInfo vk_view_info{};
 };
-constexpr uint32_t kHandleSlots = 8192;  // keeps handle slots across submits when epoch/mark are unchanged
-HandleSlot g_handle_slots[kHandleSlots];
-uint64_t g_handle_generation = 1, g_handle_mark = 0, g_handle_epoch = 0;
-uint32_t g_handle_used = 0;
+struct SmpSlot {
+    uint64_t generation = 0;
+    uint64_t pool = 0;
+    bool has_sampler = false;
+    SamplerInfo sampler{};
+    uint32_t vk_sampler_cfg_gen = 0;
+    VkSampler vk_sampler[8] = {};  // (shadow ? 1 : 0) + (biased ? 2 : 0) + (trilinear_slot ? 4 : 0)
+};
+constexpr uint32_t kMaxTexSlots = 65536;
+constexpr uint32_t kMaxSmpSlots = 4096;
+constexpr size_t kMaxPoolBanks = 16;
+
+struct TexPoolBank {
+    uint64_t pool = 0;
+    uint64_t last_used_seq = 0;
+    std::vector<TexSlot> slots;
+    std::vector<uint32_t> active_tids;
+    std::vector<uint32_t> history_tids;
+};
+struct SmpPoolBank {
+    uint64_t pool = 0;
+    uint64_t last_used_seq = 0;
+    std::vector<SmpSlot> slots;
+    std::vector<uint32_t> history_sids;
+};
+
+TexPoolBank g_tex_banks[kMaxPoolBanks];
+SmpPoolBank g_smp_banks[kMaxPoolBanks];
+uint64_t g_bank_use_seq = 0;
+TexPoolBank* g_bound_tex_bank = nullptr;
+uint64_t g_bound_tex_pool = 0;
+SmpPoolBank* g_bound_smp_bank = nullptr;
+uint64_t g_bound_smp_pool = 0;
+
+uint64_t g_handle_generation = 1, g_handle_sync_serial = 1, g_handle_mark = 0, g_handle_epoch = 0;
+uint64_t g_handle_obj_seq = 0, g_handle_pool_seq = 0;
 uint64_t g_handle_hits = 0, g_handle_misses = 0, g_sets_skipped = 0;
 
-void handles_reset() { g_handle_generation++, g_handle_used = 0; }
+inline TexPoolBank* get_tex_bank(uint64_t pool, bool create) {
+    if (!pool) return nullptr;
+    if (__builtin_expect(pool == g_bound_tex_pool && g_bound_tex_bank, 1)) return g_bound_tex_bank;
+    TexPoolBank* free_b = nullptr;
+    TexPoolBank* lru_b = nullptr;
+    for (TexPoolBank& b : g_tex_banks) {
+        if (b.pool == pool) {
+            b.last_used_seq = ++g_bank_use_seq;
+            if (pool == g_state.texture_pool) {
+                g_bound_tex_bank = &b;
+                g_bound_tex_pool = pool;
+            }
+            return &b;
+        }
+        if (!free_b && b.pool == 0) free_b = &b;
+        if (b.pool != g_state.texture_pool && (!lru_b || b.last_used_seq < lru_b->last_used_seq)) lru_b = &b;
+    }
+    if (!create) return nullptr;
+    TexPoolBank* chosen = free_b ? free_b : (lru_b ? lru_b : &g_tex_banks[0]);
+    if (g_bound_tex_bank == chosen) {
+        g_bound_tex_bank = nullptr;
+        g_bound_tex_pool = 0;
+    }
+    chosen->pool = pool;
+    chosen->last_used_seq = ++g_bank_use_seq;
+    chosen->slots.clear();
+    chosen->active_tids.clear();
+    chosen->history_tids.clear();
+    if (pool == g_state.texture_pool) {
+        g_bound_tex_bank = chosen;
+        g_bound_tex_pool = pool;
+    }
+    return chosen;
+}
 
-// The slot of `handle` in the bound pools, filled on first use; null without a replay mark (NX_TEXTURE_RACE_OLD: a
-// lookup then answers as of now) or with NX_DRAW_SLOW. Valid until the next call.
-HandleSlot* handle_slot(uint64_t handle) {
-    uint64_t mark = t_replay_mark;
-    if (!mark || draw_slow(kSlowHandles)) return nullptr;
-    if (mark != g_handle_mark || g_handle_used > kHandleSlots / 2) {
+inline SmpPoolBank* get_smp_bank(uint64_t pool, bool create) {
+    if (!pool) return nullptr;
+    if (__builtin_expect(pool == g_bound_smp_pool && g_bound_smp_bank, 1)) return g_bound_smp_bank;
+    SmpPoolBank* free_b = nullptr;
+    SmpPoolBank* lru_b = nullptr;
+    for (SmpPoolBank& b : g_smp_banks) {
+        if (b.pool == pool) {
+            b.last_used_seq = ++g_bank_use_seq;
+            if (pool == g_state.sampler_pool) {
+                g_bound_smp_bank = &b;
+                g_bound_smp_pool = pool;
+            }
+            return &b;
+        }
+        if (!free_b && b.pool == 0) free_b = &b;
+        if (b.pool != g_state.sampler_pool && (!lru_b || b.last_used_seq < lru_b->last_used_seq)) lru_b = &b;
+    }
+    if (!create) return nullptr;
+    SmpPoolBank* chosen = free_b ? free_b : (lru_b ? lru_b : &g_smp_banks[0]);
+    if (g_bound_smp_bank == chosen) {
+        g_bound_smp_bank = nullptr;
+        g_bound_smp_pool = 0;
+    }
+    chosen->pool = pool;
+    chosen->last_used_seq = ++g_bank_use_seq;
+    chosen->slots.clear();
+    chosen->history_sids.clear();
+    if (pool == g_state.sampler_pool) {
+        g_bound_smp_bank = chosen;
+        g_bound_smp_pool = pool;
+    }
+    return chosen;
+}
+
+inline TexSlot& ensure_tex_slot(TexPoolBank& bank, uint32_t tid) {
+    if (__builtin_expect(tid >= bank.slots.size(), 0)) {
+        const size_t want = std::min<size_t>(
+            kMaxTexSlots, std::max<size_t>(size_t(tid) + 1u, bank.slots.empty() ? 256u : bank.slots.size() * 2u));
+        bank.slots.resize(want);
+    }
+    return bank.slots[tid];
+}
+
+inline SmpSlot& ensure_smp_slot(SmpPoolBank& bank, uint32_t sid) {
+    if (__builtin_expect(sid >= bank.slots.size(), 0)) {
+        const size_t want = std::min<size_t>(
+            kMaxSmpSlots, std::max<size_t>(size_t(sid) + 1u, bank.slots.empty() ? 64u : bank.slots.size() * 2u));
+        bank.slots.resize(want);
+    }
+    return bank.slots[sid];
+}
+
+void handles_reset() {
+    g_handle_generation++;
+    g_handle_sync_serial++;
+    for (TexPoolBank& b : g_tex_banks) {
+        b.active_tids.clear();
+        b.history_tids.clear();
+    }
+    for (SmpPoolBank& b : g_smp_banks) {
+        b.history_sids.clear();
+    }
+    g_bound_tex_bank = nullptr;
+    g_bound_tex_pool = 0;
+    g_bound_smp_bank = nullptr;
+    g_bound_smp_pool = 0;
+}
+
+static bool resolve_tex_entry_locked(DescriptorPool* tp, uint64_t tp_guest, uint32_t tid, uint64_t mark,
+                                     bool kind_only, bool memory_rule,
+                                     uint64_t& texture, ViewInfo* view, Texture** out_object) {
+    texture = 0;
+    if (view) *view = {};
+    if (out_object) *out_object = nullptr;
+    if (!tp) return false;
+    PoolEntry e;
+    bool from_history = pool_entry_at(tp_guest, tid, mark, e);
+    if (!from_history || (!e.has && !mark_empty_old())) {
+        e = {};
+        if (auto it = tp->textures.find(tid); it != tp->textures.end()) e.has = true, e.texture = it->second;
+        if (auto it = tp->snapshots.find(tid); it != tp->snapshots.end()) e.snapshot = it->second;
+        if (auto it = tp->views.find(tid); it != tp->views.end()) e.has_view = true, e.view = it->second;
+        from_history = false;
+    }
+    texture = e.texture;
+    Texture* resolved = nullptr;
+    if (texture) {
+        Texture* now = dynamic_cast<Texture*>(find_object(texture, mark));
+        resolved = now;
+        if (e.snapshot) {
+            Texture* then = dynamic_cast<Texture*>(find_object(e.snapshot, mark));
+            bool moved = now && then && !kind_only &&
+                         (now->memory != then->memory || now->width != then->width || now->height != then->height ||
+                          now->depth != then->depth || now->levels != then->levels);
+            moved = moved || (now && then && memory_rule && now->memory != then->memory);
+            if (then && (!now || moved || now->target != then->target || now->format != then->format)) {
+                texture = e.snapshot;
+                resolved = then;
+            }
+        }
+    }
+    if (out_object) *out_object = resolved;
+    if (view && e.has_view) *view = e.view;
+    const bool obj_hist = texture && (resolved != dynamic_cast<Texture*>(find_object(texture, 0)));
+    return from_history || obj_hist;
+}
+
+static bool resolve_smp_entry_locked(DescriptorPool* sp, uint64_t sp_guest, uint32_t sid, uint64_t mark,
+                                     SamplerInfo& sampler, bool* has_sampler) {
+    if (has_sampler) *has_sampler = false;
+    if (!sp) return false;
+    SamplerSlot ss;
+    if (sampler_entry_at(sp_guest, sid, mark, ss) && ss.has) {
+        sampler = ss.info;
+        if (has_sampler) *has_sampler = true;
+        return true;
+    }
+    if (auto it = sp->samplers.find(sid); it != sp->samplers.end()) {
+        sampler = it->second;
+        if (has_sampler) *has_sampler = true;
+    }
+    return false;
+}
+
+bool handles_sync_to_mark(uint64_t mark, uint64_t epoch) {
+    static const bool s_incremental = [] {
+        const char* e = std::getenv("NX_TEX_BANKS");
+        return !(e && e[0] == '0');
+    }();
+    const uint64_t obj_seq = object_change_seq();
+    const uint64_t pool_seq = pool_change_seq();
+    if (!mark || (!s_incremental && (mark != g_handle_mark || epoch != g_handle_epoch))) {
         handles_reset();
         g_handle_mark = mark;
-        g_handle_epoch = current_epoch();
+        g_handle_epoch = epoch;
+        g_handle_obj_seq = obj_seq;
+        g_handle_pool_seq = pool_seq;
+        return true;
     }
-    handle &= 0xFFFFFFFFull;  // 20 bits of texture id, 12 of sampler id
-    uint64_t tp = g_state.texture_pool, sp = g_state.sampler_pool;
-    uint64_t h = (handle + 1) * 0x9E3779B97F4A7C15ull ^ tp * 0xC2B2AE3D27D4EB4Full ^ sp * 0x165667B19E3779F9ull;
-    for (uint32_t k = uint32_t(h >> 40);; k++) {
-        HandleSlot& s = g_handle_slots[k & (kHandleSlots - 1)];
-        if (s.generation == g_handle_generation) {
-            if (s.handle != handle || s.texture_pool != tp || s.sampler_pool != sp) continue;
-            g_handle_hits++;
-            return &s;
+    struct ReTexItem {
+        uint8_t bank;
+        uint8_t was_gen;
+        uint32_t tid;
+    };
+    struct ReSmpItem {
+        uint8_t bank;
+        uint32_t sid;
+    };
+    bool any_cleared = false;
+    static std::vector<ReTexItem> re_tids;
+    static std::vector<ReSmpItem> re_sids;
+    re_tids.clear();
+    re_sids.clear();
+    if (obj_seq != g_handle_obj_seq) {
+        static std::vector<uint64_t> dirty_objs;
+        uint64_t new_obj_seq = obj_seq;
+        dirty_objs.clear();
+        take_obj_dirty(dirty_objs, new_obj_seq);
+        if (dirty_objs.size() > 16) std::sort(dirty_objs.begin(), dirty_objs.end());
+        const size_t n_obj_dirty = dirty_objs.size();
+        if (n_obj_dirty > 0) {
+            const bool obj_sorted = (n_obj_dirty > 16);
+            auto has_dirty_obj = [&](uint64_t addr) -> bool {
+                if (!addr) return false;
+                if (obj_sorted) return std::binary_search(dirty_objs.begin(), dirty_objs.end(), addr);
+                for (size_t d = 0; d < n_obj_dirty; d++)
+                    if (dirty_objs[d] == addr) return true;
+                return false;
+            };
+            if (has_dirty_obj(g_state.texture_pool) || has_dirty_obj(g_state.sampler_pool)) {
+                handles_reset();
+                any_cleared = true;
+            }
+            for (TexPoolBank& b : g_tex_banks) {
+                if (!b.pool) continue;
+                if (has_dirty_obj(b.pool)) {
+                    if (g_bound_tex_bank == &b) {
+                        g_bound_tex_bank = nullptr;
+                        g_bound_tex_pool = 0;
+                    }
+                    b.pool = 0;
+                    b.slots.clear();
+                    b.active_tids.clear();
+                    b.history_tids.clear();
+                    any_cleared = true;
+                    continue;
+                }
+                for (size_t idx = 0; idx < b.active_tids.size();) {
+                    const uint32_t tid = b.active_tids[idx];
+                    if (tid >= b.slots.size() || b.slots[tid].generation != g_handle_generation) {
+                        b.active_tids[idx] = b.active_tids.back();
+                        b.active_tids.pop_back();
+                        continue;
+                    }
+                    TexSlot& ts = b.slots[tid];
+                    if (ts.texture && has_dirty_obj(ts.texture)) {
+                        ts.generation = 0;
+                        b.active_tids[idx] = b.active_tids.back();
+                        b.active_tids.pop_back();
+                        any_cleared = true;
+                    } else {
+                        idx++;
+                    }
+                }
+            }
+            for (SmpPoolBank& b : g_smp_banks) {
+                if (b.pool && has_dirty_obj(b.pool)) {
+                    if (g_bound_smp_bank == &b) {
+                        g_bound_smp_bank = nullptr;
+                        g_bound_smp_pool = 0;
+                    }
+                    b.pool = 0;
+                    b.slots.clear();
+                    b.history_sids.clear();
+                    any_cleared = true;
+                }
+            }
         }
-        s = HandleSlot{};
-        s.handle = handle, s.texture_pool = tp, s.sampler_pool = sp;
-        lookup_handle(handle, s.texture, s.sampler, &s.view, &s.has_sampler);
-        s.object = s.texture ? get<Texture>(s.texture) : nullptr;
-        s.generation = s.object ? g_handle_generation : 0;
-        if (s.object) g_handle_used++;
+        g_handle_obj_seq = new_obj_seq;
+    }
+    if (mark != g_handle_mark) {
+        for (size_t bi = 0; bi < kMaxPoolBanks; bi++) {
+            TexPoolBank& b = g_tex_banks[bi];
+            if (!b.pool || b.history_tids.empty()) continue;
+            for (uint32_t tid : b.history_tids) {
+                if (tid < b.slots.size() && b.slots[tid].generation == g_handle_generation) {
+                    if (re_tids.size() < 4096) re_tids.push_back({uint8_t(bi), 1u, tid});
+                    b.slots[tid].generation = 0;
+                }
+            }
+            b.history_tids.clear();
+            any_cleared = true;
+        }
+        for (size_t bi = 0; bi < kMaxPoolBanks; bi++) {
+            SmpPoolBank& b = g_smp_banks[bi];
+            if (!b.pool || b.history_sids.empty()) continue;
+            for (uint32_t sid : b.history_sids) {
+                if (sid < b.slots.size() && b.slots[sid].generation == g_handle_generation) {
+                    if (re_sids.size() < 4096) re_sids.push_back({uint8_t(bi), sid});
+                    b.slots[sid].generation = 0;
+                }
+            }
+            b.history_sids.clear();
+            any_cleared = true;
+        }
+    }
+    if (pool_seq != g_handle_pool_seq) {
+        static std::vector<PoolDirtySlot> dirty;
+        uint64_t new_seq = pool_seq;
+        dirty.clear();
+        take_pool_dirty(dirty, new_seq);
+        for (const PoolDirtySlot& pd : dirty) {
+            if (pd.is_sampler) {
+                if (pd.id < kMaxSmpSlots && pd.pool) {
+                    if (SmpPoolBank* sb = get_smp_bank(pd.pool, true)) {
+                        const uint8_t bi = uint8_t(sb - g_smp_banks);
+                        if (pd.id < sb->slots.size() && sb->slots[pd.id].generation == g_handle_generation) {
+                            sb->slots[pd.id].generation = 0;
+                            any_cleared = true;
+                        }
+                        if (re_sids.size() < 4096) re_sids.push_back({bi, pd.id});
+                    }
+                }
+            } else {
+                if (pd.id < kMaxTexSlots && pd.pool) {
+                    if (TexPoolBank* tb = get_tex_bank(pd.pool, true)) {
+                        const uint8_t bi = uint8_t(tb - g_tex_banks);
+                        const bool was_gen =
+                            (pd.id < tb->slots.size() && tb->slots[pd.id].generation == g_handle_generation);
+                        if (was_gen) {
+                            tb->slots[pd.id].generation = 0;
+                            any_cleared = true;
+                        }
+                        if (re_tids.size() < 4096) re_tids.push_back({bi, uint8_t(was_gen ? 1u : 0u), pd.id});
+                    }
+                }
+            }
+        }
+        g_handle_pool_seq = new_seq;
+    }
+    if (!re_tids.empty() || !re_sids.empty()) {
+        static const bool kind_only = std::getenv("NX_SNAPSHOT_SHAPE") == nullptr;
+        static const bool memory_rule = [] {
+            const char* e = std::getenv("NX_SNAPSHOT_MEMORY");
+            return !(e && e[0] == '0');
+        }();
+        std::shared_lock lk(objects_lock());
+        DescriptorPool* bank_tp[kMaxPoolBanks] = {};
+        bool bank_tp_looked[kMaxPoolBanks] = {};
+        DescriptorPool* bank_sp[kMaxPoolBanks] = {};
+        bool bank_sp_looked[kMaxPoolBanks] = {};
+        for (const ReTexItem& it : re_tids) {
+            TexPoolBank& bank = g_tex_banks[it.bank];
+            if (!bank.pool) continue;
+            if (!bank_tp_looked[it.bank]) {
+                bank_tp_looked[it.bank] = true;
+                bank_tp[it.bank] = dynamic_cast<DescriptorPool*>(find_object(bank.pool, mark));
+            }
+            TexSlot& ts = ensure_tex_slot(bank, it.tid);
+            if (ts.generation == g_handle_generation && ts.pool == bank.pool) continue;
+            const uint64_t old_tex = ts.texture;
+            const Texture* old_obj = ts.object;
+            const ViewInfo old_view = ts.view;
+            const VkImage old_vki = ts.vk_image;
+            const VkImageView old_vkv = ts.vk_view;
+            const uint64_t old_vks = ts.vk_view_serial;
+            const ImageShape old_imgb = ts.vk_img_binding;
+            const ViewInfo old_vinfo = ts.vk_view_info;
+            ts = TexSlot{};
+            ts.pool = bank.pool;
+            const bool hist = resolve_tex_entry_locked(bank_tp[it.bank], bank.pool, it.tid, mark, kind_only,
+                                                       memory_rule, ts.texture, &ts.view, &ts.object);
+            if (old_vkv != VK_NULL_HANDLE && ts.texture == old_tex && ts.object == old_obj &&
+                std::memcmp(&ts.view, &old_view, sizeof(ViewInfo)) == 0) {
+                ts.vk_image = old_vki;
+                ts.vk_view = old_vkv;
+                ts.vk_view_serial = old_vks;
+                ts.vk_img_binding = old_imgb;
+                ts.vk_view_info = old_vinfo;
+            }
+            ts.generation = g_handle_generation;
+            if (!it.was_gen) bank.active_tids.push_back(it.tid);
+            if (hist) bank.history_tids.push_back(it.tid);
+        }
+        for (const ReSmpItem& it : re_sids) {
+            SmpPoolBank& bank = g_smp_banks[it.bank];
+            if (!bank.pool) continue;
+            if (!bank_sp_looked[it.bank]) {
+                bank_sp_looked[it.bank] = true;
+                bank_sp[it.bank] = dynamic_cast<DescriptorPool*>(find_object(bank.pool, mark));
+            }
+            SmpSlot& ss = ensure_smp_slot(bank, it.sid);
+            if (ss.generation == g_handle_generation && ss.pool == bank.pool) continue;
+            ss = SmpSlot{};
+            ss.pool = bank.pool;
+            const bool hist =
+                resolve_smp_entry_locked(bank_sp[it.bank], bank.pool, it.sid, mark, ss.sampler, &ss.has_sampler);
+            ss.generation = g_handle_generation;
+            if (hist) bank.history_sids.push_back(it.sid);
+        }
+    }
+    if (any_cleared) g_handle_sync_serial++;
+    g_handle_mark = mark;
+    g_handle_epoch = epoch;
+    return any_cleared;
+}
+
+bool resolve_handle_slots(uint64_t handle, TexSlot*& out_ts, SmpSlot*& out_ss) {
+    uint64_t mark = t_replay_mark;
+    if (!mark || draw_slow(kSlowHandles)) return false;
+    if (mark != g_handle_mark) {
+        handles_sync_to_mark(mark, current_epoch());
+    }
+    if (!g_state.texture_pool || !g_state.sampler_pool) return false;
+    uint32_t sid = 0;
+    uint32_t tid = handle_texture(handle, &sid);
+    if (tid >= kMaxTexSlots || sid >= kMaxSmpSlots) return false;
+    TexPoolBank* tb = get_tex_bank(g_state.texture_pool, true);
+    SmpPoolBank* sb = get_smp_bank(g_state.sampler_pool, true);
+    if (!tb || !sb) return false;
+    TexSlot& ts = ensure_tex_slot(*tb, tid);
+    SmpSlot& ss = ensure_smp_slot(*sb, sid);
+    const bool ts_ok = (ts.generation == g_handle_generation && ts.pool == g_state.texture_pool);
+    const bool ss_ok = (ss.generation == g_handle_generation && ss.pool == g_state.sampler_pool);
+    if (__builtin_expect(ts_ok && ss_ok, 1)) {
+        g_handle_hits++;
+        out_ts = &ts;
+        out_ss = &ss;
+        return true;
+    }
+    static const bool kind_only = std::getenv("NX_SNAPSHOT_SHAPE") == nullptr;
+    static const bool memory_rule = [] {
+        const char* e = std::getenv("NX_SNAPSHOT_MEMORY");
+        return !(e && e[0] == '0');
+    }();
+    std::shared_lock lk(objects_lock());
+    if (!ts_ok) {
+        const bool was_gen = (ts.generation == g_handle_generation);
+        auto* tp = dynamic_cast<DescriptorPool*>(find_object(g_state.texture_pool, mark));
+        const uint64_t old_tex = ts.texture;
+        const Texture* old_obj = ts.object;
+        const ViewInfo old_view = ts.view;
+        const VkImage old_vki = ts.vk_image;
+        const VkImageView old_vkv = ts.vk_view;
+        const uint64_t old_vks = ts.vk_view_serial;
+        const ImageShape old_imgb = ts.vk_img_binding;
+        const ViewInfo old_vinfo = ts.vk_view_info;
+        ts = TexSlot{};
+        ts.pool = g_state.texture_pool;
+        const bool hist = resolve_tex_entry_locked(tp, g_state.texture_pool, tid, mark, kind_only, memory_rule,
+                                                   ts.texture, &ts.view, &ts.object);
+        if (old_vkv != VK_NULL_HANDLE && ts.texture == old_tex && ts.object == old_obj &&
+            std::memcmp(&ts.view, &old_view, sizeof(ViewInfo)) == 0) {
+            ts.vk_image = old_vki;
+            ts.vk_view = old_vkv;
+            ts.vk_view_serial = old_vks;
+            ts.vk_img_binding = old_imgb;
+            ts.vk_view_info = old_vinfo;
+        }
+        ts.generation = g_handle_generation;
+        if (!was_gen) tb->active_tids.push_back(tid);
+        if (hist) tb->history_tids.push_back(tid);
+    }
+    if (!ss_ok) {
+        auto* sp = dynamic_cast<DescriptorPool*>(find_object(g_state.sampler_pool, mark));
+        ss = SmpSlot{};
+        ss.pool = g_state.sampler_pool;
+        const bool hist = resolve_smp_entry_locked(sp, g_state.sampler_pool, sid, mark, ss.sampler, &ss.has_sampler);
+        ss.generation = g_handle_generation;
+        if (hist) sb->history_sids.push_back(sid);
+    }
+    g_handle_misses++;
+    out_ts = &ts;
+    out_ss = &ss;
+    return true;
+}
+
+void prefill_handle_slots_batch(const uint64_t* handles, size_t n_handles) {
+    uint64_t mark = t_replay_mark;
+    if (!mark || draw_slow(kSlowHandles) || n_handles == 0) return;
+    if (mark != g_handle_mark) {
+        handles_sync_to_mark(mark, current_epoch());
+    }
+    if (!g_state.texture_pool || !g_state.sampler_pool) return;
+    TexPoolBank* tb = get_tex_bank(g_state.texture_pool, true);
+    SmpPoolBank* sb = get_smp_bank(g_state.sampler_pool, true);
+    if (!tb || !sb) return;
+    uint32_t miss_tids[32];
+    uint32_t miss_sids[32];
+    size_t n_mt = 0, n_ms = 0;
+    for (size_t i = 0; i < n_handles; i++) {
+        uint32_t sid = 0;
+        uint32_t tid = handle_texture(handles[i], &sid);
+        if (tid < kMaxTexSlots) {
+            const bool hit = (tid < tb->slots.size() && tb->slots[tid].generation == g_handle_generation &&
+                              tb->slots[tid].pool == g_state.texture_pool);
+            if (!hit) {
+                bool dup = false;
+                for (size_t j = 0; j < n_mt; j++)
+                    if (miss_tids[j] == tid) {
+                        dup = true;
+                        break;
+                    }
+                if (!dup && n_mt < 32) miss_tids[n_mt++] = tid;
+            }
+        }
+        if (sid < kMaxSmpSlots) {
+            const bool hit = (sid < sb->slots.size() && sb->slots[sid].generation == g_handle_generation &&
+                              sb->slots[sid].pool == g_state.sampler_pool);
+            if (!hit) {
+                bool dup = false;
+                for (size_t j = 0; j < n_ms; j++)
+                    if (miss_sids[j] == sid) {
+                        dup = true;
+                        break;
+                    }
+                if (!dup && n_ms < 32) miss_sids[n_ms++] = sid;
+            }
+        }
+    }
+    if (n_mt == 0 && n_ms == 0) return;
+    static const bool kind_only = std::getenv("NX_SNAPSHOT_SHAPE") == nullptr;
+    static const bool memory_rule = [] {
+        const char* e = std::getenv("NX_SNAPSHOT_MEMORY");
+        return !(e && e[0] == '0');
+    }();
+    std::shared_lock lk(objects_lock());
+    auto* tp = n_mt ? dynamic_cast<DescriptorPool*>(find_object(g_state.texture_pool, mark)) : nullptr;
+    auto* sp = n_ms ? dynamic_cast<DescriptorPool*>(find_object(g_state.sampler_pool, mark)) : nullptr;
+    for (size_t i = 0; i < n_mt; i++) {
+        const uint32_t tid = miss_tids[i];
+        TexSlot& ts = ensure_tex_slot(*tb, tid);
+        const bool was_gen = (ts.generation == g_handle_generation);
+        const uint64_t old_tex = ts.texture;
+        const Texture* old_obj = ts.object;
+        const ViewInfo old_view = ts.view;
+        const VkImage old_vki = ts.vk_image;
+        const VkImageView old_vkv = ts.vk_view;
+        const uint64_t old_vks = ts.vk_view_serial;
+        const ImageShape old_imgb = ts.vk_img_binding;
+        const ViewInfo old_vinfo = ts.vk_view_info;
+        ts = TexSlot{};
+        ts.pool = g_state.texture_pool;
+        const bool hist = resolve_tex_entry_locked(tp, g_state.texture_pool, tid, mark, kind_only, memory_rule,
+                                                   ts.texture, &ts.view, &ts.object);
+        if (old_vkv != VK_NULL_HANDLE && ts.texture == old_tex && ts.object == old_obj &&
+            std::memcmp(&ts.view, &old_view, sizeof(ViewInfo)) == 0) {
+            ts.vk_image = old_vki;
+            ts.vk_view = old_vkv;
+            ts.vk_view_serial = old_vks;
+            ts.vk_img_binding = old_imgb;
+            ts.vk_view_info = old_vinfo;
+        }
+        ts.generation = g_handle_generation;
+        if (!was_gen) tb->active_tids.push_back(tid);
+        if (hist) tb->history_tids.push_back(tid);
         g_handle_misses++;
-        return &s;
+    }
+    for (size_t i = 0; i < n_ms; i++) {
+        const uint32_t sid = miss_sids[i];
+        SmpSlot& ss = ensure_smp_slot(*sb, sid);
+        ss = SmpSlot{};
+        ss.pool = g_state.sampler_pool;
+        const bool hist = resolve_smp_entry_locked(sp, g_state.sampler_pool, sid, mark, ss.sampler, &ss.has_sampler);
+        ss.generation = g_handle_generation;
+        if (hist) sb->history_sids.push_back(sid);
     }
 }
 
@@ -365,6 +902,10 @@ struct Descriptors {
     uint32_t dynamic_offset[64] = {};  // their ring offsets, by binding
     uint64_t dynamic_ssbo = 0;         // set 1 bindings given a dynamic offset (ProgramLayout::dynamic_ssbo)
     uint32_t dynamic_ssbo_offset[64] = {};
+    bool push_set0 = false;
+    uint32_t push0_count = 0;
+    VkDescriptorBufferInfo push0_bufs[32] = {};
+    VkWriteDescriptorSet push0_writes[32] = {};
 };
 Descriptors g_sets;
 
@@ -502,8 +1043,16 @@ struct ShaderTexBindingsSlot {
     VkDescriptorSet last_set1 = VK_NULL_HANDLE;
     VkDescriptorSetLayout last_set1_layout = VK_NULL_HANDLE;
     uint64_t last_set1_gen = 0;
+    uint64_t last_set1_dedup_gen = 0;
     uint32_t last_set1_arena_at = 0;
+    uint32_t last_set1_ssbo_ver0 = 0;
+    uint32_t last_set1_ssbo_ver1 = 0;
     uint8_t last_set1_count = 0;
+    uint8_t last_set1_overlaps = 0;
+    bool last_set1_ver_valid = false;
+    uint64_t last_set1_dyn_mask = 0;
+    uint32_t last_set1_dyn_offsets[8] = {};
+    uint8_t last_set1_dyn_count = 0;
     VkDescriptorSet last_set2 = VK_NULL_HANDLE;
     VkDescriptorSetLayout last_set2_layout = VK_NULL_HANDLE;
     uint64_t last_set2_gen = 0;
@@ -556,6 +1105,14 @@ struct ConstDataCache {
     VkDescriptorBufferInfo info{};
 };
 static ConstDataCache s_const_data_cache[2]{};
+static uint32_t s_pending_set1_ver0 = 0;
+static uint32_t s_pending_set1_ver1 = 0;
+static uint64_t s_pending_set1_dedup_gen = 0;
+static uint8_t s_pending_set1_overlaps = 0;
+static bool s_pending_set1_ver_ok = false;
+static uint64_t s_pending_set1_dyn_mask = 0;
+static uint32_t s_pending_set1_dyn_offsets[8] = {};
+static uint8_t s_pending_set1_dyn_count = 0;
 
 // d.sets from the cache or newly made, the writes of the cached ones dropped and the rest pointed at their new sets.
 void resolve_sets(const ProgramLayout& layout) {
@@ -665,6 +1222,17 @@ void resolve_sets(const ProgramLayout& layout) {
                     s_active_sh_slot->last_set1_gen = cur_set_gen;
                     s_active_sh_slot->last_set1_arena_at = resolved_arena_at;
                     s_active_sh_slot->last_set1_count = uint8_t(key_n);
+                    s_active_sh_slot->last_set1_ver_valid = s_pending_set1_ver_ok;
+                    if (s_pending_set1_ver_ok) {
+                        s_active_sh_slot->last_set1_dedup_gen = s_pending_set1_dedup_gen;
+                        s_active_sh_slot->last_set1_ssbo_ver0 = s_pending_set1_ver0;
+                        s_active_sh_slot->last_set1_ssbo_ver1 = s_pending_set1_ver1;
+                        s_active_sh_slot->last_set1_overlaps = s_pending_set1_overlaps;
+                        s_active_sh_slot->last_set1_dyn_mask = s_pending_set1_dyn_mask;
+                        s_active_sh_slot->last_set1_dyn_count = s_pending_set1_dyn_count;
+                        for (uint8_t di = 0; di < s_pending_set1_dyn_count; di++)
+                            s_active_sh_slot->last_set1_dyn_offsets[di] = s_pending_set1_dyn_offsets[di];
+                    }
                 }
             }
             continue;
@@ -700,6 +1268,17 @@ void resolve_sets(const ProgramLayout& layout) {
                     s_active_sh_slot->last_set1_gen = cur_set_gen;
                     s_active_sh_slot->last_set1_arena_at = hit_at;
                     s_active_sh_slot->last_set1_count = uint8_t(hit_n);
+                    s_active_sh_slot->last_set1_ver_valid = s_pending_set1_ver_ok;
+                    if (s_pending_set1_ver_ok) {
+                        s_active_sh_slot->last_set1_dedup_gen = s_pending_set1_dedup_gen;
+                        s_active_sh_slot->last_set1_ssbo_ver0 = s_pending_set1_ver0;
+                        s_active_sh_slot->last_set1_ssbo_ver1 = s_pending_set1_ver1;
+                        s_active_sh_slot->last_set1_overlaps = s_pending_set1_overlaps;
+                        s_active_sh_slot->last_set1_dyn_mask = s_pending_set1_dyn_mask;
+                        s_active_sh_slot->last_set1_dyn_count = s_pending_set1_dyn_count;
+                        for (uint8_t di = 0; di < s_pending_set1_dyn_count; di++)
+                            s_active_sh_slot->last_set1_dyn_offsets[di] = s_pending_set1_dyn_offsets[di];
+                    }
                 }
             }
             continue;
@@ -742,6 +1321,17 @@ void resolve_sets(const ProgramLayout& layout) {
                 s_active_sh_slot->last_set1_gen = cur_set_gen;
                 s_active_sh_slot->last_set1_arena_at = new_at;
                 s_active_sh_slot->last_set1_count = uint8_t(key_n);
+                s_active_sh_slot->last_set1_ver_valid = s_pending_set1_ver_ok;
+                if (s_pending_set1_ver_ok) {
+                    s_active_sh_slot->last_set1_dedup_gen = s_pending_set1_dedup_gen;
+                    s_active_sh_slot->last_set1_ssbo_ver0 = s_pending_set1_ver0;
+                    s_active_sh_slot->last_set1_ssbo_ver1 = s_pending_set1_ver1;
+                    s_active_sh_slot->last_set1_overlaps = s_pending_set1_overlaps;
+                    s_active_sh_slot->last_set1_dyn_mask = s_pending_set1_dyn_mask;
+                    s_active_sh_slot->last_set1_dyn_count = s_pending_set1_dyn_count;
+                    for (uint8_t di = 0; di < s_pending_set1_dyn_count; di++)
+                        s_active_sh_slot->last_set1_dyn_offsets[di] = s_pending_set1_dyn_offsets[di];
+                }
             }
         }
     }
@@ -770,11 +1360,12 @@ void resolve_sets(const ProgramLayout& layout) {
 std::vector<WriteBack>& separate_write_backs() { return g_write_backs; }
 
 void texture_for(uint64_t handle, uint64_t& texture, SamplerInfo& sampler, ViewInfo* view) {
-    HandleSlot* s = handle_slot(handle);
-    if (!s) return lookup_handle(handle, texture, sampler, view);
-    texture = s->texture;
-    if (s->has_sampler) sampler = s->sampler;
-    if (view) *view = s->view;
+    TexSlot* ts = nullptr;
+    SmpSlot* ss = nullptr;
+    if (!resolve_handle_slots(handle, ts, ss)) return lookup_handle(handle, texture, sampler, view);
+    texture = ts->texture;
+    if (ss->has_sampler) sampler = ss->sampler;
+    if (view) *view = ts->view;
 }
 
 // Descriptor sets for a program's stages from the bound state: buffers (sets 0/1), textures (set 2, g_textures as
@@ -794,12 +1385,15 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     d.set_counts[0] = d.set_counts[1] = d.set_counts[2] = d.set_counts[3] = 0;
     d.dynamic = 0;
     d.dynamic_ssbo = 0;
+    d.push_set0 = layout.push_set0;
+    d.push0_count = 0;
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
     d.direct_keys = cached && !every_set;
     auto alloc_set_k = [&](uint32_t k) {
         return k == 1 ? ssbo_descriptor_set(layout.sets[k]) : descriptor_set(layout.sets[k]);
     };
-    for (int k = 0; k < 4; k++) d.sets[k] = every_set ? alloc_set_k(uint32_t(k)) : VK_NULL_HANDLE;
+    for (int k = 0; k < 4; k++)
+        d.sets[k] = (every_set && !(k == 0 && d.push_set0)) ? alloc_set_k(uint32_t(k)) : VK_NULL_HANDLE;
     auto set_of = [&](uint32_t k) {  // with the set cache, made (or found) in bind_sets
         d.set_index.push_back(uint8_t(k));
         if (cached) return VkDescriptorSet(VK_NULL_HANDLE);
@@ -811,7 +1405,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     auto& images = d.images;
     if (!d.direct_keys) buffers.reserve(1024), images.reserve(1024), writes.reserve(2048);  // pointers into them are kept
     ShaderTexBindingsSlot* const cs_slot = d.direct_keys ? s_active_sh_slot : nullptr;
-    bool set0_slot_match = cs_slot && cs_slot->last_set0 != VK_NULL_HANDLE &&
+    bool set0_slot_match = !d.push_set0 && cs_slot && cs_slot->last_set0 != VK_NULL_HANDLE &&
                            cs_slot->last_set0_gen == g_set_generation &&
                            cs_slot->last_set0_layout == layout.sets[0] &&
                            cs_slot->last_set0_count > 0 &&
@@ -851,6 +1445,33 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     }
     const float scale = g_hud_target ? hud_scale() : g_low_3d_target ? low_scale : 1.0f;  // NX_HUD_1080 / NX_LOW_3D: the shaders' render scale (gl_FragCoord)
     const uint64_t cur_gen = dedup_generation();
+    static const bool s_set1_fast_skip_on = [] {
+        const char* e = std::getenv("NX_SET1_FAST_SKIP");
+        return !(e && e[0] == '0');
+    }();
+    const bool set1_dyn_cacheable = (layout.dynamic_ssbo == 0 || __builtin_popcountll(layout.dynamic_ssbo) <= 8);
+    const bool set1_fast_skip =
+        s_set1_fast_skip_on && shared && d.direct_keys && cs_slot && !shaders.empty() &&
+        shaders[0]->stage != ShaderStage::Compute && !g_state.rasterizer_discard &&
+        set1_dyn_cacheable && cs_slot->last_set1_ver_valid &&
+        cs_slot->last_set1 != VK_NULL_HANDLE &&
+        cs_slot->last_set1_gen == g_set1_generation &&
+        cs_slot->last_set1_layout == layout.sets[1] &&
+        cs_slot->last_set1_dedup_gen == cur_gen &&
+        cs_slot->last_set1_ssbo_ver0 == g_storage_state_version[0] &&
+        cs_slot->last_set1_ssbo_ver1 == g_storage_state_version[1];
+    if (set1_fast_skip) {
+        d.sets[1] = cs_slot->last_set1;
+        d.dynamic_ssbo = cs_slot->last_set1_dyn_mask;
+        uint8_t di = 0;
+        for (uint64_t dm = cs_slot->last_set1_dyn_mask; dm && di < cs_slot->last_set1_dyn_count; dm &= dm - 1, di++) {
+            d.dynamic_ssbo_offset[uint32_t(__builtin_ctzll(dm))] = cs_slot->last_set1_dyn_offsets[di];
+        }
+        set1_slot_match = false;
+        for (uint8_t oi = 0; oi < cs_slot->last_set1_overlaps; oi++) written_count_bind();
+    }
+    uint8_t set1_overlaps_seen = 0;
+    bool set1_has_non_ssbo = false;
     SupportBuffer sb;  // built when a binding gets a copy of its own
     bool sb_built = false;
     auto support = [&]() -> VkDescriptorBufferInfo {
@@ -884,19 +1505,28 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     // that read what the dispatch writes see it, as on the GPU.
     if (shaders.size() == 1 && shaders[0]->stage == ShaderStage::Compute) {
         const ShaderInfo* s = shaders[0];
+        bool compute_wrote_ssbo = false;
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set >= 2) break;
             const uint8_t* p;
             uint64_t size;
             if (b.nvn.source == NvnSource::StorageBuffer && storage(s, b, 5, p, size) &&
-                p && size && !written_separate())
+                p && size && !written_separate()) {
                 written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, pad_min(0x10000)));
+                compute_wrote_ssbo = true;
+            }
+        }
+        if (compute_wrote_ssbo) {
+            g_storage_state_version[0]++;
+            g_storage_state_version[1]++;
         }
     }
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set >= 2) break;  // bindings are sorted by (set, binding)
+            if (set1_fast_skip && b.set == 1 && b.nvn.source == NvnSource::StorageBuffer) continue;
+            if (b.set == 1 && b.nvn.source != NvnSource::StorageBuffer) set1_has_non_ssbo = true;
             VkDescriptorBufferInfo info{};
             switch (b.nvn.source) {
                 case NvnSource::SupportBuffer: info = support(); break;
@@ -999,7 +1629,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         SlotBufferCache& slot = s_ssbo_cache[st][b.nvn.index];
                         if (slot.address == r.address && slot.size == r.size && slot.min_size == want_min &&
                             slot.gen == cur_gen) {
-                            if (slot.overlaps) written_count_bind();
+                            if (slot.overlaps) {
+                                written_count_bind();
+                                if (set1_overlaps_seen < 255) set1_overlaps_seen++;
+                            }
                             info = slot.info;
                             break;
                         }
@@ -1008,7 +1641,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                     uint64_t size;
                     bool written = storage(s, b, st, p, size);
                     bool ov = !written && s->stage != ShaderStage::Compute && written_overlaps(p, size);
-                    if (ov) written_count_bind();
+                    if (ov) {
+                        written_count_bind();
+                        if (set1_overlaps_seen < 255) set1_overlaps_seen++;
+                    }
                     // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
                     // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).
                     info = buffer_of(cb, p, size, want_min, written);
@@ -1037,6 +1673,27 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 default: info = buffer_of(cb, nullptr, 0x1000, 16, false, false); break;
             }
             VkDescriptorType type = VkDescriptorType(b.type);
+            if (d.push_set0 && b.set == 0) {
+                uint32_t idx = d.push0_count;
+                for (uint32_t pi = 0; pi < d.push0_count; pi++) {
+                    if (d.push0_writes[pi].dstBinding == b.binding) {
+                        idx = pi;
+                        break;
+                    }
+                }
+                if (idx < 32u) {
+                    if (idx == d.push0_count) d.push0_count++;
+                    d.push0_bufs[idx] = info;
+                    VkWriteDescriptorSet& pw = d.push0_writes[idx];
+                    pw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                    pw.dstSet = VK_NULL_HANDLE;
+                    pw.dstBinding = b.binding;
+                    pw.descriptorCount = 1;
+                    pw.descriptorType = type;
+                    pw.pBufferInfo = &d.push0_bufs[idx];
+                }
+                continue;
+            }
             if (b.set == 0 && b.binding < 64 && layout.dynamic >> b.binding & 1) {  // the offset goes with the bind
                 d.dynamic |= 1ull << b.binding, d.dynamic_offset[b.binding] = uint32_t(info.offset);
                 info.offset = 0, type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
@@ -1083,8 +1740,36 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     if (set0_slot_match && d.set_counts[0] == cs_slot->last_set0_count) {
         d.sets[0] = cs_slot->last_set0;
     }
+    const bool set1_can_ver_cache =
+        s_set1_fast_skip_on && shared && d.direct_keys && cs_slot && !shaders.empty() &&
+        shaders[0]->stage != ShaderStage::Compute && !g_state.rasterizer_discard &&
+        set1_dyn_cacheable && !set1_fast_skip && !set1_has_non_ssbo;
+    s_pending_set1_ver_ok = set1_can_ver_cache;
+    if (set1_can_ver_cache) {
+        s_pending_set1_ver0 = g_storage_state_version[0];
+        s_pending_set1_ver1 = g_storage_state_version[1];
+        s_pending_set1_dedup_gen = cur_gen;
+        s_pending_set1_overlaps = set1_overlaps_seen;
+        s_pending_set1_dyn_mask = d.dynamic_ssbo;
+        uint8_t di = 0;
+        for (uint64_t dm = d.dynamic_ssbo; dm && di < 8u; dm &= dm - 1, di++) {
+            s_pending_set1_dyn_offsets[di] = d.dynamic_ssbo_offset[uint32_t(__builtin_ctzll(dm))];
+        }
+        s_pending_set1_dyn_count = di;
+    }
     if (set1_slot_match && d.set_counts[1] == cs_slot->last_set1_count) {
         d.sets[1] = cs_slot->last_set1;
+        cs_slot->last_set1_ver_valid = set1_can_ver_cache;
+        if (set1_can_ver_cache) {
+            cs_slot->last_set1_dedup_gen = cur_gen;
+            cs_slot->last_set1_ssbo_ver0 = g_storage_state_version[0];
+            cs_slot->last_set1_ssbo_ver1 = g_storage_state_version[1];
+            cs_slot->last_set1_overlaps = set1_overlaps_seen;
+            cs_slot->last_set1_dyn_mask = s_pending_set1_dyn_mask;
+            cs_slot->last_set1_dyn_count = s_pending_set1_dyn_count;
+            for (uint8_t di = 0; di < s_pending_set1_dyn_count; di++)
+                cs_slot->last_set1_dyn_offsets[di] = s_pending_set1_dyn_offsets[di];
+        }
     }
     auto push_image_write = [&](uint32_t set_k, uint32_t binding, VkDescriptorType type, const VkDescriptorImageInfo& ii) {
         if (d.direct_keys && d.set_counts[set_k] < 64) {
@@ -1143,12 +1828,14 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         r.vk_view_serial = cur_vf;
                         r.ready_cached = true;
                         if (k < t_handles.size()) {
-                            if (HandleSlot* slot = handle_slot(t_handles[k])) {
-                                slot->vk_image = made->image;
-                                slot->vk_view = ii.imageView;
-                                slot->vk_view_serial = cur_vf;
-                                slot->vk_img_binding = b->image;
-                                slot->vk_view_info = r.view;
+                            TexSlot* ts = nullptr;
+                            SmpSlot* ss = nullptr;
+                            if (resolve_handle_slots(t_handles[k], ts, ss)) {
+                                ts->vk_image = made->image;
+                                ts->vk_view = ii.imageView;
+                                ts->vk_view_serial = cur_vf;
+                                ts->vk_img_binding = b->image;
+                                ts->vk_view_info = r.view;
                             }
                         }
                     } else {
@@ -1157,7 +1844,12 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                     }
                 }
             }
-            ii.sampler = r.vk_sampler ? r.vk_sampler : sampler_for(r.sampler, b->image.depth, g_state.depth.depth_test);
+            const bool trilinear_slot =
+                (b->binding >= 128u && b->binding <= 130u) ||
+                (r.object && (r.object->format == 0x4du || r.object->format == 0x4eu));
+            ii.sampler = r.vk_sampler
+                             ? r.vk_sampler
+                             : sampler_for(r.sampler, b->image.depth, g_state.depth.depth_test, trilinear_slot);
             push_image_write(2, b->binding, VkDescriptorType(b->type), ii);
         }
     }
@@ -1196,6 +1888,9 @@ struct BoundSets {
     uint64_t dynamic_ssbo_mask = 0;
     uint32_t dynamic_ssbo_offsets[64] = {};
     uint32_t dynamic_ssbo_count = 0;
+    uint32_t push0_count = 0;
+    uint32_t push0_bindings[32] = {};
+    VkDescriptorBufferInfo push0_bufs[32] = {};
 };
 BoundSets g_bound_sets[2] = {};  // 0: graphics, 1: compute
 uint64_t g_sets_bind_calls = 0, g_sets_bound = 0, g_sets_bind_skipped = 0;
@@ -1229,7 +1924,13 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         offsets[noff0 + noff1++] = d.dynamic_ssbo >> b & 1 ? d.dynamic_ssbo_offset[b] : 0;
     }
     if (draw_slow(kSlowEmptySets) || draw_slow(kSlowState)) {
-        p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff0 + noff1, offsets);
+        if (d.push_set0) {
+            if (d.push0_count > 0)
+                vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, d.push0_count, d.push0_writes);
+            p_vkCmdBindDescriptorSets(cb, point, layout.layout, 1, 3, d.sets + 1, noff1, offsets + noff0);
+        } else {
+            p_vkCmdBindDescriptorSets(cb, point, layout.layout, 0, 4, d.sets, noff0 + noff1, offsets);
+        }
         return;
     }
 
@@ -1244,6 +1945,30 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         for (int k = 0; k < 4; k++) b.sets[k] = VK_NULL_HANDLE;
         b.dynamic_count = 0;
         b.dynamic_ssbo_count = 0;
+        b.push0_count = 0;
+    }
+
+    if (d.push_set0 && d.push0_count > 0) {
+        bool push_same = (b.push0_count == d.push0_count);
+        for (uint32_t i = 0; push_same && i < d.push0_count; i++) {
+            if (b.push0_bindings[i] != d.push0_writes[i].dstBinding ||
+                b.push0_bufs[i].buffer != d.push0_bufs[i].buffer ||
+                b.push0_bufs[i].offset != d.push0_bufs[i].offset ||
+                b.push0_bufs[i].range != d.push0_bufs[i].range)
+                push_same = false;
+        }
+        if (!push_same) {
+            vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, d.push0_count, d.push0_writes);
+            if (gpu_profile_on()) gpu_profile_count(2);
+            b.push0_count = d.push0_count;
+            for (uint32_t i = 0; i < d.push0_count; i++) {
+                b.push0_bindings[i] = d.push0_writes[i].dstBinding;
+                b.push0_bufs[i] = d.push0_bufs[i];
+            }
+            g_sets_bound++;
+        } else {
+            g_sets_bind_skipped++;
+        }
     }
 
     bool need[4] = {};
@@ -1342,10 +2067,12 @@ void touch_hidden_textures(const std::vector<const ShaderInfo*>& shaders) {
                     handle = *reinterpret_cast<const uint32_t*>(p + b.nvn.word * 4);
             }
             if (!handle) continue;
-            if (HandleSlot* slot = handle_slot(handle)) {
-                if (slot->object && slot->last_sampled_ns != submit_ns) {
-                    slot->last_sampled_ns = submit_ns;
-                    slot->object->last_sampled.store(submit_ns, std::memory_order_relaxed);
+            TexSlot* ts = nullptr;
+            SmpSlot* ss = nullptr;
+            if (resolve_handle_slots(handle, ts, ss)) {
+                if (ts->object && ts->last_sampled_ns != submit_ns) {
+                    ts->last_sampled_ns = submit_ns;
+                    ts->object->last_sampled.store(submit_ns, std::memory_order_relaxed);
                 }
             } else {
                 uint64_t texture = 0;
@@ -1441,11 +2168,14 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
                 cs.last_set1 = VK_NULL_HANDLE;
                 cs.last_set1_gen = 0;
                 cs.last_set1_count = 0;
+                cs.last_set1_ver_valid = false;
+                cs.last_set1_dyn_mask = 0;
+                cs.last_set1_dyn_count = 0;
                 cs.last_set2 = VK_NULL_HANDLE;
                 cs.last_set2_gen = 0;
             }
             ShaderTexBindingsSlot& cs = *cs_ptr;
-            slot_history_valid = (cs.submit_gen == g_set_generation && cs.handle_gen == g_handle_generation &&
+            slot_history_valid = (cs.submit_gen == g_set_generation && cs.handle_gen == g_handle_sync_serial &&
                                   cs.vf_serial == vf_ser &&
                                   cs.tex_pool == g_state.texture_pool && cs.smp_pool == g_state.sampler_pool &&
                                   cs.biased == biased && cs.handles.size() == cs.bindings.size() &&
@@ -1465,7 +2195,7 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
             s_cached_sh_count = n_sh;
         } else {
             ShaderTexBindingsSlot& cs = *cs_ptr;
-            slot_history_valid = (cs.submit_gen == g_set_generation && cs.handle_gen == g_handle_generation &&
+            slot_history_valid = (cs.submit_gen == g_set_generation && cs.handle_gen == g_handle_sync_serial &&
                                   cs.vf_serial == vf_ser &&
                                   cs.tex_pool == g_state.texture_pool && cs.smp_pool == g_state.sampler_pool &&
                                   cs.biased == biased);
@@ -1550,17 +2280,46 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
 
     bool any_changed = !history_ok;
     bool all_fast_ready = (out == 0);
+    const uint32_t smp_cfg_gen = sampler_config_gen();
 
-    for (size_t k = 0; k < t_bindings.size(); k++) {
+    uint64_t batch_handles[32];
+    const size_t n_tb = t_bindings.size();
+    const bool use_batch = (n_tb > 1 && n_tb <= 32);
+    if (use_batch) {
+        bool any_need = !history_ok;
+        for (size_t k = 0; k < n_tb; k++) {
+            auto [s, b] = t_bindings[k];
+            int st = api_stage(s->stage);
+            uint64_t handle = 0;
+            if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)
+                handle = g_state.textures[st][b->nvn.index];
+            else if (b->nvn.source == NvnSource::HandleInUniform && b->nvn.bank >= 3) {
+                const Range& r = g_state.uniforms[st][b->nvn.bank - 3];
+                const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
+                if (p && uint64_t(b->nvn.word) * 4 + 4 <= r.size)
+                    handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);
+            }
+            batch_handles[k] = handle;
+            if (handle != t_handles[k]) any_need = true;
+        }
+        if (any_need) prefill_handle_slots_batch(batch_handles, n_tb);
+    }
+
+    for (size_t k = 0; k < n_tb; k++) {
         auto [s, b] = t_bindings[k];
-        int st = api_stage(s->stage);
         uint64_t handle = 0;
-        if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)
-            handle = g_state.textures[st][b->nvn.index];
-        else if (b->nvn.source == NvnSource::HandleInUniform && b->nvn.bank >= 3) {
-            const Range& r = g_state.uniforms[st][b->nvn.bank - 3];
-            const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
-            if (p && uint64_t(b->nvn.word) * 4 + 4 <= r.size) handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);
+        if (use_batch) {
+            handle = batch_handles[k];
+        } else {
+            int st = api_stage(s->stage);
+            if (b->nvn.source == NvnSource::SamplerBinding && b->nvn.index >= 0 && b->nvn.index < 32)
+                handle = g_state.textures[st][b->nvn.index];
+            else if (b->nvn.source == NvnSource::HandleInUniform && b->nvn.bank >= 3) {
+                const Range& r = g_state.uniforms[st][b->nvn.bank - 3];
+                const uint8_t* p = r.address ? guest_bytes(r.address) : nullptr;
+                if (p && uint64_t(b->nvn.word) * 4 + 4 <= r.size)
+                    handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);
+            }
         }
 
         ResolvedTexture& r = t_resolved[k];
@@ -1571,33 +2330,42 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
             Texture* obj = nullptr;
             // A pool entry naming a texture that no longer exists samples the dummy, like no texture: it ended the
             // render pass at every draw (~1.4M times in a run, docs/nvn/DEBUG.md #34).
-            if (HandleSlot* slot = handle_slot(handle)) {
-                if (slot->object) {
-                    texture = slot->texture;
-                    obj = slot->object;
-                    if (slot->last_sampled_ns != submit_ns) {
-                        slot->last_sampled_ns = submit_ns;
+            TexSlot* ts = nullptr;
+            SmpSlot* ss = nullptr;
+            if (resolve_handle_slots(handle, ts, ss)) {
+                if (ts->object) {
+                    texture = ts->texture;
+                    obj = ts->object;
+                    if (ts->last_sampled_ns != submit_ns) {
+                        ts->last_sampled_ns = submit_ns;
                         obj->last_sampled.store(submit_ns, std::memory_order_relaxed);
                     }
                 }
-                r.view = slot->view;
+                r.view = ts->view;
+                if (ss->vk_sampler_cfg_gen != smp_cfg_gen) {
+                    std::memset(ss->vk_sampler, 0, sizeof ss->vk_sampler);
+                    ss->vk_sampler_cfg_gen = smp_cfg_gen;
+                }
+                const bool trilinear_slot =
+                    (b->binding >= 128u && b->binding <= 130u) ||
+                    (obj && (obj->format == 0x4du || obj->format == 0x4eu));
                 // The same for every draw (a cache key built per binding otherwise, nvn_sampler.cpp). NX_LOD_BIAS applies
                 // to the 3D draws only: those that test depth.
-                VkSampler& vk = slot->vk_sampler[(b->image.depth ? 1 : 0) + (biased ? 2 : 0)];
+                VkSampler& vk = ss->vk_sampler[(b->image.depth ? 1 : 0) + (biased ? 2 : 0) + (trilinear_slot ? 4 : 0)];
                 if (!vk) {
-                    r.sampler = slot->sampler;
-                    vk = sampler_for(slot->sampler, b->image.depth, biased);
+                    r.sampler = ss->sampler;
+                    vk = sampler_for(ss->sampler, b->image.depth, biased, trilinear_slot);
                 }
                 r.vk_sampler = vk;
                 r.texture = texture;
                 r.object = obj;
                 r.gpu_image = obj ? obj->image.get() : nullptr;
-                if (reuse && r.gpu_image && slot->vk_view != VK_NULL_HANDLE &&
-                    slot->vk_image == r.gpu_image->image && slot->vk_view_serial == vf_ser &&
-                    std::memcmp(&slot->vk_img_binding, &b->image, sizeof(ImageShape)) == 0 &&
-                    std::memcmp(&slot->vk_view_info, &r.view, sizeof(ViewInfo)) == 0) {
-                    r.vk_view = slot->vk_view;
-                    r.vk_image = slot->vk_image;
+                if (reuse && r.gpu_image && ts->vk_view != VK_NULL_HANDLE &&
+                    ts->vk_image == r.gpu_image->image && ts->vk_view_serial == vf_ser &&
+                    std::memcmp(&ts->vk_img_binding, &b->image, sizeof(ImageShape)) == 0 &&
+                    std::memcmp(&ts->vk_view_info, &r.view, sizeof(ViewInfo)) == 0) {
+                    r.vk_view = ts->vk_view;
+                    r.vk_image = ts->vk_image;
                     r.vk_layout = r.gpu_image->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     r.vk_view_serial = vf_ser;
                     r.ready_cached = true;
@@ -1632,6 +2400,7 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
                 if (t_obj->stride && !g_img->rendered && t_obj->hashed_submit != cur_frame_id) return false;
                 return !(t_obj->dirty.load(std::memory_order_relaxed) && !g_img->rendered) &&
                        !t_obj->has_writes.load(std::memory_order_relaxed) &&
+                       !g_img->speculative_hoist &&
                        (g_img->rendered ? g_img->layout == VK_IMAGE_LAYOUT_GENERAL
                                         : (g_img->uploaded && g_img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL));
             };
@@ -1684,7 +2453,7 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
         cs_ptr->smp_pool = g_state.sampler_pool;
         cs_ptr->biased = biased;
         cs_ptr->submit_gen = g_set_generation;
-        cs_ptr->handle_gen = g_handle_generation;
+        cs_ptr->handle_gen = g_handle_sync_serial;
         cs_ptr->vf_serial = vf_ser;
         cs_ptr->all_fast_ready = all_fast_ready && t.set2_unchanged;
         if (cs_ptr->all_fast_ready) {
@@ -1954,10 +2723,7 @@ void sets_begin_submit() {
     s_support_cache.gen = 0;
     s_const_data_cache[0].gen = s_const_data_cache[1].gen = 0;
     uint64_t mark = t_replay_mark, epoch = current_epoch();
-    if (!mark || mark != g_handle_mark || epoch != g_handle_epoch || g_handle_used > kHandleSlots / 2) {
-        handles_reset();
-        g_handle_mark = mark;
-        g_handle_epoch = epoch;
+    if (handles_sync_to_mark(mark, epoch)) {
         std::memset(s_last_resolved, 0, sizeof s_last_resolved);
     }
     sets_invalidate_bound();

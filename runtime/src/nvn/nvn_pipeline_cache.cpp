@@ -93,10 +93,25 @@ VkPipelineCache pipeline_cache() {
     VkPhysicalDeviceProperties p{};
     p_vkGetPhysicalDeviceProperties(vk_physical(), &p);
     char name[64];
-    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x_v2.bin", p.vendorID, p.deviceID);
+    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x_v3%s.bin", p.vendorID, p.deviceID,
+                  vk_push_descriptor_enabled() ? "_pd" : "");
     g_path = plat::data_root() + name;
 
     std::vector<uint8_t> data = read_cache_file(g_path);
+    const size_t max_mb = []() -> size_t {
+        if (const char* e = std::getenv("NX_PIPELINE_CACHE_MAX_MB")) return size_t(std::max(0, std::atoi(e)));
+#if defined(__ANDROID__)
+        return 256u;
+#else
+        return 0u;
+#endif
+    }();
+    if (max_mb > 0 && data.size() > (max_mb << 20)) {
+        log("nvn/vk: pipeline cache %s exceeded %zu MB (%.1f MB), resetting binary cache (NX_PIPELINE_CACHE_MAX_MB)",
+            g_path.c_str(), max_mb, double(data.size()) / (1024.0 * 1024.0));
+        data.clear();
+        std::remove(g_path.c_str());
+    }
     if (!data.empty() && !valid_cache_blob(data, p)) {
         log("nvn/vk: pipeline cache %s has mismatched header, resetting", g_path.c_str());
         data.clear();
@@ -166,6 +181,8 @@ bool warm_load(std::vector<WarmRec>& out) {
     if (!pipeline_cache()) return false;
     bool ok = false;
     bool need_save = false;
+    std::vector<std::string> obsolete_bins;
+    std::vector<std::string> obsolete_keys;
     {
         std::lock_guard lk(g_warm_lock);
         auto load_from = [&](const std::string& path, bool mark_new) -> bool {
@@ -184,12 +201,30 @@ bool warm_load(std::vector<WarmRec>& out) {
             return file_ok;
         };
         ok = load_from(keys_path(), false);
-        if (g_path.size() > 7 && g_path.substr(g_path.size() - 7) == "_v2.bin") {
-            std::string v1_keys = g_path.substr(0, g_path.size() - 7) + ".keys";
+        const bool is_pd = vk_push_descriptor_enabled();
+        const std::string suf = is_pd ? "_v3_pd.bin" : "_v3.bin";
+        if (g_path.size() > suf.size() && g_path.substr(g_path.size() - suf.size()) == suf) {
+            const std::string base = g_path.substr(0, g_path.size() - suf.size());
+            const std::string pd = is_pd ? "_pd" : "";
+            const std::string v2_keys = base + "_v2" + pd + ".keys";
+            const std::string v2_bin = base + "_v2" + pd + ".bin";
             size_t before = out.size();
-            if (load_from(v1_keys, true) && out.size() > before) {
-                log("nvn/vk: imported %zu pipeline keys from %s", out.size() - before, v1_keys.c_str());
+            if (load_from(v2_keys, true) && out.size() > before) {
+                log("nvn/vk: imported %zu pipeline keys from %s", out.size() - before, v2_keys.c_str());
                 ok = true;
+            }
+            obsolete_bins.push_back(v2_bin);
+            obsolete_keys.push_back(v2_keys);
+            if (!is_pd) {
+                const std::string v1_keys = base + ".keys";
+                const std::string v1_bin = base + ".bin";
+                before = out.size();
+                if (load_from(v1_keys, true) && out.size() > before) {
+                    log("nvn/vk: imported %zu pipeline keys from %s", out.size() - before, v1_keys.c_str());
+                    ok = true;
+                }
+                obsolete_bins.push_back(v1_bin);
+                obsolete_keys.push_back(v1_keys);
             }
         }
         if (const char* legacy = plat::get_pipeline_cache_path(); legacy && *legacy) {
@@ -207,6 +242,28 @@ bool warm_load(std::vector<WarmRec>& out) {
     }
     // Release g_warm_lock before calling warm_save(), which locks g_warm_lock itself.
     if (need_save) warm_save();
+    auto prune_file = [](const std::string& p) -> uint64_t {
+        FILE* f = plat::fopen_utf8(p, "rb");
+        if (!f) return 0;
+        plat::fseek64(f, 0, SEEK_END);
+        int64_t sz = plat::ftell64(f);
+        std::fclose(f);
+        if (std::remove(p.c_str()) == 0 && sz > 0) return uint64_t(sz);
+        return 0;
+    };
+    uint64_t pruned_bytes = 0;
+    for (const std::string& p : obsolete_bins) pruned_bytes += prune_file(p);
+    bool v3_keys_ready = false;
+    if (FILE* f = plat::fopen_utf8(keys_path(), "rb")) {
+        v3_keys_ready = true;
+        std::fclose(f);
+    }
+    if (v3_keys_ready) {
+        for (const std::string& p : obsolete_keys) pruned_bytes += prune_file(p);
+    }
+    if (pruned_bytes > 0) {
+        log("nvn/vk: pruned %.1f MB of obsolete v1/v2 pipeline cache files", double(pruned_bytes) / (1024.0 * 1024.0));
+    }
     return ok;
 }
 

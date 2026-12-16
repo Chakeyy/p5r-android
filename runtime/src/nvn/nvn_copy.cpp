@@ -131,6 +131,9 @@ void replay_copy(VkCommandBuffer cb, const Cmd& c, const CmdList& list) {
     GpuImage* src = ensure_contents(cb, c.a[0]);
     GpuImage* dst = ensure_contents(cb, c.a[1]);
     if (!src || !dst) return;
+    if (Texture* stx = get<Texture>(c.a[0])) {
+        stx->last_sampled.store(submit_start_ns(), std::memory_order_relaxed);
+    }
     uint32_t sl = std::min(info.src_view.base_level, src->levels - 1), dl = std::min(info.dst_view.base_level, dst->levels - 1);
     // NX_ULTRAWIDE: guest queries nvnTextureGetWidth() and receives guest_width (16:9), so widen copy rects
     // for widened targets before HUD/low_3d scaling (matching nvn_draw.cpp viewports/scissors and nvn_clears.cpp).

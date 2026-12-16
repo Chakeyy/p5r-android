@@ -67,6 +67,8 @@ enum Stick : uint8_t { kNoStick, kLeftStick, kRightStick };
 struct Touch {
     int32_t id;
     float x0, y0, x, y;
+    float sx, sy;
+    uint64_t last_ns;
     Stick stick;
     uint64_t button;
     uint64_t down_ns;
@@ -151,6 +153,60 @@ float camera_sens() {
         return float(v) / 100.0f;
     }();
     return s;
+}
+
+bool stick_smooth_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_STICK_SMOOTH");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+// Velocity-adaptive dt-invariant EMA (One-Euro style): smooths capacitive thumb jitter at slow/steady
+// motion (tau = 32 ms) while snapping near-instantly on fast flicks/reversals (tau = 6 ms).
+void advance_touch_smooth(Touch& t, uint64_t now, float radius) {
+    if (t.stick == kNoStick || !stick_smooth_enabled()) {
+        t.sx = t.x;
+        t.sy = t.y;
+        t.last_ns = now;
+        return;
+    }
+    if (now <= t.last_ns) return;
+    const float dt_raw = float(now - t.last_ns) * 1e-9f;
+    if (dt_raw < 0.00025f) return;
+    const float dt = std::min(dt_raw, 0.050f);
+    const float ex = t.x - t.sx;
+    const float ey = t.y - t.sy;
+    const float err = std::hypot(ex, ey);
+    if (err < 0.01f) {
+        t.sx = t.x;
+        t.sy = t.y;
+        t.last_ns = now;
+        return;
+    }
+    const float speed = err / (std::max(1.f, radius) * dt);  // stick radii / second
+    const float u = std::clamp((speed - 1.5f) / 4.5f, 0.0f, 1.0f);
+    const float tau = 0.032f + (0.006f - 0.032f) * u;
+    const float alpha = 1.0f - std::exp(-dt / tau);
+    t.sx += ex * alpha;
+    t.sy += ey * alpha;
+    t.last_ns = now;
+}
+
+// Circular radial deadzone (rescaled seamlessly to 0..1) + circular clamping + optional power curve.
+void shape_stick_axis(float dx, float dy, float sens, float deadzone, float curve, float& ox, float& oy) {
+    const float raw_len = std::hypot(dx, dy);
+    if (raw_len <= deadzone) {
+        ox = 0.0f;
+        oy = 0.0f;
+        return;
+    }
+    const float eff = std::min(1.0f, ((raw_len - deadzone) / (1.0f - deadzone)) * sens);
+    const float mag = (curve > 1.0f) ? std::pow(eff, curve) : eff;
+    const float s = mag / raw_len;
+    ox = std::clamp(dx * s, -1.0f, 1.0f);
+    oy = std::clamp(-dy * s, -1.0f, 1.0f);
 }
 
 uint64_t key_to_button(int32_t k) {
@@ -338,10 +394,10 @@ int32_t on_input(android_app*, AInputEvent* e) {
                 }
             }
             const bool is_dpad = (b & (kUp | kDown | kLeft | kRight)) != 0;
-            if (b || stick) g_touches.push_back({id, x, y, x, y, stick, b, now, is_dpad});
+            if (b || stick) g_touches.push_back({id, x, y, x, y, x, y, now, stick, b, now, is_dpad});
         } else {
             bool left = x < g_w * 0.5f;
-            g_touches.push_back({id, x, y, x, y, left ? kLeftStick : kNoStick,
+            g_touches.push_back({id, x, y, x, y, x, y, now, left ? kLeftStick : kNoStick,
                                  left ? 0 : touch_button(x, y), now, false});
         }
     } else if (kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_POINTER_UP ||
@@ -367,13 +423,16 @@ int32_t on_input(android_app*, AInputEvent* e) {
                                            return true;
                                        }),
                         g_touches.end());
+        const float radius = std::max(1.f, g_h * 0.12f);
         for (size_t k = 0; k < count; k++) {
             int32_t id = AMotionEvent_getPointerId(e, k);
             for (auto& t : g_touches)
                 if (t.id == id) {
                     t.x = AMotionEvent_getX(e, k);
                     t.y = AMotionEvent_getY(e, k);
-                    if (t.stick == kNoStick) {
+                    if (t.stick != kNoStick) {
+                        advance_touch_smooth(t, now, radius);
+                    } else {
                         if (drawn) {
                             t.button = t.is_dpad ? touch_hit_dpad_slide(t.x / g_w, t.y / g_h, g_w / g_h)
                                                  : touch_hit(t.x / g_w, t.y / g_h, g_w / g_h);
@@ -408,21 +467,37 @@ void read_pad(PadState& p) {
     g_latched.erase(std::remove_if(g_latched.begin(), g_latched.end(), [&](const Latch& l) { return now >= l.until_ns; }),
                     g_latched.end());
     for (const auto& l : g_latched) p.buttons |= l.button;
-    for (const auto& t : g_touches) {
-        float dx = (t.x - t.x0) / radius, dy = (t.y - t.y0) / radius;
+    const bool smooth = stick_smooth_enabled();
+    for (auto& t : g_touches) {
+        if (t.stick != kNoStick) advance_touch_smooth(t, now, radius);
+        float dx = (t.sx - t.x0) / radius, dy = (t.sy - t.y0) / radius;
         if (t.stick == kLeftStick) {
-            float sx = dx * stick_sens();
-            float sy = -dy * stick_sens();
-            p.lx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
-            p.ly = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
+            if (smooth) {
+                float ox = 0.f, oy = 0.f;
+                shape_stick_axis(dx, dy, stick_sens(), 0.04f, 1.0f, ox, oy);
+                p.lx = int32_t(ox * kStickMax);
+                p.ly = int32_t(oy * kStickMax);
+            } else {
+                float sx = dx * stick_sens();
+                float sy = -dy * stick_sens();
+                p.lx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
+                p.ly = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
+            }
             // A drawn layout's stick pushed nearly all the way may hold a button too (Wonder: Y, dash), so running
             // needs no second thumb on the right side.
             if (drawn && std::abs(dx) > 0.85f) p.buttons |= touch_stick_full_button();
         } else if (t.stick == kRightStick) {
-            float sx = dx * camera_sens();
-            float sy = -dy * camera_sens();
-            p.rx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
-            p.ry = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
+            if (smooth) {
+                float ox = 0.f, oy = 0.f;
+                shape_stick_axis(dx, dy, camera_sens(), 0.04f, 1.35f, ox, oy);
+                p.rx = int32_t(ox * kStickMax);
+                p.ry = int32_t(oy * kStickMax);
+            } else {
+                float sx = dx * camera_sens();
+                float sy = -dy * camera_sens();
+                p.rx = int32_t(std::clamp(sx, -1.f, 1.f) * kStickMax);
+                p.ry = int32_t(std::clamp(sy, -1.f, 1.f) * kStickMax);
+            }
         } else {
             p.buttons |= t.button;
         }
@@ -455,14 +530,17 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     // Dimmed to a third while nobody touches the screen (cutscenes, videos), back at once on the next touch.
     const bool idle = g_touches.empty() && now - g_last_touch_ns > kTouchIdleNs;
     const float shade = touch_opacity_scale() * (idle ? 0.35f : 1.0f);
-    const Touch* stick = nullptr;
-    const Touch* camera = nullptr;
+    Touch* stick = nullptr;
+    Touch* camera = nullptr;
     uint64_t held = 0;
-    for (const auto& t : g_touches) {
+    for (auto& t : g_touches) {
         if (t.stick == kLeftStick) stick = &t;
         if (t.stick == kRightStick) camera = &t;
         held |= t.button;
     }
+    const float smooth_radius = std::max(1.f, g_h * 0.12f);
+    if (stick) advance_touch_smooth(*stick, now, smooth_radius);
+    if (camera) advance_touch_smooth(*camera, now, smooth_radius);
     for (const auto& l : g_latched) held |= l.button;
     for (size_t i = 0; i < n && k < max; i++) {
         if (b[i].kind == kOverlayDpadCross) {
@@ -481,8 +559,8 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         float sx, sy, sr;
         touch_stick_rest(sx, sy, sr);
         if (stick && k + 2 <= max) {
-            const float dx = (stick->x - stick->x0) / g_h;
-            const float dy = (stick->y - stick->y0) / g_h;
+            const float dx = (stick->sx - stick->x0) / g_h;
+            const float dy = (stick->sy - stick->y0) / g_h;
             const float len = std::hypot(dx, dy);
             const float s = len > sr ? sr / len : 1.f;
             out[k++] = {stick->x0 / g_w, stick->y0 / g_h, sr, std::min(1.0f, 0.24f * shade),
@@ -501,8 +579,8 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         float rx, ry, rr;
         touch_rstick_rest(rx, ry, rr);
         if (camera && k + 2 <= max) {
-            const float dx = (camera->x - camera->x0) / g_h;
-            const float dy = (camera->y - camera->y0) / g_h;
+            const float dx = (camera->sx - camera->x0) / g_h;
+            const float dy = (camera->sy - camera->y0) / g_h;
             const float len = std::hypot(dx, dy);
             const float s = len > rr ? rr / len : 1.f;
             out[k++] = {camera->x0 / g_w, camera->y0 / g_h, rr, std::min(1.0f, 0.24f * shade),
@@ -517,8 +595,8 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
         }
     } else if (camera && k + 2 <= max) {
         const float rr = 0.12f;
-        const float dx = (camera->x - camera->x0) / g_h;
-        const float dy = (camera->y - camera->y0) / g_h;
+        const float dx = (camera->sx - camera->x0) / g_h;
+        const float dy = (camera->sy - camera->y0) / g_h;
         const float len = std::hypot(dx, dy);
         const float s = len > rr ? rr / len : 1.f;
         out[k++] = {camera->x0 / g_w, camera->y0 / g_h, rr, std::min(1.0f, 0.24f * shade),

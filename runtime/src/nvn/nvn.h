@@ -23,6 +23,8 @@
 
 #include "vk_bridge.h"  // Vulkan headers without prototypes; the dispatch table is vk_gen.h
 
+#include "nvn_flat_map.h"
+
 namespace nx::nvn {
 
 // The SDK driver's implementation of an NVN proc (0 if it has none). Resolved through its own nvnBootstrapLoader.
@@ -61,7 +63,7 @@ struct ObjectsLock {
     void unlock_shared() { m.unlock_shared(); }
 };
 ObjectsLock& objects_lock();
-std::unordered_map<uint64_t, std::unique_ptr<Object>>& objects();
+FlatMap<uint64_t, std::unique_ptr<Object>, FlatIntHash>& objects();
 
 // Texture incarnations (nvn_incarnation.cpp, docs/nvn/DEBUG.md #55). Game threads re-initialize and finalize texture
 // structs while another thread replays a submit (Wonder's dynamic-resolution targets, every frame). A replay resolves
@@ -78,6 +80,22 @@ void note_replaced(uint64_t guest);                  // under objects_lock (alon
 bool has_incarnations();                             // any retired texture/pool/sampler records pending purge
 void purge_incarnations(uint64_t upto);              // under objects_lock (alone), from drain_objects: records <= upto
 uint64_t current_epoch();                            // the epoch of the last recorded change
+uint64_t object_change_seq();                        // monotonic sequence of Texture/DescriptorPool changes
+uint64_t pool_change_seq();                          // monotonic sequence of texture/sampler pool slot changes
+struct PoolDirtySlot {
+    uint64_t pool = 0;
+    uint32_t id = 0;
+    bool is_sampler = false;
+};
+void take_obj_dirty(std::vector<uint64_t>& out, uint64_t& new_seq);
+void take_pool_dirty(std::vector<PoolDirtySlot>& out, uint64_t& new_seq);
+struct PendingPreupload {
+    uint64_t tex = 0;
+    uint64_t snap = 0;
+    bool explicit_dirty = false;
+};
+void note_texture_preupload(uint64_t tex, uint64_t snap, bool explicit_dirty);
+bool take_pending_preuploads(std::vector<PendingPreupload>& out);
 uint64_t replay_floor();                             // the last replay's mark: objects retired up to it can go
 // A submit's replay (gpu_submit, under the GPU lock): takes the mark, then drains the deferred objects no replay
 // needs any more. `lists_epoch`: the newest epoch at which the submit's command lists ended recording (0: unknown).

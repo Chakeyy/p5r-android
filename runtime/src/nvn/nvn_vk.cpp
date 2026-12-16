@@ -64,6 +64,9 @@ PresentOrigin g_present_origins[64];
 std::atomic<uint64_t> g_picture_latency{0};  // ns, smoothed
 bool g_dynamic_rendering = true;  // vkCmdBeginRendering (core 1.3); else render pass objects
 bool g_load_store_op_none = false;
+bool g_push_descriptor_enabled = false;
+uint32_t g_max_push_descriptors = 0;
+PFN_vkCmdPushDescriptorSetKHR g_cmd_push_descriptor_set = nullptr;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 bool g_mali_legacy_driver = false;
@@ -366,6 +369,22 @@ bool init() {
     }
     log("nvn/vk: attachment storeOp NONE %s", g_load_store_op_none ? "enabled" : "disabled");
 
+    // Opt-in VK_KHR_push_descriptor fast path for volatile Set 0 UBOs (NX_PUSH_DESCRIPTORS=1; default 0 on Mali
+    // to preserve existing pipelines_*_v2.bin disk cache and zero-allocation DescBank + dynamic-offset reuse).
+    const char* pd_env = std::getenv("NX_PUSH_DESCRIPTORS");
+    const bool want_push_desc = (pd_env && pd_env[0] == '1') && has_extension(dext, "VK_KHR_push_descriptor");
+    if (want_push_desc) {
+        VkPhysicalDevicePushDescriptorPropertiesKHR pdp{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &pdp;
+        p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
+        if (pdp.maxPushDescriptors > 0) {
+            dexts.push_back("VK_KHR_push_descriptor");
+            g_max_push_descriptors = pdp.maxPushDescriptors;
+        }
+    }
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = g_family;
@@ -468,6 +487,13 @@ bool init() {
         g_dyn_caps.depth_clamp_enable ? 1u : 0u, g_dyn_caps.alpha_to_coverage_enable ? 1u : 0u,
         g_dyn_caps.color_blend_enable ? 1u : 0u, g_dyn_caps.color_blend_equation ? 1u : 0u,
         g_dyn_caps.color_write_mask ? 1u : 0u);
+    if (g_max_push_descriptors > 0 && gdpa) {
+        g_cmd_push_descriptor_set =
+            reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(gdpa(g_device, "vkCmdPushDescriptorSetKHR"));
+        g_push_descriptor_enabled = (g_cmd_push_descriptor_set != nullptr);
+        log("nvn/vk: VK_KHR_push_descriptor %s (maxPushDescriptors=%u, NX_PUSH_DESCRIPTORS=1)",
+            g_push_descriptor_enabled ? "enabled" : "unavailable", g_max_push_descriptors);
+    }
     pipeline_cache();
     if (display_timing) {
         g_past_timing = gdpa ? reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
@@ -663,6 +689,9 @@ bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
 bool vk_dynamic_rendering() { return g_dynamic_rendering; }
 bool vk_load_store_op_none() { return g_load_store_op_none; }
+bool vk_push_descriptor_enabled() { return g_push_descriptor_enabled; }
+uint32_t vk_max_push_descriptors() { return g_max_push_descriptors; }
+PFN_vkCmdPushDescriptorSetKHR vk_cmd_push_descriptor_set() { return g_cmd_push_descriptor_set; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 const DynamicStateCaps& vk_dynamic_caps() { return g_dyn_caps; }
 bool is_xclipse() {

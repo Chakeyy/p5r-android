@@ -1,8 +1,10 @@
 package io.github.p5rrecomp;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ShortcutInfo;
@@ -155,6 +157,7 @@ public class Launcher extends Activity {
     private TextView gameSub;
     private TextView keysSub;
     private TextView driverSub;
+    private TextView cacheSub;
     private TextView wpSub;
     private View wpDimRow;
     private P5Views.SegmentedControl wpDimSeg;
@@ -774,6 +777,13 @@ public class Launcher extends Activity {
                 new String[] {"auto", "2", "4", "8", "16"},
                 new String[] {"AUTO", "2X", "4X", "8X", "16X"},
                 new String[] {"AUTO", "2X", "4X", "8X", "16X"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_MALI_TRILINEAR",
+                "Filtro mipmap", "Mipmap Filtering",
+                "Completo evita cortes en bordes y rayos; Base/Bilineal ahorran GPU en Mali",
+                "Full keeps smooth fades & curb transitions; Base/Bilinear save GPU on Mali",
+                new String[] {"1", "3", "0"},
+                new String[] {"COMPLETO", "BASE", "BILINEAL"},
+                new String[] {"FULL", "BASE", "BILINEAR"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_SHADOWS",
                 "Sombras dinámicas", "Dynamic Shadows",
                 "Desactivarlas ahorra ~9% de GPU en escenas 3D",
@@ -1369,6 +1379,15 @@ public class Launcher extends Activity {
                     @Override
                     public void onClick(View v) { removeDriver(); }
                 }, false);
+
+        cacheSub = addActionRow(list,
+                t("Caché de shaders", "Shader & Pipeline Cache"),
+                t("Sin caché", "No cache files"),
+                t("BORRAR", "CLEAR"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { askClearShaderCache(); }
+                }, null, null, false);
 
         tagSubTabFrom(list, filesDataStart, 0);
         int filesAppStart = list.getChildCount();
@@ -2699,6 +2718,7 @@ public class Launcher extends Activity {
         }
         for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
+        if ("auto".equals(config.get("NX_MALI_TRILINEAR"))) config.remove("NX_MALI_TRILINEAR");
         final String sharpMode = config.get("SHARPEN_MODE");
         config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
         config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
@@ -2741,9 +2761,88 @@ public class Launcher extends Activity {
     }
 
     void showDriver() {
-        if (driverSub == null) return;
-        String a = activeDriver();
-        driverSub.setText(a.isEmpty() ? t("Driver del sistema", "System driver") : a);
+        if (driverSub != null) {
+            String a = activeDriver();
+            driverSub.setText(a.isEmpty() ? t("Driver del sistema", "System driver") : a);
+        }
+        showShaderCache();
+    }
+
+    long shaderCacheBytes() {
+        long total = 0;
+        File dir = dataDir();
+        File[] list = dir.listFiles();
+        if (list != null) {
+            for (File f : list) {
+                String n = f.getName();
+                if (f.isFile() && n.startsWith("pipelines_") && (n.endsWith(".bin") || n.endsWith(".bin.tmp"))) {
+                    total += f.length();
+                }
+            }
+        }
+        File pak = new File(new File(dir, "spirv"), "shaders_cache.pak");
+        if (pak.isFile()) total += pak.length();
+        return total;
+    }
+
+    void showShaderCache() {
+        if (cacheSub == null) return;
+        long bytes = shaderCacheBytes();
+        if (bytes <= 0) {
+            cacheSub.setText(t("Sin caché", "No cache files"));
+        } else {
+            double mb = bytes / (1024.0 * 1024.0);
+            cacheSub.setText(String.format(java.util.Locale.US, t("%.1f MB en caché", "%.1f MB cached"), mb));
+        }
+    }
+
+    void askClearShaderCache() {
+        if (!hasAccess()) { askAccess(); return; }
+        long bytes = shaderCacheBytes();
+        if (bytes <= 0) {
+            Toast.makeText(this, t("No hay caché de shaders para borrar", "No shader cache to clear"),
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        double mb = bytes / (1024.0 * 1024.0);
+        String msg = String.format(java.util.Locale.US,
+                t("Borrar %.1f MB de caché compilada de GPU (pipelines_*.bin y shaders_cache.pak). Conserva tus partidas, claves (.keys) y datos del juego.",
+                  "Delete %.1f MB of compiled GPU cache (pipelines_*.bin and shaders_cache.pak). Keeps your saves, prewarm keys (.keys), and game files."),
+                mb);
+        new AlertDialog.Builder(this)
+                .setTitle(t("Borrar caché de shaders", "Clear Shader Cache"))
+                .setMessage(msg)
+                .setPositiveButton(t("BORRAR", "CLEAR"), new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        long freed = 0;
+                        File dir = dataDir();
+                        File[] list = dir.listFiles();
+                        if (list != null) {
+                            for (File f : list) {
+                                String n = f.getName();
+                                if (f.isFile() && n.startsWith("pipelines_") &&
+                                        (n.endsWith(".bin") || n.endsWith(".bin.tmp"))) {
+                                    long sz = f.length();
+                                    if (f.delete()) freed += sz;
+                                }
+                            }
+                        }
+                        File pak = new File(new File(dir, "spirv"), "shaders_cache.pak");
+                        if (pak.isFile()) {
+                            long sz = pak.length();
+                            if (pak.delete()) freed += sz;
+                        }
+                        showShaderCache();
+                        Toast.makeText(Launcher.this,
+                                String.format(java.util.Locale.US,
+                                        t("Caché borrada (%.1f MB liberados)", "Cache cleared (%.1f MB freed)"),
+                                        freed / (1024.0 * 1024.0)),
+                                Toast.LENGTH_LONG).show();
+                    }
+                })
+                .setNegativeButton(t("CANCELAR", "CANCEL"), null)
+                .show();
     }
 
     void removeDriver() {

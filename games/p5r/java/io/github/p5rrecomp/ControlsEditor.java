@@ -93,6 +93,7 @@ public class ControlsEditor extends Activity {
 
     float[][] pos = new float[NAMES.length][];
     boolean[] hidden = new boolean[NAMES.length];
+    int touchSizePct = 100;
     float sizeScale = 1f;
     boolean mirrored = false;
     boolean groupAbxy = true;
@@ -126,12 +127,18 @@ public class ControlsEditor extends Activity {
         }
         Map<String, String> config = Launcher.readConfig(configFile());
         try {
-            sizeScale = Math.max(50, Math.min(160, Integer.parseInt(config.get("NX_TOUCH_SIZE")))) / 100f;
+            touchSizePct = Math.max(50, Math.min(160, Integer.parseInt(config.get("NX_TOUCH_SIZE"))));
+            sizeScale = touchSizePct / 100f;
+        } catch (Exception ignored) {
+        }
+        int layoutSizePct = 100;
+        try {
+            layoutSizePct = Math.max(50, Math.min(160, Integer.parseInt(config.get("NX_TOUCH_LAYOUT_SIZE"))));
         } catch (Exception ignored) {
         }
         mirrored = "1".equals(config.get("NX_TOUCH_MIRROR"));
         applyDefault(false);
-        parseLayout(config.get("NX_TOUCH_LAYOUT"));
+        parseLayout(config.get("NX_TOUCH_LAYOUT"), layoutSizePct / 100f);
         parseHidden(config.get("NX_TOUCH_HIDDEN"));
 
         FrameLayout root = new FrameLayout(this);
@@ -229,6 +236,7 @@ public class ControlsEditor extends Activity {
                 P5Feedback.confirm(ControlsEditor.this);
                 Map<String, String> cfg = Launcher.readConfig(configFile());
                 cfg.put("NX_TOUCH_LAYOUT", serializeLayout());
+                cfg.put("NX_TOUCH_LAYOUT_SIZE", String.valueOf(touchSizePct));
                 String hid = serializeHidden();
                 if (hid.isEmpty()) cfg.remove("NX_TOUCH_HIDDEN");
                 else cfg.put("NX_TOUCH_HIDDEN", hid);
@@ -524,9 +532,10 @@ public class ControlsEditor extends Activity {
         }
     }
 
-    void parseLayout(String layout) {
+    void parseLayout(String layout, float savedScale) {
         // Legacy v1 layouts lack DPAD:; migrate cleanly to P5R v2 default.
         if (layout == null || !layout.contains("DPAD:")) return;
+        boolean[] custom = new boolean[NAMES.length];
         for (String item : layout.split(";")) {
             int colon = item.indexOf(':');
             if (colon < 0) continue;
@@ -541,11 +550,40 @@ public class ControlsEditor extends Activity {
                         float r = Float.parseFloat(v[2]);
                         if (x >= 0f && x <= 1f && y >= 0f && y <= 1f && r > 0.01f && r < 0.30f) {
                             pos[i] = new float[]{x, y, r};
+                            custom[i] = true;
                         }
                     } catch (NumberFormatException ignored) {
                     }
                     break;
                 }
+            }
+        }
+        // Rescale saved ABXY and ZL/L, ZR/R group spacing when NX_TOUCH_SIZE changed since NX_TOUCH_LAYOUT was saved.
+        float ratio = sizeScale / Math.max(0.50f, savedScale);
+        if (Math.abs(ratio - 1f) > 0.005f) {
+            if (custom[IDX_A] && custom[IDX_B] && custom[IDX_X] && custom[IDX_Y]) {
+                float cx = (pos[IDX_A][0] + pos[IDX_B][0] + pos[IDX_X][0] + pos[IDX_Y][0]) * 0.25f;
+                float cy = (pos[IDX_A][1] + pos[IDX_B][1] + pos[IDX_X][1] + pos[IDX_Y][1]) * 0.25f;
+                for (int k = IDX_A; k <= IDX_Y; k++) {
+                    pos[k][0] = Math.max(0.03f, Math.min(0.97f, cx + (pos[k][0] - cx) * ratio));
+                    pos[k][1] = Math.max(0.04f, Math.min(0.96f, cy + (pos[k][1] - cy) * ratio));
+                }
+            }
+            if (custom[IDX_ZL] && custom[IDX_L]) {
+                float mx = 0.5f * (pos[IDX_ZL][0] + pos[IDX_L][0]);
+                float my = 0.5f * (pos[IDX_ZL][1] + pos[IDX_L][1]);
+                pos[IDX_ZL][0] = Math.max(0.03f, Math.min(0.97f, mx + (pos[IDX_ZL][0] - mx) * ratio));
+                pos[IDX_L][0] = Math.max(0.03f, Math.min(0.97f, mx + (pos[IDX_L][0] - mx) * ratio));
+                pos[IDX_ZL][1] = Math.max(0.04f, Math.min(0.96f, my + (pos[IDX_ZL][1] - my) * ratio));
+                pos[IDX_L][1] = Math.max(0.04f, Math.min(0.96f, my + (pos[IDX_L][1] - my) * ratio));
+            }
+            if (custom[IDX_ZR] && custom[IDX_R]) {
+                float mx = 0.5f * (pos[IDX_ZR][0] + pos[IDX_R][0]);
+                float my = 0.5f * (pos[IDX_ZR][1] + pos[IDX_R][1]);
+                pos[IDX_ZR][0] = Math.max(0.03f, Math.min(0.97f, mx + (pos[IDX_ZR][0] - mx) * ratio));
+                pos[IDX_R][0] = Math.max(0.03f, Math.min(0.97f, mx + (pos[IDX_R][0] - mx) * ratio));
+                pos[IDX_ZR][1] = Math.max(0.04f, Math.min(0.96f, my + (pos[IDX_ZR][1] - my) * ratio));
+                pos[IDX_R][1] = Math.max(0.04f, Math.min(0.96f, my + (pos[IDX_R][1] - my) * ratio));
             }
         }
     }

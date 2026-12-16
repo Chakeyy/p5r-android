@@ -22,6 +22,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "nvn_flat_map.h"
 #include "nvn_pipeline.h"
 #include "nvn_ultrawide.h"
 #include "platform.h"
@@ -88,20 +89,54 @@ VkShaderStageFlags stage_bit(ShaderStage s) {
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
 VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0,
                          uint32_t ufloat_outputs = 0, uint32_t unused_outputs = 0) {
-    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t, uint32_t, uint32_t>, VkShaderModule> cache;
+    struct ModuleKey {
+        const ShaderInfo* s = nullptr;
+        uint8_t kinds[16]{};
+        uint32_t unwritten = 0, ufo = 0, uo = 0;
+        bool operator==(const ModuleKey& o) const {
+            return s == o.s && unwritten == o.unwritten && ufo == o.ufo && uo == o.uo &&
+                   std::memcmp(kinds, o.kinds, 16) == 0;
+        }
+    };
+    struct ModuleKeyHash {
+        size_t operator()(const ModuleKey& k) const noexcept {
+            uint64_t h = flat_mix64(reinterpret_cast<uintptr_t>(k.s));
+            h ^= flat_mix64(uint64_t(k.unwritten) | (uint64_t(k.ufo) << 32));
+            h ^= flat_mix64(uint64_t(k.uo));
+            h ^= flat_hash_bytes(k.kinds, 16);
+            return size_t(flat_mix64(h));
+        }
+    };
+    static FlatMap<ModuleKey, VkShaderModule, ModuleKeyHash> cache = [] {
+        FlatMap<ModuleKey, VkShaderModule, ModuleKeyHash> m;
+        m.reserve(1024);
+        return m;
+    }();
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
     static const bool off = int_env && int_env[0] == '0';
-    std::string k = kinds && !off ? std::string(reinterpret_cast<const char*>(kinds), 16) : std::string(16, '\0');
-    const uint32_t ufo = s->stage == ShaderStage::Fragment ? ufloat_outputs : 0u;
-    const uint32_t uo = s->stage == ShaderStage::Fragment ? unused_outputs : 0u;
-    auto& m = cache[{s, k, unwritten, ufo, uo}];
+    ModuleKey mk{};
+    mk.s = s;
+    bool has_kinds = false;
+    if (kinds && !off) {
+        std::memcpy(mk.kinds, kinds, 16);
+        for (uint8_t b : mk.kinds) {
+            if (b) {
+                has_kinds = true;
+                break;
+            }
+        }
+    }
+    mk.unwritten = unwritten;
+    mk.ufo = s->stage == ShaderStage::Fragment ? ufloat_outputs : 0u;
+    mk.uo = s->stage == ShaderStage::Fragment ? unused_outputs : 0u;
+    auto& m = cache[mk];
     if (!m) {
         const uint64_t module_t0 = plat::monotonic_ns();
         bool is_patched = false;
-        const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
-        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched, ufo, uo);
+        const uint8_t* int_kinds = has_kinds ? mk.kinds : nullptr;
+        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched, mk.ufo, mk.uo);
         if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
             std::vector<uint32_t> scaled;
             if (patch_x_scale(code, scaled)) code.swap(scaled);
@@ -156,17 +191,21 @@ VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, ui
     return m;
 }
 
-std::unordered_map<VkDescriptorSetLayout, std::array<uint32_t, 16>>& layout_counts() {
-    static std::unordered_map<VkDescriptorSetLayout, std::array<uint32_t, 16>> m;
+FlatMap<VkDescriptorSetLayout, std::array<uint32_t, 16>, FlatIntHash>& layout_counts() {
+    static FlatMap<VkDescriptorSetLayout, std::array<uint32_t, 16>, FlatIntHash> m;
     return m;
 }
 
-VkDescriptorSetLayout set_layout(const std::vector<VkDescriptorSetLayoutBinding>& bindings) {
-    static std::map<std::string, VkDescriptorSetLayout> cache;
-    std::string key(reinterpret_cast<const char*>(bindings.data()), bindings.size() * sizeof(bindings[0]));
+VkDescriptorSetLayout set_layout(const std::vector<VkDescriptorSetLayoutBinding>& bindings, bool push_desc = false) {
+    static FlatMap<std::string, VkDescriptorSetLayout, FlatStringHash> cache;
+    std::string key;
+    key.reserve(1 + bindings.size() * sizeof(bindings[0]));
+    key.push_back(push_desc ? 'P' : 'D');
+    key.append(reinterpret_cast<const char*>(bindings.data()), bindings.size() * sizeof(bindings[0]));
     auto& l = cache[key];
     if (!l) {
         VkDescriptorSetLayoutCreateInfo ci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        if (push_desc) ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
         ci.bindingCount = uint32_t(bindings.size());
         ci.pBindings = bindings.data();
         p_vkCreateDescriptorSetLayout(vk_device(), &ci, nullptr, &l);
@@ -189,7 +228,7 @@ struct ViewHit {
     SampledKey key{};
     VkImageView view = VK_NULL_HANDLE;
 };
-ViewHit g_view_hits[256];
+ViewHit g_view_hits[512];
 
 bool identity(const VkComponentMapping& m) {
     auto id = [](VkComponentSwizzle s, VkComponentSwizzle own) { return s == VK_COMPONENT_SWIZZLE_IDENTITY || s == own; };
@@ -238,7 +277,7 @@ VkImageView view_of(GpuImage& img, VkImageViewType type, const ViewInfo& view) {
     uint32_t mapping = uint32_t(m.r) | uint32_t(m.g) << 8 | uint32_t(m.b) << 16 | uint32_t(m.a) << 24;
     SampledKey key{img.image, type, mapping, range, uint64_t(format)};
     uint64_t h = uintptr_t(img.image) >> 4 ^ range * 31 ^ mapping ^ uint64_t(type) << 5 ^ uint64_t(format);
-    ViewHit& hit = g_view_hits[(h ^ h >> 8) & 255];
+    ViewHit& hit = g_view_hits[(h ^ h >> 9) & 511];
     if (hit.view && hit.key == key) return hit.view;
     auto& v = cache[key];
     if (!v) {
@@ -279,14 +318,36 @@ void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescripto
 // ---- layouts ----------------------------------------------------------------------------------------------------------
 
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages) {
-    static std::map<std::vector<const ShaderInfo*>, ProgramLayout> cache;
+    struct StageKey {
+        const ShaderInfo* s[5]{};
+        uint32_t n = 0;
+        bool operator==(const StageKey& o) const {
+            if (n != o.n) return false;
+            for (uint32_t i = 0; i < n; i++)
+                if (s[i] != o.s[i]) return false;
+            return true;
+        }
+    };
+    struct StageKeyHash {
+        size_t operator()(const StageKey& k) const noexcept {
+            uint64_t h = flat_mix64(k.n);
+            for (uint32_t i = 0; i < k.n; i++)
+                h ^= flat_mix64(reinterpret_cast<uintptr_t>(k.s[i]) + 0x9E3779B97F4A7C15ull * (i + 1));
+            return size_t(flat_mix64(h));
+        }
+    };
+    static FlatMap<StageKey, std::unique_ptr<ProgramLayout>, StageKeyHash> cache = [] {
+        FlatMap<StageKey, std::unique_ptr<ProgramLayout>, StageKeyHash> m;
+        m.reserve(1024);
+        return m;
+    }();
     struct LayoutMru {
         const ShaderInfo* s0 = nullptr;
         const ShaderInfo* s1 = nullptr;
         size_t count = 0;
         const ProgramLayout* pl = nullptr;
     };
-    static thread_local LayoutMru mru[4]{};
+    static thread_local LayoutMru mru[8]{};
     static thread_local size_t mru_next = 0;
     const size_t n = stages.size();
     if (n == 1 || n == 2) {
@@ -295,13 +356,17 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
         for (const LayoutMru& e : mru)
             if (e.pl && e.count == n && e.s0 == a0 && e.s1 == a1) return *e.pl;
     }
-    auto it = cache.find(stages);
+    StageKey sk{};
+    sk.n = uint32_t(std::min<size_t>(n, 5));
+    for (uint32_t i = 0; i < sk.n; i++) sk.s[i] = stages[i];
+    auto it = cache.find(sk);
     if (it != cache.end()) {
+        const ProgramLayout* ptr = it->second.get();
         if (n == 1 || n == 2) {
-            mru[mru_next] = {stages[0], n == 2 ? stages[1] : nullptr, n, &it->second};
-            mru_next = (mru_next + 1) & 3;
+            mru[mru_next] = {stages[0], n == 2 ? stages[1] : nullptr, n, ptr};
+            mru_next = (mru_next + 1) & 7;
         }
-        return it->second;
+        return *ptr;
     }
     std::map<uint32_t, VkDescriptorSetLayoutBinding> sets[4];
     for (const ShaderInfo* s : stages)
@@ -329,13 +394,20 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             p.limits.maxDescriptorSetUniformBuffersDynamic);
         return p.limits.maxDescriptorSetUniformBuffersDynamic;
     }();
-    uint64_t dynamic = 0;
-    for (auto& [n, b] : sets[0])
-        if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.descriptorCount == 1 && n < 64) dynamic |= 1ull << n;
-    if (dynamic && uint32_t(__builtin_popcountll(dynamic)) <= max_dynamic) {
+    const bool use_push_set0 =
+        vk_push_descriptor_enabled() && !sets[0].empty() &&
+        sets[0].size() <= std::min<uint32_t>(vk_max_push_descriptors(), 32u);
+    if (use_push_set0) {
+        pl.push_set0 = true;
+    } else {
+        uint64_t dynamic = 0;
         for (auto& [n, b] : sets[0])
-            if (n < 64 && dynamic >> n & 1) b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-        pl.dynamic = dynamic;
+            if (b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && b.descriptorCount == 1 && n < 64) dynamic |= 1ull << n;
+        if (dynamic && uint32_t(__builtin_popcountll(dynamic)) <= max_dynamic) {
+            for (auto& [n, b] : sets[0])
+                if (n < 64 && dynamic >> n & 1) b.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            pl.dynamic = dynamic;
+        }
     }
     static const uint32_t max_dynamic_ssbo = [] {
         const char* e = std::getenv("NX_DYNAMIC_SSBO");
@@ -366,13 +438,18 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     for (int k = 0; k < 4; k++) {
         std::vector<VkDescriptorSetLayoutBinding> v;
         for (auto& [n, b] : sets[k]) v.push_back(b);
-        pl.sets[k] = set_layout(v);
+        pl.sets[k] = set_layout(v, k == 0 && pl.push_set0);
         if (trace)
             for (const VkDescriptorSetLayoutBinding& b : v)
                 log("nvn/vk: layout set %d binding %u: type %d count %u stages %#x", k, b.binding, int(b.descriptorType),
                     b.descriptorCount, unsigned(b.stageFlags));
     }
-    static std::map<std::array<VkDescriptorSetLayout, 4>, VkPipelineLayout> layout_cache;
+    struct Array4LayoutHash {
+        size_t operator()(const std::array<VkDescriptorSetLayout, 4>& a) const noexcept {
+            return size_t(flat_hash_bytes(a.data(), sizeof(a)));
+        }
+    };
+    static FlatMap<std::array<VkDescriptorSetLayout, 4>, VkPipelineLayout, Array4LayoutHash> layout_cache;
     std::array<VkDescriptorSetLayout, 4> set_key = {pl.sets[0], pl.sets[1], pl.sets[2], pl.sets[3]};
     auto& cached_pl = layout_cache[set_key];
     if (!cached_pl) {
@@ -382,7 +459,14 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
         p_vkCreatePipelineLayout(vk_device(), &ci, nullptr, &cached_pl);
     }
     pl.layout = cached_pl;
-    return cache[stages] = pl;
+    auto up = std::make_unique<ProgramLayout>(std::move(pl));
+    const ProgramLayout* raw = up.get();
+    cache.emplace(sk, std::move(up));
+    if (n == 1 || n == 2) {
+        mru[mru_next] = {stages[0], n == 2 ? stages[1] : nullptr, n, raw};
+        mru_next = (mru_next + 1) & 7;
+    }
+    return *raw;
 }
 
 // ---- graphics pipelines ---------------------------------------------------------------------------------------------
@@ -611,7 +695,7 @@ std::string serialize_build(const PipeBuild& b) {
 }
 
 // Replay-thread state: pipelines by canonical key, and compiles in flight.
-std::unordered_map<PKey, VkPipeline, ByteKeyHash> g_canon;
+FlatMap<PKey, VkPipeline, ByteKeyHash> g_canon;
 std::unordered_map<PKey, std::shared_ptr<PipeTask>, ByteKeyHash> g_inflight;
 size_t g_prewarm_inflight = 0;
 
@@ -720,11 +804,20 @@ bool pipeline_workers_busy() {
 VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout, bool allow_async) {
     // By the key's bytes, as before, but hashed (nvn_pipeline.h) instead of a ~700-byte std::string built and
     // compared down a tree per draw; and the last entry first: consecutive draws mostly share their state.
-    static std::unordered_map<PKey, VkPipeline, ByteKeyHash> cache;
-    static const std::pair<const PKey, VkPipeline>* last = nullptr;  // entries are never erased
-    if (last && std::memcmp(&key, last->first.b, sizeof key) == 0) return last->second;
+    static FlatMap<PKey, VkPipeline, ByteKeyHash> cache = [] {
+        FlatMap<PKey, VkPipeline, ByteKeyHash> m;
+        m.reserve(2048);
+        return m;
+    }();
+    static PKey last_key{};
+    static VkPipeline last_pipe = VK_NULL_HANDLE;
+    if (last_pipe && std::memcmp(&key, last_key.b, sizeof key) == 0) return last_pipe;
     PKey k = bytes_of(key);
-    if (auto it = cache.find(k); it != cache.end()) return (last = &*it)->second;
+    if (auto it = cache.find(k); it != cache.end()) {
+        last_key = k;
+        last_pipe = it->second;
+        return last_pipe;
+    }
 
     // A new raw key. The same Vulkan pipeline may already exist under another raw key that differs only in state
     // Vulkan ignores or handles dynamically (see canonical_key): look it up by its canonical key before compiling.
@@ -754,7 +847,10 @@ VkPipeline graphics_pipeline(const PipelineKey& key, const ProgramLayout& layout
         note_pipeline_skipped();
         return VK_NULL_HANDLE;  // not remembered: asked again by the next draw
     }
-    return (last = &*cache.emplace(k, p).first)->second;
+    cache.emplace(k, p);
+    last_key = k;
+    last_pipe = p;
+    return p;
 }
 
 // Once per submit (replay thread): collect finished compiles, and start the pipelines of earlier sessions
@@ -1261,7 +1357,18 @@ bool sampled_ready(uint64_t texture) {
     check_linear_content(*t);
     if (t->dirty && !t->image->rendered) return g_not_ready[1]++, false;
     if (t->has_writes.load(std::memory_order_acquire)) return g_not_ready[2]++, false;  // no lock (nvn.h)
-    const GpuImage& img = *t->image;
+    GpuImage& img = *t->image;
+    if (img.speculative_hoist && !img.rendered) {
+        img.speculative_hoist = false;
+        if (!t->stride && t->memory && t->storage_size && img.uploaded &&
+            img.upload_storage_size == t->storage_size && img.upload_sample_hash != 0) {
+            const uint64_t cur_h = tex_sample_hash(reinterpret_cast<const uint8_t*>(t->memory), t->storage_size);
+            if (cur_h != img.upload_sample_hash) {
+                t->mark_dirty(0, UINT64_MAX);
+                return g_not_ready[1]++, false;
+            }
+        }
+    }
     bool ok = img.rendered ? img.layout == VK_IMAGE_LAYOUT_GENERAL
                            : img.uploaded && img.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!ok) g_not_ready[img.rendered ? 3 : !img.uploaded ? 4 : 5]++;
@@ -1444,7 +1551,18 @@ VkImageView sampled_view(VkCommandBuffer cb, uint64_t texture, const ImageShape&
 }
 
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
-    static std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, VkPipeline> cache;
+    struct ComputePipeKey {
+        const ShaderInfo* cs = nullptr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        bool operator==(const ComputePipeKey& o) const { return cs == o.cs && layout == o.layout; }
+    };
+    struct ComputePipeKeyHash {
+        size_t operator()(const ComputePipeKey& k) const noexcept {
+            return size_t(flat_mix64(reinterpret_cast<uintptr_t>(k.cs) ^
+                                     flat_mix64(uint64_t(reinterpret_cast<uintptr_t>(k.layout)))));
+        }
+    };
+    static FlatMap<ComputePipeKey, VkPipeline, ComputePipeKeyHash> cache;
     auto& p = cache[{cs, layout.layout}];
     if (!p) {
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};

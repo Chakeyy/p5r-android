@@ -155,62 +155,96 @@ void adapt_default_for_device(float& x, float& y, float& r) {
 }
 
 // The layout as the launcher set it (config.txt, which becomes the environment): NX_TOUCH_LAYOUT replaces the positions
-// and radii of the named buttons, NX_TOUCH_SIZE (50..160, percent) scales every radius (and default group spacing).
+// and radii of the named buttons, NX_TOUCH_SIZE (50..160, percent) scales every radius and group spacing (rescaling
+// saved ABXY and ZL/L, ZR/R layouts from NX_TOUCH_LAYOUT_SIZE so users don't have to hit Reset on size changes).
 const std::vector<TouchButton>& buttons() {
     static const std::vector<TouchButton> v = [] {
-        std::vector<TouchButton> out;
+        std::vector<TouchButton> all;
         std::vector<bool> is_default;
+        std::vector<bool> hidden;
         const Layout* l = layout();
-        if (!l) return out;
+        if (!l) return all;
+        all.reserve(l->count);
+        is_default.reserve(l->count);
+        hidden.reserve(l->count);
         for (size_t k = 0; k < l->count; k++) {
-            if (is_button_hidden(l->buttons[k].name)) continue;
             TouchButton tb = l->buttons[k].b;
             const bool custom = layout_entry(l->buttons[k].name, tb.x, tb.y, tb.r);
             if (!custom && l->require_v2_dpad) {
                 adapt_default_for_device(tb.x, tb.y, tb.r);
             }
-            out.push_back(tb);
+            all.push_back(tb);
             is_default.push_back(!custom);
+            hidden.push_back(is_button_hidden(l->buttons[k].name));
         }
         const float scale = float(std::clamp(env_int("NX_TOUCH_SIZE", 100), 50, 160)) / 100.0f;
-        if (l->require_v2_dpad && std::abs(scale - 1.0f) > 0.005f) {
-            // Keep default ABXY diamond and ZL/L, ZR/R stacks tight and gap-free across 80% / 100% / 125% sizes.
-            float cx = 0.0f, cy = 0.0f;
-            int abxy_n = 0;
-            for (size_t i = 0; i < out.size(); i++) {
-                if (is_default[i] && (out[i].button & (kA | kB | kX | kY))) {
-                    cx += out[i].x;
-                    cy += out[i].y;
-                    abxy_n++;
-                }
-            }
-            if (abxy_n == 4) {
-                cx *= 0.25f;
-                cy *= 0.25f;
-                for (size_t i = 0; i < out.size(); i++) {
-                    if (is_default[i] && (out[i].button & (kA | kB | kX | kY))) {
-                        out[i].x = std::clamp(cx + (out[i].x - cx) * scale, 0.03f, 0.97f);
-                        out[i].y = std::clamp(cy + (out[i].y - cy) * scale, 0.04f, 0.96f);
+        const float saved_scale = float(std::clamp(env_int("NX_TOUCH_LAYOUT_SIZE", 100), 50, 160)) / 100.0f;
+        const float saved_ratio = scale / saved_scale;
+        if (l->require_v2_dpad) {
+            // Keep ABXY diamond and ZL/L, ZR/R stacks tight and gap-free across 80% / 100% / 125% sizes for both
+            // default layouts (from 100%) and saved ControlsEditor layouts (from NX_TOUCH_LAYOUT_SIZE).
+            float def_cx = 0.0f, def_cy = 0.0f, cust_cx = 0.0f, cust_cy = 0.0f;
+            int def_n = 0, cust_n = 0;
+            for (size_t i = 0; i < all.size(); i++) {
+                if (all[i].button & (kA | kB | kX | kY)) {
+                    if (is_default[i]) {
+                        def_cx += all[i].x, def_cy += all[i].y, def_n++;
+                    } else {
+                        cust_cx += all[i].x, cust_cy += all[i].y, cust_n++;
                     }
                 }
             }
-            auto scale_pair_y = [&](uint64_t b1, uint64_t b2) {
-                int i1 = -1, i2 = -1;
-                for (size_t i = 0; i < out.size(); i++) {
-                    if (!is_default[i]) continue;
-                    if (out[i].button == b1) i1 = int(i);
-                    if (out[i].button == b2) i2 = int(i);
+            if (def_n == 4 && std::abs(scale - 1.0f) > 0.005f) {
+                def_cx *= 0.25f, def_cy *= 0.25f;
+                for (size_t i = 0; i < all.size(); i++) {
+                    if (is_default[i] && (all[i].button & (kA | kB | kX | kY))) {
+                        all[i].x = std::clamp(def_cx + (all[i].x - def_cx) * scale, 0.03f, 0.97f);
+                        all[i].y = std::clamp(def_cy + (all[i].y - def_cy) * scale, 0.04f, 0.96f);
+                    }
                 }
-                if (i1 >= 0 && i2 >= 0) {
-                    const float my = 0.5f * (out[i1].y + out[i2].y);
-                    out[i1].y = std::clamp(my + (out[i1].y - my) * scale, 0.04f, 0.45f);
-                    out[i2].y = std::clamp(my + (out[i2].y - my) * scale, 0.04f, 0.45f);
+            } else if (cust_n == 4 && std::abs(saved_ratio - 1.0f) > 0.005f) {
+                cust_cx *= 0.25f, cust_cy *= 0.25f;
+                for (size_t i = 0; i < all.size(); i++) {
+                    if (!is_default[i] && (all[i].button & (kA | kB | kX | kY))) {
+                        all[i].x = std::clamp(cust_cx + (all[i].x - cust_cx) * saved_ratio, 0.03f, 0.97f);
+                        all[i].y = std::clamp(cust_cy + (all[i].y - cust_cy) * saved_ratio, 0.04f, 0.96f);
+                    }
+                }
+            }
+            auto scale_pair = [&](uint64_t b1, uint64_t b2) {
+                int i1 = -1, i2 = -1;
+                for (size_t i = 0; i < all.size(); i++) {
+                    if (all[i].button == b1) i1 = int(i);
+                    if (all[i].button == b2) i2 = int(i);
+                }
+                if (i1 < 0 || i2 < 0) return;
+                if (is_default[i1] && is_default[i2]) {
+                    if (std::abs(scale - 1.0f) > 0.005f) {
+                        const float my = 0.5f * (all[i1].y + all[i2].y);
+                        all[i1].y = std::clamp(my + (all[i1].y - my) * scale, 0.04f, 0.45f);
+                        all[i2].y = std::clamp(my + (all[i2].y - my) * scale, 0.04f, 0.45f);
+                    }
+                } else if (!is_default[i1] && !is_default[i2]) {
+                    if (std::abs(saved_ratio - 1.0f) > 0.005f) {
+                        const float mx = 0.5f * (all[i1].x + all[i2].x);
+                        const float my = 0.5f * (all[i1].y + all[i2].y);
+                        all[i1].x = std::clamp(mx + (all[i1].x - mx) * saved_ratio, 0.03f, 0.97f);
+                        all[i2].x = std::clamp(mx + (all[i2].x - mx) * saved_ratio, 0.03f, 0.97f);
+                        all[i1].y = std::clamp(my + (all[i1].y - my) * saved_ratio, 0.04f, 0.96f);
+                        all[i2].y = std::clamp(my + (all[i2].y - my) * saved_ratio, 0.04f, 0.96f);
+                    }
                 }
             };
-            scale_pair_y(kZL, kL);
-            scale_pair_y(kZR, kR);
+            scale_pair(kZL, kL);
+            scale_pair(kZR, kR);
         }
-        for (auto& b : out) b.r *= scale;
+        std::vector<TouchButton> out;
+        out.reserve(all.size());
+        for (size_t i = 0; i < all.size(); i++) {
+            if (hidden[i]) continue;
+            all[i].r *= scale;
+            out.push_back(all[i]);
+        }
         return out;
     }();
     return v;

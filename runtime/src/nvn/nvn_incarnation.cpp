@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iterator>
-#include <map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -26,6 +26,41 @@ namespace nx::nvn {
 namespace {
 
 std::atomic<uint64_t> g_epoch{1};  // bumped under objects_lock (alone) by each recorded change
+std::atomic<uint64_t> g_obj_seq{1};
+std::atomic<uint64_t> g_pool_seq{1};
+std::unordered_set<uint64_t> g_obj_dirty_set;  // under objects_lock; deduplicated Texture/DescriptorPool addresses
+struct PoolKey {
+    uint64_t pool;
+    uint32_t id;
+    bool operator==(const PoolKey& o) const { return pool == o.pool && id == o.id; }
+};
+struct PoolKeyHash {
+    size_t operator()(const PoolKey& k) const {
+        return size_t((k.pool * 0x9E3779B97F4A7C15ull) ^ (uint64_t(k.id) * 0xC2B2AE3D27D4EB4Full));
+    }
+};
+struct PoolDirtyKey {
+    uint64_t pool;
+    uint32_t id;
+    uint32_t is_sampler;
+    bool operator==(const PoolDirtyKey& o) const { return pool == o.pool && id == o.id && is_sampler == o.is_sampler; }
+};
+struct PoolDirtyKeyHash {
+    size_t operator()(const PoolDirtyKey& k) const {
+        return size_t((k.pool * 0x9E3779B97F4A7C15ull) ^ ((uint64_t(k.id) << 1 | k.is_sampler) * 0xC2B2AE3D27D4EB4Full));
+    }
+};
+std::unordered_set<PoolDirtyKey, PoolDirtyKeyHash> g_pool_dirty_set;  // under objects_lock; deduplicated pool slots
+
+inline void record_obj_dirty(uint64_t guest) {
+    g_obj_dirty_set.insert(guest);
+    g_obj_seq.fetch_add(1, std::memory_order_release);
+}
+
+inline void record_pool_dirty(uint64_t pool, uint32_t id, bool is_sampler) {
+    g_pool_dirty_set.insert({pool, id, is_sampler ? 1u : 0u});
+    g_pool_seq.fetch_add(1, std::memory_order_release);
+}
 std::atomic<bool> g_has_incarnations{false};
 // guest -> (epoch of the change, object it retired; null: there was none), in epoch order. Under objects_lock.
 std::unordered_map<uint64_t, std::vector<std::pair<uint64_t, Object*>>> g_retired;
@@ -51,6 +86,11 @@ void note_replaced(uint64_t guest) {
     auto it = objects().find(guest);
     Object* current = it == objects().end() ? nullptr : it->second.get();
     g_retired[guest].push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, current});
+    // Skip synthetic kSnapshot host keys (0xE000000000000000ull): their pool slot is tracked by note_pool_change().
+    if ((guest & 0xF000000000000000ull) != 0xE000000000000000ull &&
+        (current == nullptr || dynamic_cast<Texture*>(current) != nullptr ||
+         dynamic_cast<DescriptorPool*>(current) != nullptr))
+        record_obj_dirty(guest);
     g_has_incarnations.store(true, std::memory_order_release);
 }
 
@@ -77,13 +117,14 @@ Object* find_object(uint64_t guest, uint64_t mark) {
 
 namespace {
 // (pool, id) -> (epoch of the change, the entry before it), in epoch order. Under objects_lock.
-std::map<std::pair<uint64_t, uint32_t>, std::vector<std::pair<uint64_t, PoolEntry>>> g_pool_changes;
+std::unordered_map<PoolKey, std::vector<std::pair<uint64_t, PoolEntry>>, PoolKeyHash> g_pool_changes;
 std::atomic<uint64_t> g_pool_old{0};
 }  // namespace
 
 void note_pool_change(uint64_t pool, uint32_t id, const PoolEntry& before) {
     if (texture_race_old()) return;
     g_pool_changes[{pool, id}].push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
+    record_pool_dirty(pool, id, false);
     g_has_incarnations.store(true, std::memory_order_release);
 }
 
@@ -103,12 +144,13 @@ bool pool_entry_at(uint64_t pool, uint32_t id, uint64_t mark, PoolEntry& out) {
 }
 
 namespace {
-std::map<std::pair<uint64_t, uint32_t>, std::vector<std::pair<uint64_t, SamplerSlot>>> g_sampler_changes;
+std::unordered_map<PoolKey, std::vector<std::pair<uint64_t, SamplerSlot>>, PoolKeyHash> g_sampler_changes;
 }  // namespace
 
 void note_sampler_change(uint64_t pool, uint32_t id, const SamplerSlot& before) {
     if (texture_race_old()) return;
     g_sampler_changes[{pool, id}].push_back({g_epoch.fetch_add(1, std::memory_order_acq_rel) + 1, before});
+    record_pool_dirty(pool, id, true);
     g_has_incarnations.store(true, std::memory_order_release);
 }
 
@@ -140,6 +182,30 @@ namespace {
 std::atomic<uint64_t> g_floor{UINT64_MAX};  // the last replay's mark (everything, until a replay sets one)
 }
 uint64_t current_epoch() { return g_epoch.load(std::memory_order_acquire); }
+uint64_t object_change_seq() { return g_obj_seq.load(std::memory_order_acquire); }
+uint64_t pool_change_seq() { return g_pool_seq.load(std::memory_order_acquire); }
+
+void take_obj_dirty(std::vector<uint64_t>& out, uint64_t& new_seq) {
+    std::lock_guard lk(objects_lock());
+    new_seq = g_obj_seq.load(std::memory_order_acquire);
+    out.clear();
+    if (!g_obj_dirty_set.empty()) {
+        out.assign(g_obj_dirty_set.begin(), g_obj_dirty_set.end());
+        g_obj_dirty_set.clear();
+    }
+}
+
+void take_pool_dirty(std::vector<PoolDirtySlot>& out, uint64_t& new_seq) {
+    std::lock_guard lk(objects_lock());
+    new_seq = g_pool_seq.load(std::memory_order_acquire);
+    out.clear();
+    if (!g_pool_dirty_set.empty()) {
+        out.reserve(g_pool_dirty_set.size());
+        for (const auto& k : g_pool_dirty_set) out.push_back({k.pool, k.id, k.is_sampler != 0});
+        g_pool_dirty_set.clear();
+    }
+}
+
 uint64_t replay_floor() { return g_floor.load(std::memory_order_acquire); }
 
 // The mark is the epoch at which the submit's command lists ended recording, not the submit's start: the game's

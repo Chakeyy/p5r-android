@@ -134,6 +134,8 @@ struct ShaderReflection {
     std::vector<uint32_t> builtins_in, builtins_out;  // SPIR-V BuiltIn values (on variables or block members)
     bool uses_support_buffer = false;
     bool uses_discard = false;  // OpKill / OpTerminateInvocation / OpDemoteToHelperInvocationEXT
+    bool writes_depth = false;  // OpExecutionMode DepthReplacing/DepthGreater/DepthLess or BuiltIn FragDepth
+    bool has_side_effects = false;  // StorageImage or StorageBuffer binding
     uint32_t output_mask = 0;   // bit k: fragment shader writes Location k (k < 8)
 
     const DescriptorBinding* find(uint32_t set, uint32_t binding) const;

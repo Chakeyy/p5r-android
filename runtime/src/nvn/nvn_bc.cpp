@@ -17,6 +17,7 @@
 
 #include <nx/game.h>
 
+#include "nvn_tiling.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
@@ -1209,16 +1210,22 @@ struct BcTask {
     uint8_t* out;
     bool astc_out;
     std::atomic<bool>* has_transp = nullptr;
-    std::atomic<uint32_t> next_row{0};
 };
 
-void drain_bc_task(BcTask& task) {
+struct ParallelJob {
+    uint32_t count = 0;
+    uint32_t chunk = 1;
+    void (*fn)(uint32_t, uint32_t, void*) = nullptr;
+    void* ctx = nullptr;
+    std::atomic<uint32_t> next{0};
+};
+
+void drain_parallel_job(ParallelJob& job) {
     for (;;) {
-        const uint32_t r0 = task.next_row.fetch_add(4, std::memory_order_relaxed);
-        if (r0 >= task.total_rows) break;
-        const uint32_t r1 = std::min(r0 + 4u, task.total_rows);
-        decode_rows(task.k, task.blocks, task.width, task.height, task.bw, task.bh, task.bytes, task.block_size, r0, r1,
-                    task.out, task.astc_out, task.has_transp);
+        const uint32_t i0 = job.next.fetch_add(job.chunk, std::memory_order_relaxed);
+        if (i0 >= job.count) break;
+        const uint32_t i1 = std::min(i0 + job.chunk, job.count);
+        job.fn(i0, i1, job.ctx);
     }
 }
 
@@ -1229,20 +1236,20 @@ class BcPool {
         static BcPool p;
         return p;
     }
-    void run(BcTask& task) {
+    void run(ParallelJob& job) {
         std::unique_lock<std::mutex> rlk(run_m_, std::try_to_lock);
         if (!rlk.owns_lock()) {
-            drain_bc_task(task);
+            drain_parallel_job(job);
             return;
         }
         {
             std::lock_guard<std::mutex> lk(m_);
-            cur_ = &task;
+            cur_ = &job;
             pending_ = kWorkers;
             gen_++;
         }
         cv_.notify_all();
-        drain_bc_task(task);
+        drain_parallel_job(job);
         std::unique_lock<std::mutex> lk(m_);
         done_cv_.wait(lk, [&] { return pending_ == 0; });
         cur_ = nullptr;
@@ -1263,14 +1270,14 @@ class BcPool {
 #endif
         uint64_t seen = 0;
         for (;;) {
-            BcTask* t = nullptr;
+            ParallelJob* j = nullptr;
             {
                 std::unique_lock<std::mutex> lk(m_);
                 cv_.wait(lk, [&] { return gen_ != seen; });
                 seen = gen_;
-                t = cur_;
+                j = cur_;
             }
-            if (t) drain_bc_task(*t);
+            if (j) drain_parallel_job(*j);
             bool last = false;
             {
                 std::lock_guard<std::mutex> lk(m_);
@@ -1282,10 +1289,20 @@ class BcPool {
     std::mutex run_m_, m_;
     std::condition_variable cv_, done_cv_;
     std::vector<std::thread> threads_;
-    BcTask* cur_ = nullptr;
+    ParallelJob* cur_ = nullptr;
     uint64_t gen_ = 0;
     int pending_ = 0;
 };
+
+void parallel_for_little(uint32_t count, uint32_t chunk, void (*fn)(uint32_t, uint32_t, void*), void* ctx) {
+    if (!count || !fn) return;
+    ParallelJob job{count, std::max(1u, chunk), fn, ctx};
+    BcPool::instance().run(job);
+}
+
+struct TilingRunnerRegistrar {
+    TilingRunnerRegistrar() { set_tiling_parallel_runner(&parallel_for_little); }
+} g_tiling_runner_registrar;
 
 }  // namespace
 
@@ -1420,7 +1437,12 @@ void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint3
         return;
     }
     BcTask task{k, blocks, width, height, bw, bh, bytes, block_size, total_rows, out, astc_out, transp_ptr};
-    BcPool::instance().run(task);
+    auto run_bc = [](uint32_t r0, uint32_t r1, void* raw) {
+        const auto& t = *static_cast<const BcTask*>(raw);
+        decode_rows(t.k, t.blocks, t.width, t.height, t.bw, t.bh, t.bytes, t.block_size, r0, r1, t.out, t.astc_out,
+                    t.has_transp);
+    };
+    parallel_for_little(total_rows, 4u, run_bc, &task);
     if (all_opaque_out) *all_opaque_out = !has_transp.load(std::memory_order_relaxed);
 }
 
