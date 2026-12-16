@@ -818,8 +818,15 @@ public class Launcher extends Activity {
                 new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_FILES, "NX_DEBUG_TRACE_BTN",
                 "Botón de captura de depuración (L0)", "Debug Trace Button (L0)",
-                "Muestra un botón L0 arriba al centro para capturar trazas de GPU y fotogramas",
-                "Shows a top-center L0 button to capture GPU pass timings, draw trace & frames",
+                "Muestra un botón L0 arriba al centro para capturar trazas de GPU y 1 fotograma (.ppm)",
+                "Shows a top-center L0 button to capture GPU pass timings, draw trace & 1 aligned frame (.ppm)",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_FILES, "NX_DEBUG_TRACE_HUD",
+                "Volcado de texturas HUD (.bin)", "HUD Texture Dump (.bin)",
+                "Al pulsar L0 también guarda las texturas HUD/3D en .bin (archivos grandes)",
+                "Also dumps raw HUD/3D textures (.bin) when tapping L0 (large files)",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
@@ -1538,6 +1545,8 @@ public class Launcher extends Activity {
         if (dbgLogOpt != null) addOptionRow(list, dbgLogOpt);
         Option dbgBtnOpt = findOption("NX_DEBUG_TRACE_BTN");
         if (dbgBtnOpt != null) addOptionRow(list, dbgBtnOpt);
+        Option dbgHudOpt = findOption("NX_DEBUG_TRACE_HUD");
+        if (dbgHudOpt != null) addOptionRow(list, dbgHudOpt);
 
         addActionRow(list,
                 t("Registros de depuración", "Debug Logs"),

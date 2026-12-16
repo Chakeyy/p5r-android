@@ -39,6 +39,7 @@ extern std::atomic<uint64_t> g_tick_calls, g_yield_calls, g_sleep_calls;
 namespace nx::nvn {
 
 extern std::atomic<uint64_t> g_linear_uploads;  // nvn_upload.cpp
+int64_t gpu_busy_last_frame_ns();               // nvn_gpu_busy.cpp
 
 // A film's cadence as shown: per present, whether a new picture went up (a large pitch-linear upload since the last
 // present). Every 60 presents while pictures come: how many presents showed a new one, and for how many presents in
@@ -663,7 +664,12 @@ void QueuePresentTexture(CPU& c) {
             queued[next_slot] = worker_run([texture, crop, origin] { gpu_present(texture, crop.data(), origin); });
             next_slot ^= 1;
         }
-        if (work_from) plat::perf_hint_frame(int64_t(plat::monotonic_ns() - work_from));
+        if (work_from) {
+            int64_t dur = int64_t(plat::monotonic_ns() - work_from);
+            const int64_t gpu_ns = gpu_busy_last_frame_ns();
+            if (gpu_ns > dur) dur = gpu_ns;
+            plat::perf_hint_frame(dur);
+        }
         pace_present(w->interval);
     }
     work_from = plat::monotonic_ns();

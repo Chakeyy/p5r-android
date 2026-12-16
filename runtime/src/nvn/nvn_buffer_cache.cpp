@@ -415,11 +415,13 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     if (found_entry) {
         Entry& e = *found_entry;
         const bool is_3d_geom = g_is_3d_scene_draw && (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
-        const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & 7ull;
+        const uint64_t trust_span = (e.verified_streak >= 32) ? 32ull : 8ull;
+        const uint64_t trust_mask = trust_span - 1ull;
+        const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & trust_mask;
         const bool frame_verified =
             (cur_frame == e.last_verified_frame) ||
             (e.verified_streak >= 8 && cur_frame > e.last_verified_frame &&
-             (cur_frame - e.last_verified_frame) < 8 && ((cur_frame ^ addr_phase) & 7ull) != 0);
+             (cur_frame - e.last_verified_frame) < trust_span && ((cur_frame ^ addr_phase) & trust_mask) != 0);
         if (!verify && e.size == size && e.padded == padded && e.block < g_blocks.size() &&
             g_blocks[e.block].buffer != VK_NULL_HANDLE &&
             (e.last_verified_submit == g_submits ||

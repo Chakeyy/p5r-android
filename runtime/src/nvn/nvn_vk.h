@@ -91,6 +91,7 @@ bool vk_depth_clip_control();
 bool vk_indirect_count();  // VK_KHR_draw_indirect_count enabled (nvn_occlusion.cpp)
 bool vk_list_restart();  // VK_EXT_primitive_topology_list_restart enabled (nvn_draw.cpp)
 bool vk_dynamic_rendering();  // core 1.3 dynamic rendering; without it, render pass objects (nvn_renderpass.cpp)
+bool vk_load_store_op_none();  // VK_KHR/EXT_load_store_op_none enabled for read-only depth/stencil passes
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
 struct DynamicStateCaps {
@@ -177,11 +178,12 @@ void present_pass_release();  // its views of the swapchain images, before the s
 bool present_pass_failed();   // the pass could not be made: frames are blitted, upright
 GpuImage* present_pass_test_target();  // NX_PRESENT_TEST: an offscreen "display" for the pass (headless dumps)
 // nvn_bc.cpp: BC textures decoded on the CPU where the GPU has no textureCompressionBC (NX_FORCE_BC_DECODE=1 anyway).
-bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample (BC6H excepted)
+bool bc_host_decode(uint32_t nvn_format);         // a BC format this device cannot sample
+bool bc_astc_transcode(uint32_t nvn_format);      // BC1/BC1a/BC3/BC7 transcoded to native ASTC 4x4 on Mali
 VkFormat bc_decoded_format(uint32_t nvn_format);  // what it is stored as instead
-uint32_t bc_decoded_bytes(uint32_t nvn_format);   // bytes per texel of that
+uint32_t bc_decoded_bytes(uint32_t nvn_format);   // bytes per texel (or 16 per 4x4 block when bc_astc_transcode)
 void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t slices,
-               uint8_t* out);  // tightly packed blocks -> tightly packed texels
+               uint8_t* out, bool* all_opaque_out = nullptr);  // tightly packed blocks -> tightly packed texels
 bool bc_view_format(const GpuImage& img, uint32_t nvn, VkFormat& out);  // a view of a decoded image
 
 // Per-submit upload memory (host visible, coherent), reset at every submit: data the replayed commands read from
@@ -191,6 +193,28 @@ struct Upload {
     uint64_t offset = 0;
     uint8_t* ptr = nullptr;
 };
+
+// nvn_bc_gpu.cpp: GPU compute BC7/BC6H/BC1/BC1a/BC3 -> ASTC 4x4 transcoder/decoder.
+struct BcGpuLevel {
+    uint32_t src_block_offset = 0;  // offset in source blocks from Upload::offset
+    uint32_t width = 0;             // source block grid width in texels
+    uint32_t height = 0;            // source block grid height in texels
+    uint32_t slices = 1;            // layerCount (2D/array/cube) or depth (3D)
+    uint32_t mip_level = 0;
+    uint32_t base_layer = 0;
+    uint32_t dst_x = 0;
+    uint32_t dst_y = 0;
+    uint32_t dst_z = 0;
+    uint32_t copy_width = 0;        // 0 = use width
+    uint32_t copy_height = 0;       // 0 = use height
+    bool is_3d = false;
+};
+uint32_t bc_gpu_src_block_bytes(uint32_t nvn_format);
+bool bc_gpu_can_decode(uint32_t nvn_format);
+bool bc_gpu_blocks_all_opaque(uint32_t nvn_format, const uint8_t* blocks, uint64_t block_count);
+bool bc_gpu_decode_levels(VkCommandBuffer cb, uint32_t nvn_format, GpuImage& img, const Upload& src,
+                          uint64_t total_raw_bytes, const BcGpuLevel* levels, uint32_t level_count);
+void draw_invalidate_compute_state();
 // What it is bound as, and GPU copies within it and dispatch arguments read from it (nvn_written.cpp).
 constexpr VkBufferUsageFlags kUploadUsage =
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
@@ -216,7 +240,9 @@ Upload upload(const void* data, uint64_t size, uint64_t align);
 VkDescriptorSet descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorSet ssbo_descriptor_set(VkDescriptorSetLayout layout);
 VkDescriptorPool make_descriptor_pool();
+VkDescriptorPool make_ssbo_descriptor_pool();
 bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&by_type)[16]);  // descriptors of a layout, by VkDescriptorType (nvn_pipeline.cpp)
+void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count);
 
 // A lost device or a submit running past 2 s: the process ends at once (docs/nvn/DEBUG.md #22).
 [[noreturn]] void gpu_hung(const char* why);
@@ -247,9 +273,10 @@ void debug_dump_add(uint64_t texture);  // nvn_debug.cpp: read back at the end o
 // offline (the battle portrait's specks).
 void debug_hud_note(uint64_t target, const std::vector<uint64_t>& textures);
 void debug_hud_dump(uint64_t frame);
-// In-memory runtime capture hotkey (works in NX_RELEASE builds when NX_ENABLE_LOG=1, e.g. Android 3-finger tap):
-// arms 1-frame draw trace + HUD texture dump + 2-frame presented PPM readback without file polling.
+// In-memory runtime capture hotkey (works in NX_RELEASE builds when NX_ENABLE_LOG=1 or NX_DEBUG_TRACE_BTN=1):
+// arms 1-frame draw trace + 1 aligned presented PPM readback (+ optional HUD .bin dump if NX_DEBUG_TRACE_HUD=1).
 void debug_arm_hotkey_trace();
+bool debug_hotkey_trace_active();
 void debug_request_capture();
 // Replay-thread monotonic frame counter incremented at the end of gpu_present() / present_headless(),
 // so all submits belonging to one presented frame observe the same ID even under NX_REPLAY_THREAD=1.
@@ -347,6 +374,7 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
 void draw_end_rendering(VkCommandBuffer cb, int reason = 0);  // before transfers (clears, copies, present) and at the end
 // ClearColor / ClearDepthStencil inside the render pass of the current targets (nvn_draw.cpp).
 void draw_clear(VkCommandBuffer cb, const Targets& targets, const Cmd& c);  // nvn_clears.cpp
+bool draw_clear_texture_deferred(VkCommandBuffer cb, const Targets& dt, const VkClearColorValue& color);
 // nvn_clears.cpp: clears pending as the next pass's loadOps; nvn_draw.cpp: the open pass, for it.
 bool clears_pending_image(const GpuImage* img);
 bool clears_pending_other(const Targets& t);
@@ -379,6 +407,10 @@ void render_pass_log();
 void pass_end_only(VkCommandBuffer cb, int reason);  // draw_end_rendering without the pending clears
 void pass_end_for_transfer(VkCommandBuffer cb);  // ends a pass open in `cb` before a layout change is recorded
 bool pass_open_on(const Targets& t);
+bool pass_attaches(const GpuImage* img);
+bool pass_open_for_hint(const Targets& t);
+void pass_set_ds_store_hint(bool reads_depth, bool writes_depth, bool uses_stencil, bool writes_stencil = true);
+void pass_clear_ds_store_hint();
 VkExtent2D pass_extent();
 void pass_begin(VkCommandBuffer cb, const Targets& t);
 void pass_mark_written(uint32_t bits);
@@ -387,7 +419,7 @@ void pass_mark_written(uint32_t bits);
 bool mask_clear(VkCommandBuffer cb, const Targets& t, uint32_t slot, uint32_t mask, const float rgba[4],
                 const VkRect2D& rect);
 // nvn_replay.cpp: a command list into `cb` (`depth`: CallList nesting).
-void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth);
+void replay_list(VkCommandBuffer cb, Targets& st, const CmdList& list, int depth, bool more_lists = false);
 std::shared_ptr<CmdList> submit_command_list(uint64_t handle);  // command_list(), once per handle per submit
 void submit_lists_reset();  // at each submit's start (draw_begin_submit)
 
@@ -464,6 +496,7 @@ void gpu_busy_compute_begin(VkCommandBuffer cb, uint64_t shader_tag);
 void gpu_busy_compute_end(VkCommandBuffer cb);
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay);
 void gpu_busy_log(uint64_t frames);
+int64_t gpu_busy_last_frame_ns();
 // NX_GPU_PROBE=1: fixed compute jobs timed in each present, the GPU clock and its memory bandwidth from inside
 // (nvn_gpu_probe.cpp).
 bool gpu_probe_on();

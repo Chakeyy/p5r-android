@@ -115,7 +115,10 @@ void trigger_debug_trace() {
     s_last_trace_ns = now;
     g_debug_trace_flash_until_ns.store(now + 400'000'000ull, std::memory_order_relaxed);
     nx::nvn::debug_request_capture();
-    nx::log("debug trace button: armed trace_draws + dump_hud + dump_frames + gpu pass-ms");
+    const char* hud_e = std::getenv("NX_DEBUG_TRACE_HUD");
+    const bool hud_on = hud_e && hud_e[0] == '1';
+    nx::log("debug trace button: armed 1-frame draw trace + 1 aligned PPM%s + gpu pass-ms",
+            hud_on ? " + HUD .bin dump" : "");
     show_toast("Debug trace captured");
 }
 

@@ -1442,6 +1442,8 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_FXAA");
         unsetenv("NX_COLOR_PROFILE");
         unsetenv("NX_ASYNC_PIPELINES");
+        unsetenv("NX_DEBUG_TRACE_BTN");
+        unsetenv("NX_DEBUG_TRACE_HUD");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {

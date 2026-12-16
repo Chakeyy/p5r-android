@@ -12,9 +12,11 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "nvn_pipeline.h"
+#include "nvn_vk.h"
 
 namespace nx::nvn {
 
@@ -675,13 +677,13 @@ bool optimize_spirv_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>&
     return modified;
 }
 
-// Injects OpExecutionMode %main EarlyFragmentTests (ExecutionMode 20) for opaque fragment shaders
+// Injects OpExecutionMode %main EarlyFragmentTests (ExecutionMode 9) for opaque fragment shaders
 // on ARM Mali GPUs (e.g. Mali-G57 MC2). This enables Forward Pixel Kill (FPK) hardware to discard
 // occluded fragments prior to shader execution, eliminating fragment shading for hidden surfaces.
 bool inject_early_fragment_tests_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
-    constexpr uint32_t OpEntryPointOp = 15, OpExecutionModeOp = 16;
+    constexpr uint32_t OpEntryPointOp = 15, OpExecutionModeOp = 16, OpExecutionModeIdOp = 331;
     constexpr uint32_t ExecutionModelFragment = 4;
-    constexpr uint32_t ModeEarlyFragmentTests = 20;
+    constexpr uint32_t ModeEarlyFragmentTests = 9;
     constexpr uint32_t ModeDepthReplacing = 12;
 
     if (in.size() < 5) return false;
@@ -703,7 +705,7 @@ bool inject_early_fragment_tests_mali(const std::vector<uint32_t>& in, std::vect
                 entry_id = w[2];
             }
             after_mode = std::max(after_mode, i + len);
-        } else if (op == OpExecutionModeOp && len >= 3) {
+        } else if ((op == OpExecutionModeOp || op == OpExecutionModeIdOp) && len >= 3) {
             after_mode = std::max(after_mode, i + len);
             if (w[2] == ModeEarlyFragmentTests) has_early_tests = true;
             if (w[2] == ModeDepthReplacing) has_discard = true;
@@ -724,20 +726,33 @@ bool inject_early_fragment_tests_mali(const std::vector<uint32_t>& in, std::vect
     return true;
 }
 
-// Inject RelaxedPrecision (FP16 / mediump) for ARM Mali GPUs (e.g. Mali-G57 MC2 Bifrost/Valhall).
-// Mali execution engines have 2x peak throughput for FP16 ALU instructions and halved register pressure.
-// We decorate fragment color ALU (OpFAdd, OpFSub, OpFMul, OpVectorTimesScalar, OpDot) and
-// sampled texel outputs (OpImageSampleImplicitLod, OpImageSampleExplicitLod) with RelaxedPrecision.
-// Vertex positions, UV interpolation, OpFDiv, and depth calculations remain in full FP32.
-bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+// Dataflow-taint-protected RelaxedPrecision (FP16 / mediump) injector for ARM Mali GPUs (Mali-G57 MC2 Valhall).
+// Protects all texture coordinates, Dref, LOD/bias, FragDepth, BuiltIns, OpFDiv (when protect_div=true),
+// InverseSqrt, Floor/Fract, constants outside safe normal FP16 range (>16384 or <1e-4), and float->int bitcast
+// chains consumed by integer/bitwise/pack ops in exact FP32, while relaxing pure color ALU to FP16 (2x Mali ALU).
+bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::vector<uint32_t>& out,
+                                        bool is_vertex = false, bool allow_gamma_fp16 = false,
+                                        bool protect_gbuf_normal = false, bool protect_div = false) {
     if (in.size() < 5) return false;
 
     uint32_t f32_type = 0;
+    uint32_t glsl_id = 0;
     std::unordered_set<uint32_t> fp32_types;
     std::unordered_set<uint32_t> already_relaxed;
     std::unordered_set<uint32_t> builtins;
-    std::vector<uint32_t> targets;
-    targets.reserve(128);
+    std::unordered_set<uint32_t> builtin_types;
+    std::unordered_set<uint32_t> frag_depth_vars;
+    std::unordered_set<uint32_t> func_vars;
+    std::unordered_set<uint32_t> non_func_vars;
+    std::unordered_set<uint32_t> output_vars;
+    std::unordered_set<uint32_t> vs_protected_outputs;
+    std::unordered_map<uint32_t, uint32_t> ptr_elem_type;
+    std::unordered_map<uint32_t, uint32_t> var_location;
+    std::unordered_map<uint32_t, uint32_t> ptr_base;
+    std::unordered_map<uint32_t, uint32_t> type_of;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> all_stores;
+    std::unordered_set<uint32_t> int_op_args;
+    std::unordered_set<uint32_t> fp16_unsafe_consts;
 
     size_t insert_pos = 0;
 
@@ -749,40 +764,231 @@ bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::ve
         if (!insert_pos && ((op >= 19 && op <= 39) || (op >= 41 && op <= 52) || op == 59)) {
             insert_pos = i;
         }
-
-        if (op == 22 /* OpTypeFloat */ && len == 3 && w[2] == 32) {
+        if (op == 11 /* OpExtInstImport */ && len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (op == 22 /* OpTypeFloat */ && len == 3 && w[2] == 32) {
             f32_type = w[1];
             fp32_types.insert(w[1]);
+        } else if (op == 43 /* OpConstant */ && len == 4 && f32_type && w[1] == f32_type) {
+            float fv = 0.0f;
+            std::memcpy(&fv, &w[3], sizeof(fv));
+            const float af = fv < 0.0f ? -fv : fv;
+            if (af > 16384.0f || (af > 0.0f && af < 1e-4f)) {
+                fp16_unsafe_consts.insert(w[2]);
+            }
         } else if (op == 23 /* OpTypeVector */ && len == 4) {
             if (f32_type && w[2] == f32_type) {
                 fp32_types.insert(w[1]);
             }
+        } else if (op == 32 /* OpTypePointer */ && len == 4) {
+            ptr_elem_type[w[1]] = w[3];
+        } else if (op == 72 /* OpMemberDecorate */ && len >= 4 && w[3] == 11 /* BuiltIn */) {
+            builtin_types.insert(w[1]);
         } else if (op == 71 /* OpDecorate */ && len >= 3) {
             if (w[2] == 0 /* DecorationRelaxedPrecision */) {
                 already_relaxed.insert(w[1]);
             } else if (w[2] == 11 /* DecorationBuiltIn */) {
                 builtins.insert(w[1]);
+                if (len >= 4 && w[3] == 22 /* FragDepth */) {
+                    frag_depth_vars.insert(w[1]);
+                }
+            } else if (w[2] == 30 /* DecorationLocation */ && len >= 4) {
+                var_location[w[1]] = w[3];
             }
-        } else if (len >= 3) {
-            // OpImageSampleImplicitLod (87), OpImageSampleExplicitLod (88)
-            // OpFAdd (129), OpFSub (131), OpFMul (133), OpVectorTimesScalar (142), OpDot (148)
-            if (op == 87 || op == 88 || op == 129 || op == 131 || op == 133 || op == 142 || op == 148) {
-                uint32_t res_type = w[1];
-                uint32_t res_id = w[2];
-                if (fp32_types.count(res_type)) {
-                    targets.push_back(res_id);
+        } else if (op == 59 /* OpVariable */ && len >= 4) {
+            ptr_base[w[2]] = w[2];
+            if (w[3] == 7 /* StorageClass Function */) {
+                func_vars.insert(w[2]);
+            } else if (w[3] == 6 /* Private */ || w[3] == 12 /* StorageBuffer */ || w[3] == 2 /* Uniform */) {
+                non_func_vars.insert(w[2]);
+            } else if (w[3] == 3 /* StorageClass Output */) {
+                output_vars.insert(w[2]);
+                auto pit = ptr_elem_type.find(w[1]);
+                if (pit != ptr_elem_type.end() && builtin_types.count(pit->second)) {
+                    builtins.insert(w[2]);
                 }
             }
+        } else if ((op == 65 /* OpAccessChain */ || op == 66 /* OpInBoundsAccessChain */) && len >= 4) {
+            auto it = ptr_base.find(w[3]);
+            if (it != ptr_base.end()) ptr_base[w[2]] = it->second;
+        } else if (op == 62 /* OpStore */ && len >= 3) {
+            auto it = ptr_base.find(w[1]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[1];
+            all_stores[base].push_back(w[2]);
+        }
+        if (len >= 3 && op != 62 && op != 71 && op != 72 && op != 248 && op != 54 && (op < 246 || op > 256)) {
+            type_of[w[2]] = w[1];
+        }
+        if ((op == 128 || op == 130 || op == 132 || op == 134 || op == 135 ||
+             (op >= 137 && op <= 140) || (op >= 170 && op <= 179) || (op >= 194 && op <= 205)) &&
+            len >= 4) {
+            for (uint32_t k = 3; k < len; k++) int_op_args.insert(w[k]);
+        } else if (op == 12 /* OpExtInst */ && len >= 5 && glsl_id && w[3] == glsl_id &&
+                   w[4] >= 58 && w[4] <= 61 /* Pack* */) {
+            for (uint32_t k = 5; k < len; k++) int_op_args.insert(w[k]);
         }
         i += len;
     }
 
-    if (targets.empty() || !insert_pos) return false;
+    if (!f32_type || !insert_pos) return false;
+    if (is_vertex) {
+        for (uint32_t vid : output_vars) {
+            auto lit = var_location.find(vid);
+            if (lit != var_location.end() && lit->second == 0) vs_protected_outputs.insert(vid);
+        }
+    } else if (protect_gbuf_normal) {
+        for (uint32_t vid : output_vars) {
+            auto lit = var_location.find(vid);
+            if (lit != var_location.end() && lit->second == 1) vs_protected_outputs.insert(vid);
+        }
+    }
+
+    std::unordered_map<uint32_t, uint32_t> last_bb_store;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> deps;
+    std::vector<uint32_t> taint_stack;
+    std::unordered_set<uint32_t> tainted;
+    std::vector<uint32_t> candidates;
+    candidates.reserve(1024);
+
+    auto mark_taint = [&](uint32_t id) {
+        if (id && tainted.insert(id).second) taint_stack.push_back(id);
+    };
+
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
+        if (!len || i + len > in.size()) return false;
+        const uint32_t* w = &in[i];
+
+        if (op == 248 /* OpLabel */) {
+            last_bb_store.clear();
+        } else if (op == 62 /* OpStore */ && len >= 3) {
+            auto it = ptr_base.find(w[1]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[1];
+            if (func_vars.count(base) && w[1] == base) {
+                last_bb_store[base] = w[2];
+            } else {
+                last_bb_store.erase(base);
+            }
+            if (frag_depth_vars.count(base) || builtins.count(base) || non_func_vars.count(base) ||
+                vs_protected_outputs.count(base)) {
+                mark_taint(w[2]);
+            }
+        } else if (op == 61 /* OpLoad */ && len >= 4) {
+            auto it = ptr_base.find(w[3]);
+            uint32_t base = (it != ptr_base.end()) ? it->second : w[3];
+            auto lbit = last_bb_store.find(base);
+            if (lbit != last_bb_store.end() && w[3] == base) {
+                deps[w[2]] = {lbit->second};
+            } else if (auto sit = all_stores.find(base); sit != all_stores.end()) {
+                deps[w[2]] = sit->second;
+            }
+            if (func_vars.count(base) && fp32_types.count(w[1])) {
+                candidates.push_back(w[2]);
+            }
+        } else if (op >= 87 && op <= 97 && len >= 5) {
+            mark_taint(w[4]);
+            const bool has_dref_or_comp = (op == 89 || op == 90 || op == 93 || op == 94 || op == 96 || op == 97);
+            if (has_dref_or_comp && len >= 6 && op != 96) {
+                mark_taint(w[5]);
+            }
+            const uint32_t extra_start = has_dref_or_comp ? 7u : 6u;
+            for (uint32_t k = extra_start; k < len; k++) {
+                mark_taint(w[k]);
+            }
+            if ((op == 87 || op == 88) && fp32_types.count(w[1])) {
+                candidates.push_back(w[2]);
+            }
+        } else if ((op == 109 /* OpConvertFToU */ || op == 110 /* OpConvertFToS */) && len >= 4) {
+            mark_taint(w[3]);
+            deps[w[2]] = {w[3]};
+        } else if (op == 124 /* OpBitcast */ && len >= 4) {
+            auto tit = type_of.find(w[3]);
+            if (tit != type_of.end() && fp32_types.count(tit->second) &&
+                !fp32_types.count(w[1]) && int_op_args.count(w[2])) {
+                mark_taint(w[3]);
+            }
+            deps[w[2]] = {w[3]};
+        } else if ((op == 111 /* OpConvertSToF */ || op == 112 /* OpConvertUToF */) && len >= 4) {
+            deps[w[2]] = {w[3]};
+        } else if (op >= 180 && op <= 191 && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+        } else if (op == 12 /* OpExtInst */ && len >= 5 && glsl_id && w[3] == glsl_id) {
+            const uint32_t ext = w[4];
+            auto& d = deps[w[2]];
+            bool uses_unsafe_const = false;
+            for (uint32_t k = 5; k < len; k++) {
+                d.push_back(w[k]);
+                if (fp16_unsafe_consts.count(w[k])) uses_unsafe_const = true;
+            }
+            if (uses_unsafe_const || ext == 8 /* Floor */ || ext == 10 /* Fract */) {
+                mark_taint(w[2]);
+            } else if (fp32_types.count(w[1]) &&
+                       (ext == 4 || ext == 31 || ext == 37 || ext == 40 || ext == 43 ||
+                        ext == 46 || ext == 48 || ext == 49 || ext == 50 || ext == 62 ||
+                        (allow_gamma_fp16 && (ext == 29 || ext == 30)))) {
+                candidates.push_back(w[2]);
+            }
+        } else if ((op == 127 || op == 129 || op == 131 || op == 133 || op == 136 ||
+                    op == 142 || op == 143 || op == 144 || op == 145 || op == 148) &&
+                   len >= 4) {
+            auto& d = deps[w[2]];
+            bool uses_unsafe_const = false;
+            for (uint32_t k = 3; k < len; k++) {
+                d.push_back(w[k]);
+                if (fp16_unsafe_consts.count(w[k])) uses_unsafe_const = true;
+            }
+            if (uses_unsafe_const || (protect_div && op == 136 /* OpFDiv */)) {
+                mark_taint(w[2]);
+            } else if (fp32_types.count(w[1]) &&
+                       (op == 127 || op == 129 || op == 131 || op == 133 || op == 142 || op == 148)) {
+                candidates.push_back(w[2]);
+            }
+        } else if (op == 79 /* OpVectorShuffle */ && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 80 /* OpCompositeConstruct */ && len >= 4) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k < len; k++) d.push_back(w[k]);
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if ((op == 81 /* OpCompositeExtract */ || op == 83 /* OpCopyObject */) && len >= 4) {
+            deps[w[2]] = {w[3]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 82 /* OpCompositeInsert */ && len >= 5) {
+            deps[w[2]] = {w[3], w[4]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 169 /* OpSelect */ && len >= 6) {
+            deps[w[2]] = {w[3], w[4], w[5]};
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if (op == 245 /* OpPhi */ && len >= 5) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k + 1 < len; k += 2) d.push_back(w[k]);
+            if (fp32_types.count(w[1])) candidates.push_back(w[2]);
+        } else if ((op == 128 || op == 130 || op == 132 || op == 134 || op == 135 ||
+                    (op >= 137 && op <= 140) || (op >= 170 && op <= 179) || (op >= 194 && op <= 205)) &&
+                   len >= 4) {
+            auto& d = deps[w[2]];
+            for (uint32_t k = 3; k < len; k++) d.push_back(w[k]);
+        }
+        i += len;
+    }
+
+    if (candidates.empty()) return false;
+
+    while (!taint_stack.empty()) {
+        uint32_t cur = taint_stack.back();
+        taint_stack.pop_back();
+        auto dit = deps.find(cur);
+        if (dit == deps.end()) continue;
+        for (uint32_t d : dit->second) {
+            mark_taint(d);
+        }
+    }
 
     std::vector<uint32_t> final_targets;
-    final_targets.reserve(targets.size());
-    for (uint32_t id : targets) {
-        if (!already_relaxed.count(id) && !builtins.count(id)) {
+    final_targets.reserve(candidates.size());
+    for (uint32_t id : candidates) {
+        if (!tainted.count(id) && !already_relaxed.count(id) && !builtins.count(id)) {
             already_relaxed.insert(id);
             final_targets.push_back(id);
         }
@@ -795,18 +1001,317 @@ bool inject_fp16_relaxed_precision_mali(const std::vector<uint32_t>& in, std::ve
     out.assign(in.begin(), in.begin() + insert_pos);
 
     for (uint32_t id : final_targets) {
-        out.push_back((3u << 16) | 71u); // OpDecorate
+        out.push_back((3u << 16) | 71u);  // OpDecorate
         out.push_back(id);
-        out.push_back(0u);              // DecorationRelaxedPrecision
+        out.push_back(0u);               // DecorationRelaxedPrecision
     }
 
     out.insert(out.end(), in.begin() + insert_pos, in.end());
     return true;
 }
 
-std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs) {
+// Rewrite GLSL.std.450 FMin/FMax/FClamp -> NMin/NMax/NClamp (Maxwell NaN semantics) and clamp scalar Log2 inputs to
+// FLT_MIN (1.175e-38f) so 0 * Log2(0) never generates NaN on Mali/Xclipse fragment shaders.
+bool patch_maxwell_nan_safe(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImport = 11, OpExtInst = 12, OpEntryPointOp = 15, OpConstant = 43, ModelFragment = 4,
+        GlslLog2 = 30, GlslFMin = 37, GlslFMax = 40, GlslFClamp = 43,
+        GlslNMin = 79, GlslNMax = 80, GlslNClamp = 81,
+    };
+    if (in.size() < 5) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    uint32_t glsl_id = 0, f32 = 0;
+    bool is_fragment = false;
+    size_t first_function = in.size();
+    bool has_minmax = false, has_log2_f32 = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInstImport && n.len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (n.op == OpEntryPointOp && n.len >= 3) {
+            is_fragment |= (w[1] == ModelFragment);
+        } else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) {
+            f32 = w[1];
+        } else if (n.op == OpFunction) {
+            first_function = std::min(first_function, n.at);
+        } else if (n.op == OpExtInst && n.len >= 6 && glsl_id && w[3] == glsl_id) {
+            if (w[4] == GlslFMin || w[4] == GlslFMax || w[4] == GlslFClamp) has_minmax = true;
+            else if (w[4] == GlslLog2 && n.len == 6 && f32 && w[1] == f32) has_log2_f32 = true;
+        }
+    }
+    if (!is_fragment || !glsl_id || first_function >= in.size() || (!has_minmax && !has_log2_f32)) return false;
+
+    uint32_t bound = in[3];
+    const uint32_t eps_id = has_log2_f32 ? bound++ : 0u;
+    out.clear();
+    out.reserve(in.size() + (has_log2_f32 ? 64 : 0));
+    out.insert(out.end(), in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (n.at == first_function && eps_id) {
+            out.insert(out.end(), {(4u << 16) | OpConstant, f32, eps_id, 0x00800000u});
+        }
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInst && n.len >= 6 && w[3] == glsl_id) {
+            if (w[4] == GlslFMin || w[4] == GlslFMax || w[4] == GlslFClamp) {
+                const uint32_t repl = w[4] == GlslFMin ? GlslNMin : (w[4] == GlslFMax ? GlslNMax : GlslNClamp);
+                out.insert(out.end(), w, w + n.len);
+                out[out.size() - n.len + 4] = repl;
+                continue;
+            }
+            if (w[4] == GlslLog2 && n.len == 6 && w[1] == f32 && eps_id) {
+                const uint32_t clamped = bound++;
+                out.insert(out.end(), {(7u << 16) | OpExtInst, f32, clamped, glsl_id, GlslNMax, w[5], eps_id});
+                out.insert(out.end(), {w[0], w[1], w[2], w[3], w[4], clamped});
+                continue;
+            }
+        }
+        out.insert(out.end(), w, w + n.len);
+    }
+    out[3] = bound;
+    return true;
+}
+
+// Clamp fragment outputs targeting R11G11B10F (NVN 0x3f) via GLSL NClamp(0.0, 64512.0) so NaN/negative/Inf values
+// cannot corrupt native B10G11R11_UFLOAT_PACK32 or poison downstream RGBA16F blurs on Mali/Xclipse.
+bool clamp_ufloat_fragment_outputs(const std::vector<uint32_t>& in, uint32_t ufloat_mask, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14, OpEntryPointOp = 15,
+        OpConstant = 43, OpConstantComposite = 44, OpStore = 62,
+        StorageOutput = 3, ModelFragment = 4, GlslNClamp = 81,
+    };
+    if (in.size() < 5 || !ufloat_mask) return false;
+
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+
+    uint32_t glsl_id = 0, f32 = 0, v4f = 0, ptr_f32 = 0, ptr_v4f = 0;
+    bool is_fragment = false;
+    size_t mem_model_at = in.size();
+    size_t first_function = in.size();
+    std::unordered_map<uint32_t, uint32_t> location;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpExtInstImport && n.len >= 3 &&
+            std::strcmp(reinterpret_cast<const char*>(w + 2), "GLSL.std.450") == 0) {
+            glsl_id = w[1];
+        } else if (n.op == OpMemoryModel) {
+            mem_model_at = std::min(mem_model_at, n.at);
+        } else if (n.op == OpEntryPointOp && n.len >= 3) {
+            is_fragment |= (w[1] == ModelFragment);
+        } else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) {
+            location[w[1]] = w[3];
+        } else if (n.op == OpTypeFloat && n.len == 3 && w[2] == 32) {
+            f32 = w[1];
+        } else if (n.op == OpTypeVector && n.len == 4 && f32 && w[2] == f32 && w[3] == 4) {
+            v4f = w[1];
+        } else if (n.op == OpTypePointer && n.len == 4 && w[2] == StorageOutput) {
+            if (f32 && w[3] == f32) ptr_f32 = w[1];
+            else if (v4f && w[3] == v4f) ptr_v4f = w[1];
+        } else if (n.op == OpFunction) {
+            first_function = std::min(first_function, n.at);
+        }
+    }
+    if (!is_fragment || !f32 || first_function == in.size() || (!glsl_id && mem_model_at == in.size())) return false;
+
+    std::unordered_map<uint32_t, bool> out_ptrs;  // ptr id -> true if vec4, false if scalar f32
+    bool need_vec4 = false;
+    bool any_store = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpVariable && n.len >= 4 && w[3] == StorageOutput) {
+            const bool is_vec = (ptr_v4f && w[1] == ptr_v4f);
+            if (!is_vec && !(ptr_f32 && w[1] == ptr_f32)) continue;
+            auto lit = location.find(w[2]);
+            if (lit == location.end() || lit->second >= 8 || !((ufloat_mask >> lit->second) & 1u)) continue;
+            out_ptrs[w[2]] = is_vec;
+        } else if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 5 && out_ptrs.count(w[3])) {
+            if (out_ptrs[w[3]]) out_ptrs[w[2]] = false;
+        } else if (n.op == OpStore && n.len >= 3) {
+            auto pit = out_ptrs.find(w[1]);
+            if (pit != out_ptrs.end()) {
+                any_store = true;
+                need_vec4 |= pit->second;
+            }
+        }
+    }
+    if (!any_store) return false;
+
+    uint32_t bound = in[3];
+    const bool inject_glsl = (glsl_id == 0);
+    if (inject_glsl) glsl_id = bound++;
+    const uint32_t c_zero_f = bound++;
+    const uint32_t c_max_f = bound++;
+    uint32_t c_zero_v4 = 0, c_max_v4 = 0;
+    std::vector<uint32_t> consts;
+    consts.insert(consts.end(), {
+        (4u << 16) | OpConstant, f32, c_zero_f, 0x00000000u,  // 0.0f
+        (4u << 16) | OpConstant, f32, c_max_f, 0x477C0000u,   // 64512.0f (max finite 10-bit B in B10G11R11_UFLOAT)
+    });
+    if (need_vec4 && v4f) {
+        c_zero_v4 = bound++;
+        c_max_v4 = bound++;
+        consts.insert(consts.end(), {
+            (7u << 16) | OpConstantComposite, v4f, c_zero_v4, c_zero_f, c_zero_f, c_zero_f, c_zero_f,
+            (7u << 16) | OpConstantComposite, v4f, c_max_v4, c_max_f, c_max_f, c_max_f, c_max_f,
+        });
+    }
+
+    out.clear();
+    out.reserve(in.size() + consts.size() + 48);
+    out.assign(in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (inject_glsl && n.at == mem_model_at) {
+            out.insert(out.end(), {(6u << 16) | OpExtInstImport, glsl_id,
+                                   0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0x00000000u});
+        }
+        if (n.at == first_function) out.insert(out.end(), consts.begin(), consts.end());
+        if (n.op == OpStore && n.len >= 3) {
+            auto pit = out_ptrs.find(in[n.at + 1]);
+            if (pit != out_ptrs.end()) {
+                const bool is_vec = pit->second;
+                const uint32_t ty = is_vec ? v4f : f32;
+                const uint32_t lo = is_vec ? c_zero_v4 : c_zero_f;
+                const uint32_t hi = is_vec ? c_max_v4 : c_max_f;
+                const uint32_t clamped = bound++;
+                out.insert(out.end(), {(8u << 16) | OpExtInst, ty, clamped, glsl_id, GlslNClamp, in[n.at + 2], lo, hi});
+                std::vector<uint32_t> w(in.begin() + long(n.at), in.begin() + long(n.at + n.len));
+                w[2] = clamped;
+                out.insert(out.end(), w.begin(), w.end());
+                continue;
+            }
+        }
+        out.insert(out.end(), in.begin() + long(n.at), in.begin() + long(n.at + n.len));
+    }
+    out[3] = bound;
+    return true;
+}
+
+// Rewrite fragment Output locations in `unused_mask` (trimmed/unbound MRT slots) to StorageClass Private so
+// the Vulkan driver's compiler dead-code-eliminates all shader math feeding unused MRT outputs.
+bool strip_unused_fragment_outputs(const std::vector<uint32_t>& in, uint32_t unused_mask, std::vector<uint32_t>& out) {
+    enum : uint32_t {
+        OpName = 5, OpMemberName = 6, OpEntryPointOp = 15, OpStore = 62, OpMemberDecorate = 72,
+        StorageOutput = 3, StoragePrivate = 6, ModelFragment = 4,
+    };
+    if (in.size() < 5 || !unused_mask) return false;
+    std::vector<Inst> insts;
+    for (size_t i = 5; i < in.size();) {
+        uint32_t len = in[i] >> 16;
+        if (!len || i + len > in.size()) return false;
+        insts.push_back({i, in[i] & 0xffff, len});
+        i += len;
+    }
+    std::map<uint32_t, uint32_t> location;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> ptr;
+    std::map<uint32_t, size_t> defined_at;
+    bool fragment = false;
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op == OpEntryPointOp && n.len >= 3) fragment |= w[1] == ModelFragment;
+        else if (n.op == OpDecorate && n.len >= 4 && w[2] == DecorationLocation) location[w[1]] = w[3];
+        else if (n.op == OpTypePointer && n.len == 4) ptr[w[1]] = {w[2], w[3]};
+        if (n.op >= 19 && n.op <= 39 && n.len >= 2) defined_at[w[1]] = n.at;
+    }
+    if (!fragment) return false;
+
+    std::unordered_set<uint32_t> patched_vars;
+    std::map<uint32_t, uint32_t> patched;  // var or access-chain id -> pointee type id
+    size_t insert_at = in.size();
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if (n.op != OpVariable || n.len < 4 || w[3] != StorageOutput) continue;
+        auto l = location.find(w[2]);
+        if (l == location.end() || l->second >= 32 || !(unused_mask >> l->second & 1)) continue;
+        auto p = ptr.find(w[1]);
+        if (p == ptr.end() || p->second.first != StorageOutput) return false;
+        patched_vars.insert(w[2]);
+        patched[w[2]] = p->second.second;
+        insert_at = std::min(insert_at, n.at);
+    }
+    if (patched_vars.empty()) return false;
+
+    for (const Inst& n : insts) {
+        const uint32_t* w = &in[n.at];
+        if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4 && patched.count(w[3])) {
+            auto p = ptr.find(w[1]);
+            if (p == ptr.end()) return false;
+            patched[w[2]] = p->second.second;
+        } else if (n.op == OpLoad && n.len >= 4 && patched.count(w[3])) {
+            // Reading a Private variable is valid with the original load type.
+        } else if (n.op == OpStore && n.len >= 3) {
+            if (patched.count(w[2])) return false;
+        } else if (n.op != OpName && n.op != OpMemberName && n.op != OpEntryPointOp &&
+                   n.op != OpDecorate && n.op != OpMemberDecorate && n.op != OpVariable) {
+            for (const auto& [id, pointee] : patched) {
+                for (uint32_t k = 1; k < n.len; k++)
+                    if (w[k] == id && (other_pointer_use(w, n.op, n.len, id, false) || n.op == 169 || n.op == 245))
+                        return false;
+            }
+        }
+    }
+
+    uint32_t bound = in[3];
+    std::map<uint32_t, uint32_t> private_ptr;
+    std::vector<uint32_t> globals;
+    for (const auto& [id, pointee] : patched) {
+        auto& pid = private_ptr[pointee];
+        if (!pid) {
+            if (defined_at.count(pointee) && defined_at[pointee] >= insert_at) return false;
+            pid = bound++;
+            globals.insert(globals.end(), {(4u << 16) | OpTypePointer, pid, StoragePrivate, pointee});
+        }
+    }
+
+    const bool interface_private = in[1] >= 0x10400;
+    out.assign(in.begin(), in.begin() + 5);
+    for (const Inst& n : insts) {
+        if (n.at == insert_at) out.insert(out.end(), globals.begin(), globals.end());
+        std::vector<uint32_t> w(in.begin() + n.at, in.begin() + n.at + n.len);
+        if (n.op == OpEntryPointOp && !interface_private) {
+            size_t k = 3;
+            while (k < w.size() && (w[k] >> 24) != 0) k++;
+            std::vector<uint32_t> e(w.begin(), w.begin() + std::min(k + 1, w.size()));
+            for (size_t j = k + 1; j < w.size(); j++)
+                if (!patched_vars.count(w[j])) e.push_back(w[j]);
+            e[0] = uint32_t(e.size()) << 16 | OpEntryPointOp;
+            w = std::move(e);
+        } else if (n.op == OpDecorate && n.len >= 3 && patched_vars.count(w[1])) {
+            continue;
+        } else if (n.op == OpVariable && n.len >= 4 && patched_vars.count(w[2])) {
+            w[1] = private_ptr[patched[w[2]]];
+            w[3] = StoragePrivate;
+        } else if ((n.op == OpAccessChain || n.op == OpInBoundsAccessChain) && n.len >= 4 && patched.count(w[2])) {
+            w[1] = private_ptr[patched[w[2]]];
+        }
+        out.insert(out.end(), w.begin(), w.end());
+    }
+    out[3] = bound;
+    return true;
+}
+
+std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, uint32_t unwritten, bool* int_inputs,
+                                    uint32_t ufloat_outputs, uint32_t unused_outputs) {
     std::vector<uint32_t> code = s->spirv, next;  // each pass reads `code` and leaves its result in `next`
     if (strip_interlock(code, next)) code.swap(next);
+    if (s->stage == ShaderStage::Fragment && unused_outputs &&
+        strip_unused_fragment_outputs(code, unused_outputs, next)) {
+        code.swap(next);
+        static int strip_logs = 0;
+        if (strip_logs++ < 12)
+            log("nvn/vk: shader %s: stripped unused MRT output(s) %#x", s->hash.c_str(), unused_outputs);
+    }
     bool is_int = kinds && patch_int_inputs(code, kinds, next);
     if (is_int) code.swap(next);
     if (int_inputs) *int_inputs = is_int;
@@ -857,13 +1362,18 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
     }();
     if (mali_opt && optimize_spirv_mali(code, next)) code.swap(next);
     static const bool early_tests_on = [] {
-        const char* e = std::getenv("NX_MALI_EARLY_TESTS");
-        return e && e[0] == '1';
+        if (const char* no = std::getenv("NX_NO_MALI_EARLY_TESTS"); no && no[0] == '1') return false;
+        if (const char* e = std::getenv("NX_MALI_EARLY_TESTS"); e && e[0] == '1') return true;
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
     }();
     if (early_tests_on && s->stage == ShaderStage::Fragment && inject_early_fragment_tests_mali(code, next)) {
         code.swap(next);
         static int early_logs = 0;
-        if (early_logs++ < 5) log("nvn/vk: shader %s: injected EarlyFragmentTests for Mali FPK hardware culling", s->hash.c_str());
+        if (early_logs++ < 8) log("nvn/vk: shader %s: injected EarlyFragmentTests for Mali FPK hardware culling", s->hash.c_str());
     }
     static const bool mali_fp16_bloom = [] {
         const char* e = std::getenv("NX_MALI_FP16_BLOOM");
@@ -873,15 +1383,134 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         const char* e = std::getenv("NX_MALI_FP16");
         return e && e[0] == '1';
     }();
-    // Protect character 3D cel-shading outlines by restricting default FP16 RelaxedPrecision
-    // strictly to post-processing, bloom, blur, and tone mapping passes (which declare <= 2 vertex inputs).
+    // Under NX_SHADOWS=0, fold OpImageSampleDrefImplicitLod/ExplicitLod (89/90) -> 1.0f and
+    // OpImageDrefGather (97) -> vec4(1.0f) BEFORE FP16 taint analysis so dead shadow fetches
+    // neither execute nor taint downstream lighting math.
+    static const bool fold_shadow_dref = [] {
+        const char* se = std::getenv("NX_SHADOWS");
+        if (!(se && se[0] == '0')) return false;
+        const char* no = std::getenv("NX_NO_SHADOW_FOLD");
+        return !(no && no[0] == '1');
+    }();
+    if (fold_shadow_dref && s->stage == ShaderStage::Fragment && code.size() >= 5) {
+        uint32_t f32_ty = 0, v4f_ty = 0;
+        size_t first_fn = code.size();
+        uint32_t dref_scalar = 0, dref_gather = 0;
+        for (size_t i = 5; i < code.size();) {
+            const uint32_t len = code[i] >> 16, op = code[i] & 0xffff;
+            if (!len || i + len > code.size()) {
+                dref_scalar = dref_gather = 0;
+                break;
+            }
+            if (op == OpTypeFloat && len == 3 && code[i + 2] == 32) f32_ty = code[i + 1];
+            else if (op == OpTypeVector && len == 4 && f32_ty && code[i + 2] == f32_ty && code[i + 3] == 4)
+                v4f_ty = code[i + 1];
+            else if (op == OpFunction) first_fn = std::min(first_fn, i);
+            else if ((op == 89u /* OpImageSampleDrefImplicitLod */ || op == 90u /* OpImageSampleDrefExplicitLod */) &&
+                     len >= 6 && f32_ty && code[i + 1] == f32_ty) {
+                dref_scalar++;
+            } else if (op == 97u /* OpImageDrefGather */ && len >= 6 && v4f_ty && code[i + 1] == v4f_ty) {
+                dref_gather++;
+            }
+            i += len;
+        }
+        if (f32_ty && (dref_scalar > 0 || dref_gather > 0) && first_fn < code.size()) {
+            uint32_t bound = code[3];
+            const uint32_t one_f = bound++;
+            const uint32_t one_v4 = (dref_gather > 0 && v4f_ty) ? bound++ : 0u;
+            next.clear();
+            next.reserve(code.size() + 12);
+            next.assign(code.begin(), code.begin() + 5);
+            for (size_t i = 5; i < code.size();) {
+                const uint32_t len = code[i] >> 16, op = code[i] & 0xffff;
+                if (!len || i + len > code.size()) break;
+                if (i == first_fn) {
+                    next.insert(next.end(), {(4u << 16) | 43u /* OpConstant */, f32_ty, one_f, 0x3f800000u});
+                    if (one_v4) {
+                        next.insert(next.end(), {(7u << 16) | 44u /* OpConstantComposite */, v4f_ty, one_v4,
+                                                 one_f, one_f, one_f, one_f});
+                    }
+                }
+                if ((op == 89u || op == 90u) && len >= 6 && code[i + 1] == f32_ty) {
+                    next.insert(next.end(), {(4u << 16) | 83u /* OpCopyObject */, f32_ty, code[i + 2], one_f});
+                } else if (op == 97u && len >= 6 && one_v4 && code[i + 1] == v4f_ty) {
+                    next.insert(next.end(), {(4u << 16) | 83u /* OpCopyObject */, v4f_ty, code[i + 2], one_v4});
+                } else {
+                    next.insert(next.end(), code.begin() + i, code.begin() + i + len);
+                }
+                i += len;
+            }
+            next[3] = bound;
+            code.swap(next);
+            static int dref_logs = 0;
+            if (dref_logs++ < 15)
+                log("nvn/vk: shader %s: NX_SHADOWS=0 folded %u Dref + %u DrefGather tap(s) to 1.0",
+                    s->hash.c_str(), dref_scalar, dref_gather);
+        }
+    }
+    // Verified P5R-specific taint-protected Mali FP16 allowlist (NOT global FP16):
+    // covers P00 normal-buffer shaders (6-bit B10G11R11F output), P01 deferred light volumes, Post-FX
+    // (excl. FXAA dfe4e3fd), 1280x720 HUD, and verified 3D diffuse/transparent shaders. Override: NX_MALI_P5R_FP16=0.
+    static const bool mali_p5r_fp16 = [] {
+        if (const char* e = std::getenv("NX_MALI_P5R_FP16")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    const std::string_view sh_h = s->hash;
+    const bool is_p5r_safe_fp16 =
+        mali_p5r_fp16 && s->stage == ShaderStage::Fragment &&
+        (sh_h == "20ad01e01c546e78" || sh_h == "752f1897e5527f42" ||  // P00 normal-buffer Z-prepass (B10G11R11F)
+         sh_h == "24961ad83cbcf45e" ||                                // P00 textured normal-buffer Z-prepass
+         sh_h == "40869c9ceff9e22a" || sh_h == "608c8d3818e4b8ea" ||  // P01 deferred light volumes
+         sh_h == "343e791d00d94c05" || sh_h == "17b0f13bc4d11dc7" ||  // P03 fog/AO composite, 15-tap DOF blur
+         sh_h == "57ebc0498b042cb4" || sh_h == "516830bf09f02443" ||  // DOF/bloom combine
+         sh_h == "36a7ca45557070c5" || sh_h == "292221e7fcea8c48" ||  // 13-tap wide blur, half-res downsample
+         sh_h == "b82193e4d7196f5f" || sh_h == "5d1a13754d451b3c" ||  // quarter-res downsample, tonemap
+         sh_h == "969a412cc29ff34d" ||                                // Shibuya tonemap/combine
+         sh_h == "d586c22f9c5bc8cd" || sh_h == "6103f5f6cb2c2247" ||  // 1280x720 HUD shaders
+         sh_h == "dca5370899684042" || sh_h == "379da9a75a76687b" ||  // P02 Bitcast=0/Int=0 3D diffuse
+         sh_h == "928fffee0737924f" || sh_h == "25662835aff9dab3" ||  // P02/P04 Bitcast=0/Int=0 diffuse/transp
+         sh_h == "9016d81d14270515" || sh_h == "549255bdc3d78362" ||  // P04/P02 Bitcast=0/Int=0
+         sh_h == "3431e2c1b4dd3a4f" || sh_h == "c436b6fddb085a29" ||
+         sh_h == "fed22c18f911b0b3" || sh_h == "1998ab4c1217029f" ||
+         sh_h == "27451aa43c66d6f0" || sh_h == "fa3e06c23bdeec48" ||  // Shujin/Palace high-vert Bitcast=0/Int=0
+         sh_h == "2732582df660eeed" || sh_h == "821195991d61e5f9" ||
+         sh_h == "142eb2880f0a6d03" || sh_h == "4311f88b76dc8265" ||
+         sh_h == "701ec115e60faabf" || sh_h == "7162039867010b63" ||
+         sh_h == "00c9a5a4195e160d" || sh_h == "a210a002b55595ae" ||
+         (fold_shadow_dref &&
+          (sh_h == "88c31928f862731b" || sh_h == "03043323811aa8ab" ||
+           sh_h == "772d093e45c05d4a" || sh_h == "6d9904c51fb4338c" ||
+           sh_h == "1088547e2f817cbe" || sh_h == "f5dc639391ec2de9" ||
+           sh_h == "f2deebf10a258323" || sh_h == "e506164fb0647dbc" ||
+           sh_h == "ef5a0da2dd618b18" || sh_h == "b4c650cf178bac40")));
     bool is_bloom_postfx = (s->refl.inputs.size() <= 2);
-    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx)) &&
-        s->stage == ShaderStage::Fragment && inject_fp16_relaxed_precision_mali(code, next)) {
+    if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx) || is_p5r_safe_fp16) &&
+        s->stage == ShaderStage::Fragment &&
+        inject_fp16_relaxed_precision_mali(code, next, false, false, false, /*protect_div=*/true)) {
         code.swap(next);
         static int fp16_logs = 0;
-        if (fp16_logs++ < 10) log("nvn/vk: shader %s (%s): injected FP16 RelaxedPrecision decorations",
-                                  s->hash.c_str(), is_bloom_postfx ? "bloom/postfx" : "general");
+        if (fp16_logs++ < 32)
+            log("nvn/vk: shader %s (%s): injected taint-protected FP16 RelaxedPrecision",
+                s->hash.c_str(), is_p5r_safe_fp16 ? "p5r-allowlist" : (is_bloom_postfx ? "bloom/postfx" : "general"));
+    }
+    static const bool maxwell_nan_safe = [] {
+        if (const char* e = std::getenv("NX_MAXWELL_NAN_SAFE")) return e[0] != '0';
+        return is_mali() || is_xclipse();
+    }();
+    if (maxwell_nan_safe && s->stage == ShaderStage::Fragment && patch_maxwell_nan_safe(code, next)) {
+        code.swap(next);
+    }
+    if ((is_mali() || is_xclipse()) && s->stage == ShaderStage::Fragment && ufloat_outputs &&
+        clamp_ufloat_fragment_outputs(code, ufloat_outputs, next)) {
+        code.swap(next);
+        static int ufloat_logs = 0;
+        if (ufloat_logs++ < 10)
+            log("nvn/vk: shader %s: clamped R11G11B10F HDR output(s) %#x with NClamp(0, 64512)",
+                s->hash.c_str(), ufloat_outputs);
     }
     return code;
 }

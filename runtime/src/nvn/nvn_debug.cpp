@@ -228,12 +228,7 @@ uint32_t frame_dump_every() {
     return n;
 }
 
-namespace {
-std::atomic<uint32_t> g_hotkey_dump_frames{0};
-}  // namespace
-
 void debug_request_capture() {
-    g_hotkey_dump_frames.store(1, std::memory_order_release);
     debug_arm_hotkey_trace();
 }
 
@@ -242,13 +237,10 @@ void debug_request_capture() {
 // at full speed until then, for glitches that only show in a long session (DEBUG-2 #77). Checked once a second.
 bool frame_dump_due(uint64_t presents) {
     static uint64_t left = 0, every = 2, next_check = 0;
-    if (g_hotkey_dump_frames.load(std::memory_order_relaxed)) {
-        if (g_hotkey_dump_frames.exchange(0, std::memory_order_acq_rel)) {
-            left = std::max<uint64_t>(left, 3);
-            every = 1;
-            log("dump_frames (hotkey): next %llu frames (from present %llu)", (unsigned long long)left,
-                (unsigned long long)presents);
-        }
+    if (debug_hotkey_trace_active()) {
+        log("dump_frames (hotkey): aligned 1-frame PPM capture (present %llu, replay frame %llu)",
+            (unsigned long long)presents, (unsigned long long)replay_frame_id());
+        return true;
     }
     static const bool dump_files_on = [] {
         if (plat::kDiagnostics) return true;

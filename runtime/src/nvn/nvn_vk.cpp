@@ -63,6 +63,7 @@ struct PresentOrigin { uint32_t id = 0; uint64_t origin = 0; };
 PresentOrigin g_present_origins[64];
 std::atomic<uint64_t> g_picture_latency{0};  // ns, smoothed
 bool g_dynamic_rendering = true;  // vkCmdBeginRendering (core 1.3); else render pass objects
+bool g_load_store_op_none = false;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 bool g_mali_legacy_driver = false;
@@ -287,14 +288,18 @@ bool init() {
         const bool has_rob2 = has_extension(dext, "VK_EXT_robustness2");
         g_mali_legacy_driver = is_mali() && !is_pan && (!has_rob2 || props.driverVersion < 0x0d801000u);
         if (g_mali_legacy_driver) {
-            log("nvn/vk: older ARM Mali driver detected (driver %#x, robustness2 %u): enabling padded UBOs and full pass barriers",
+            log("nvn/vk: older ARM Mali driver detected (driver %#x, robustness2 %u): enabling padded UBOs, full pass barriers, and static pipelines (EDS off)",
                 props.driverVersion, has_rob2 ? 1u : 0u);
         }
     }
 
     // Dynamic state probing: Vulkan 1.3 promotes EDS1 + EDS2 to core; on 1.1/1.2 fall back to extensions.
     // EDS3 reduces blend/mask/polygonMode/depthClamp/alphaToCoverage pipeline variants further where supported.
-    const bool want_dyn = !(std::getenv("NX_DYNAMIC_STATE") && std::getenv("NX_DYNAMIC_STATE")[0] == '0');
+    // Older ARM Mali drivers (< r54p1 / missing VK_EXT_robustness2, e.g. r41p0/r49p1) have driver bugs in
+    // EDS1/EDS2 dynamic cull/depth/stencil state (black/glowing alpha-cutout trees, cyan stencil characters,
+    // disappearing geometry): default to static pipelines unless explicitly overridden via NX_DYNAMIC_STATE=1.
+    const char* dyn_env = std::getenv("NX_DYNAMIC_STATE");
+    const bool want_dyn = (dyn_env && dyn_env[0]) ? (dyn_env[0] != '0') : !is_mali_legacy_driver();
     const bool want_eds3 = want_dyn && !is_powervr() && !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
     const bool has_eds1_ext = has_extension(dext, "VK_EXT_extended_dynamic_state");
     const bool has_eds2_ext = has_extension(dext, "VK_EXT_extended_dynamic_state2");
@@ -348,6 +353,18 @@ bool init() {
             }
         }
     }
+
+    const bool want_store_none = !(std::getenv("NX_NO_STORE_OP_NONE") && std::getenv("NX_NO_STORE_OP_NONE")[0] != '0');
+    if (want_store_none) {
+        if (has_extension(dext, "VK_KHR_load_store_op_none")) {
+            dexts.push_back("VK_KHR_load_store_op_none");
+            g_load_store_op_none = true;
+        } else if (has_extension(dext, "VK_EXT_load_store_op_none")) {
+            dexts.push_back("VK_EXT_load_store_op_none");
+            g_load_store_op_none = true;
+        }
+    }
+    log("nvn/vk: attachment storeOp NONE %s", g_load_store_op_none ? "enabled" : "disabled");
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -645,6 +662,7 @@ bool vk_depth_clip_control() { return g_depth_clip_control; }
 bool vk_indirect_count() { return g_indirect_count; }
 bool vk_list_restart() { return g_list_restart; }
 bool vk_dynamic_rendering() { return g_dynamic_rendering; }
+bool vk_load_store_op_none() { return g_load_store_op_none; }
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 const DynamicStateCaps& vk_dynamic_caps() { return g_dyn_caps; }
 bool is_xclipse() {
@@ -721,6 +739,18 @@ VkDescriptorPool make_descriptor_pool() {
                                     {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 65536}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 65536}};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = 32768;
+    dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
+    dpi.pPoolSizes = sizes;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    p_vkCreateDescriptorPool(g_device, &dpi, nullptr, &pool);
+    return pool;
+}
+
+VkDescriptorPool make_ssbo_descriptor_pool() {
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 131072},
+                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 65536}};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = 49152;
     dpi.poolSizeCount = uint32_t(sizeof sizes / sizeof sizes[0]);
     dpi.pPoolSizes = sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -862,7 +892,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
     const FrameTimes f0 = frame_times();
     Targets st;
     for (size_t k = 0; k < lists.size(); k++) {
-        replay_list(g_cb, st, *lists[k], 0);
+        replay_list(g_cb, st, *lists[k], 0, k + 1 < lists.size());
         // After the last list with a dispatch, unless nothing follows it (replay_list may have split inside a list).
         g_cb = k == split_after && k + 1 < lists.size() ? frame_split(g_cb) : frame_cb(g_cb);
     }

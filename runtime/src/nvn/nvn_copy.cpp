@@ -258,8 +258,21 @@ void replay_clear_texture(VkCommandBuffer cb, const Cmd& c, const CmdList& list)
     ClearTextureInfo info;
     std::memcpy(&info, list.blob_ptr(c.blob, sizeof(ClearTextureInfo)), sizeof info);
     Texture* t = get<Texture>(c.a[0]);
-    GpuImage* img = t ? fill_target(cb, c.a[0]) : nullptr;
-    if (!img) return;
+    if (!t) return;
+    GpuImage* img = image_of(c.a[0]);
+    const bool need_init = (!img || (!img->uploaded && !img->rendered && !t->dirty &&
+                                     !t->has_writes.load(std::memory_order_acquire)));
+    if (need_init) {
+        if (clears_keep_pending()) {
+            pass_end_only(cb, 5);
+            clears_flush_reason(5);
+            clears_flush_image(cb, c.a[0]);
+        } else {
+            draw_end_rendering(cb, 5);
+        }
+        img = fill_target(cb, c.a[0]);
+        if (!img) return;
+    }
     uint32_t level = std::min(info.view.base_level, img->levels - 1);
     uint32_t lw = std::max(1u, img->width >> level), lh = std::max(1u, img->height >> level);
     if (img->uw) uw_span(info.region[0], info.region[3], (img->hud || img->low_3d) ? UINT32_MAX : lw);
@@ -279,11 +292,42 @@ void replay_clear_texture(VkCommandBuffer cb, const Cmd& c, const CmdList& list)
     }
     bool is3d = img->view_type == VK_IMAGE_VIEW_TYPE_3D;
     uint32_t layer = is3d ? 0 : std::min(uint32_t(std::max(r[2], 0)) + info.view.min_layer, img->layers - 1);
-    VkImageSubresourceRange range{img->aspect, level, 1, layer, is3d ? 1u : std::clamp<uint32_t>(uint32_t(r[5]), 1, img->layers - layer)};
+    uint32_t lc = is3d ? 1u : std::clamp<uint32_t>(uint32_t(r[5]), 1, img->layers - layer);
+    VkImageSubresourceRange range{img->aspect, level, 1, layer, lc};
     VkClearColorValue v{{c.f[0], c.f[1], c.f[2], c.f[3]}};
+    static const bool defer_clear_tex = [] {
+        const char* e = std::getenv("NX_DEFER_CLEAR_TEX");
+        return !(e && e[0] == '0');
+    }();
+    if (defer_clear_tex && !need_init && clears_keep_pending() && !is3d && lc == 1 && img->rendered &&
+        view_format(*img, info.view.format) == img->format) {
+        Targets dt{};
+        dt.color_count = 1;
+        dt.colors[0] = c.a[0];
+        dt.views.level[0] = uint16_t(level);
+        dt.views.layer[0] = uint16_t(layer);
+        dt.views.format[0] = info.view.format;
+        if (draw_clear_texture_deferred(cb, dt, v)) {
+            static int s_defer_logs = 0;
+            if (s_defer_logs++ < 8)
+                log("nvn: deferred ClearTexture %llx %ux%u f%#x into next pass loadOp CLEAR",
+                    (unsigned long long)c.a[0], img->width, img->height, t->format);
+            return;
+        }
+    }
+    if (!need_init) {
+        if (clears_keep_pending()) {
+            pass_end_only(cb, 5);
+            clears_flush_reason(5);
+            clears_flush_image(cb, c.a[0]);
+        } else {
+            draw_end_rendering(cb, 5);
+        }
+    }
     transition(cb, *img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     p_vkCmdClearColorImage(cb, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &range);
     img->texels = true;
+    img->rendered = true;
     sampled_layout(cb, *img);
 }
 

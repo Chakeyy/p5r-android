@@ -98,8 +98,14 @@ bool native_r11g11b10() {
     if (s >= 0) return s == 1;
 #if defined(__ANDROID__)
     if (!vk_physical()) return false;  // asked before the device exists: not decided yet
-    // Mali and Xclipse GPUs produce NaNs and green/purple flickering with B10G11R11_UFLOAT; keep RGBA16F
-    if (is_mali() || is_xclipse()) {
+    const char* force_native = std::getenv("NX_R11G11B10_NATIVE");
+    // On ARM Mali (excluding older legacy drivers), patch_maxwell_nan_safe + clamp_ufloat_fragment_outputs
+    // (NClamp 0..64512 on every 0x3f output) prevents NaN/negative values from poisoning B10G11R11_UFLOAT:
+    // halves HDR bandwidth and keeps 2-MRT P00 Z-prepass within 16x16 Mali TBDR tiles. Keep Xclipse and
+    // legacy Mali drivers on RGBA16F by default (override via NX_R11G11B10_NATIVE=0/1 or NX_R11G11B10_EMULATE=1).
+    const bool default_mali = is_mali() && !is_mali_legacy_driver();
+    const bool allow_mali = force_native ? (force_native[0] != '0') : default_mali;
+    if ((is_mali() || is_xclipse()) && !allow_mali) {
         log("nvn/vk: Mali/Xclipse GPU detected: R11G11B10F kept as RGBA16F to prevent green/purple/grey flickering");
         state.store(0, std::memory_order_release);
         return false;
@@ -110,7 +116,9 @@ bool native_r11g11b10() {
                                       VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     VkFormatProperties fp{};
     p_vkGetPhysicalDeviceFormatProperties(vk_physical(), VK_FORMAT_B10G11R11_UFLOAT_PACK32, &fp);
-    bool on = (fp.optimalTilingFeatures & need) == need && !std::getenv("NX_R11G11B10_EMULATE");
+    const char* emu = std::getenv("NX_R11G11B10_EMULATE");
+    const bool emulate = emu && emu[0] != '0';
+    bool on = (fp.optimalTilingFeatures & need) == need && !emulate;
     log("nvn/vk: R11G11B10F %s (format features %#x)", on ? "native (B10G11R11_UFLOAT)" : "as RGBA16F",
         unsigned(fp.optimalTilingFeatures));
 #else

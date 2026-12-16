@@ -340,6 +340,43 @@ void clears_flush_image(VkCommandBuffer cb, uint64_t guest_texture) {
     g_flush_reason = 14;
 }
 
+bool draw_clear_texture_deferred(VkCommandBuffer cb, const Targets& dt, const VkClearColorValue& color) {
+    if (!clears_v2() || dt.color_count != 1 || !dt.colors[0]) return false;
+    GpuImage* img = image_of(dt.colors[0]);
+    if (!img || img->aspect != VK_IMAGE_ASPECT_COLOR_BIT || img->view_type == VK_IMAGE_VIEW_TYPE_3D) return false;
+    if (img->rendered && (shadow_draw_skipped(dt) || bloom_draw_skipped(dt))) return true;
+    if (pass_attaches(img)) pass_end_only(cb, 3);
+    auto same = [&] {
+        for (Pending& p : g_list)
+            if (targets_same(p.t, dt)) return &p;
+        return static_cast<Pending*>(nullptr);
+    };
+    const Pending* keep = same();
+    std::vector<Pending> run;
+    for (auto it = g_list.begin(); it != g_list.end();) {
+        if (&*it != keep && entry_has_image(*it, img)) {
+            run.push_back(*it);
+            it = g_list.erase(it);
+            keep = same();
+        } else {
+            ++it;
+        }
+    }
+    if (!run.empty()) {
+        pass_end_only(cb, 3);
+        for (const Pending& r : run) clears_flush_reason(12), flush_entry(cb, r);
+        rebuild_pending_bloom();
+    }
+    Pending* pe = same();
+    if (!pe) g_list.push_back({true, dt}), pe = &g_list.back();
+    pe->colors |= 1u;
+    pe->color[0].color = color;
+    refresh_pending_images(*pe);
+    rebuild_pending_bloom();
+    g_deferred++;
+    return true;
+}
+
 void clears_begin_submit() { g_list.clear(), g_pending_bloom = 0; }
 bool clears_keep_pending() { return clears_v2(); }
 

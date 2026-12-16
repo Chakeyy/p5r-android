@@ -336,7 +336,10 @@ bool hotkey_trace_active() {
     if (s_hotkey_armed && cur_rf >= s_hotkey_min_frame) {
         s_hotkey_armed = false;
         s_hotkey_frame = cur_rf;
-        log("debug hotkey: tracing draws & dumping HUD textures on replay frame %llu (guest %llu)",
+        const char* hud_e = std::getenv("NX_DEBUG_TRACE_HUD");
+        const bool hud_on = hud_e && hud_e[0] == '1';
+        log("debug hotkey: tracing draws & dumping 1 PPM%s on replay frame %llu (guest %llu)",
+            hud_on ? " + HUD .bin textures" : "",
             (unsigned long long)s_hotkey_frame, (unsigned long long)g_frame.load(std::memory_order_relaxed));
     }
     return cur_rf == s_hotkey_frame;
@@ -452,11 +455,19 @@ void draw_trace_line(const Targets& t, bool indexed, const Cmd& c, const ShaderI
                       (unsigned long long)v[0], (unsigned long long)v[2]);
         cond = b;
     }
+    std::string c1_info;
+    if (t.color_count >= 2 && t.colors[1]) {
+        const Texture* t1 = get<Texture>(t.colors[1]);
+        char b[64];
+        std::snprintf(b, sizeof b, " c1 %llx f%x", (unsigned long long)t.colors[1], t1 ? t1->format : 0);
+        c1_info = b;
+    }
     verts = cond + verts;
-    log("td: frame %llu draw %llu tgt %llx %ux%u f%x depth %llx f%x test %u write %u func %u stencil %u offset %u "
+    log("td: frame %llu draw %llu tgt %llx %ux%u f%x%s depth %llx f%x test %u write %u func %u stencil %u offset %u "
         "(%g %g %g) blend %u (%u %u %u %u) eq %u %u mask %x sc %d %d %d %d alpha %u vp %d %d %d %d vs %s fs %s %s %d%s |%s",
         (unsigned long long)g_frame.load(), (unsigned long long)g_stats.done, (unsigned long long)t.colors[0],
-        t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0, (unsigned long long)t.depth, dt ? dt->format : 0,
+        t0 ? t0->width : 0, t0 ? t0->height : 0, t0 ? t0->format : 0, c1_info.c_str(),
+        (unsigned long long)t.depth, dt ? dt->format : 0,
         d.depth_test, d.depth_write, d.depth_func, d.stencil_test, g_state.polygon.offset_enables, g_state.bias_factor,
         g_state.bias_units, g_state.bias_clamp, g_state.color.blend_enable[0], b0.src_rgb, b0.dst_rgb, b0.src_a, b0.dst_a,
         b0.eq_rgb, b0.eq_a, g_state.mask.mask[0], g_state.has_scissor ? g_state.scissor[0] : -1, g_state.scissor[1],
@@ -483,7 +494,11 @@ void trace_draw(const Targets& t, uint32_t mode, bool indexed, const Cmd& c, con
     frame_sig_draw(t, indexed, count, instances, fs, tex_bindings, handles);
     const uint64_t cur_f = replay_frame_id();
     const bool hk_active = hotkey_trace_active();
-    const bool hud_due = hk_active || hud_dump_due(cur_f);
+    const bool hk_hud_on = hk_active && [] {
+        const char* e = std::getenv("NX_DEBUG_TRACE_HUD");
+        return e && e[0] == '1';
+    }();
+    const bool hud_due = hk_hud_on || hud_dump_due(cur_f);
     bool hud_dump = false;
     if (hud_due) {
         if (g_hud_target) {
@@ -821,6 +836,10 @@ namespace nx::nvn {
 
 void debug_arm_hotkey_trace() {
     replay::g_hotkey_trace_pending.store(1, std::memory_order_release);
+}
+
+bool debug_hotkey_trace_active() {
+    return replay::hotkey_trace_active();
 }
 
 }  // namespace nx::nvn

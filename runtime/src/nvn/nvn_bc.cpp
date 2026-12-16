@@ -2,13 +2,23 @@
 // textureCompressionBC (Mali, most Android phones but Adreno and Xclipse), a BC texture is decoded when it is uploaded
 // and stored as RGBA8 (BC1-3, BC7), R8 (BC4) or RG8 (BC5), UNORM, SNORM or sRGB as the BC format was. D1's ASTC
 // side table (transcoded on the Mac) is meant to replace this for the game's own files; this stays the fallback.
-// BC6H (HDR) is not decoded: its images stay unsupported, and are logged.
+// BC6H (HDR, NVN 0x4f SF16 / 0x50 UF16) is decoded to RGBA16F (VK_FORMAT_R16G16B16A16_SFLOAT, alpha 1.0).
 // NX_FORCE_BC_DECODE=1: decode even where the GPU has BC (checking it on the Mac against the native path).
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include <nx/game.h>
 
 #include "nvn_vk.h"
+#include "platform.h"
 
 namespace nx::nvn {
 
@@ -57,12 +67,20 @@ const uint8_t kWeights4[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 
 const uint8_t* weights(uint32_t bits) { return bits == 2 ? kWeights2 : bits == 3 ? kWeights3 : kWeights4; }
 
 struct Reader {
-    const uint8_t* b;
-    uint32_t pos = 0;
-    uint32_t get(uint32_t n) {
-        uint32_t v = 0;
-        for (uint32_t k = 0; k < n; k++, pos++) v |= uint32_t((b[pos >> 3] >> (pos & 7)) & 1) << k;
-        return v;
+    uint64_t lo, hi;
+    uint32_t pos;
+    Reader(const uint8_t* b, uint32_t p) : pos(p) {
+        std::memcpy(&lo, b, 8);
+        std::memcpy(&hi, b + 8, 8);
+    }
+    inline uint32_t get(uint32_t n) {
+        if (!n) return 0;
+        const uint32_t p = pos;
+        pos = p + n;
+        const uint32_t mask = (1u << n) - 1u;
+        if (p + n <= 64u) return uint32_t(lo >> p) & mask;
+        if (p >= 64u) return uint32_t(hi >> (p - 64u)) & mask;
+        return uint32_t((lo >> p) | (hi << (64u - p))) & mask;
     }
 };
 
@@ -173,7 +191,298 @@ void bc4(const uint8_t* b, uint8_t out[16], bool is_signed) {
     for (int i = 0; i < 16; i++) out[i] = uint8_t(v[bits >> (3 * i) & 7]);
 }
 
-enum Kind { kNone, kBc1, kBc1a, kBc2, kBc3, kBc4, kBc4s, kBc5, kBc5s, kBc7, kBc6 };
+inline uint32_t bc6_bits(const uint8_t* b, uint32_t lo, uint32_t n) {
+    if (!n) return 0;
+    uint64_t w0, w1;
+    std::memcpy(&w0, b, 8);
+    std::memcpy(&w1, b + 8, 8);
+    const uint32_t mask = (1u << n) - 1u;
+    if (lo + n <= 64u) return uint32_t(w0 >> lo) & mask;
+    if (lo >= 64u) return uint32_t(w1 >> (lo - 64u)) & mask;
+    return uint32_t((w0 >> lo) | (w1 << (64u - lo))) & mask;
+}
+
+uint32_t bc6_rev(uint32_t v, uint32_t n) {
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if ((v >> i) & 1u) out |= 1u << (n - 1u - i);
+    }
+    return out;
+}
+
+int32_t bc6_sxt(uint32_t v, uint32_t bits) {
+    uint32_t mask = (1u << bits) - 1u;
+    v &= mask;
+    uint32_t sign = 1u << (bits - 1u);
+    return (v & sign) ? int32_t(v | ~mask) : int32_t(v);
+}
+
+int32_t bc6_unq(int32_t val, uint32_t prec, bool is_signed) {
+    if (!is_signed) {
+        uint32_t u = uint32_t(val);
+        if (prec >= 15u) return int32_t(u);
+        if (u == 0u) return 0;
+        if (u == (1u << prec) - 1u) return 0xFFFF;
+        return int32_t(((u << 16) + 0x8000u) >> prec);
+    }
+    if (prec >= 16u) return val;
+    bool neg = val < 0;
+    uint32_t av = uint32_t(neg ? -val : val);
+    uint32_t u = av == 0u ? 0u
+                          : (av >= (1u << (prec - 1u)) - 1u ? 0x7FFFu
+                                                            : ((av << 15) + 0x4000u) >> (prec - 1u));
+    return neg ? -int32_t(u) : int32_t(u);
+}
+
+uint16_t bc6_finish(int32_t comp, bool is_signed) {
+    if (!is_signed) return uint16_t((uint32_t(comp) * 31u) >> 6);
+    int32_t scaled = comp < 0 ? -(((-comp) * 31) >> 5) : (comp * 31) >> 5;
+    return scaled < 0 ? uint16_t(0x8000u | uint32_t(-scaled)) : uint16_t(scaled);
+}
+
+void bc6h(const uint8_t* b, bool is_signed, uint16_t out[16][4]) {
+    uint32_t m2 = b[0] & 3u, m5 = b[0] & 31u;
+    bool two = true, trans = true;
+    uint32_t ep_bits = 10, db[3] = {5, 5, 5};
+    uint32_t rw = 0, gw = 0, bw = 0, rx = 0, gx = 0, bx = 0, ry = 0, gy = 0, by = 0, rz = 0, gz = 0, bz = 0;
+
+    if (m2 == 0) {
+        uint32_t gy4 = bc6_bits(b, 2, 1), by4 = bc6_bits(b, 3, 1), bz4 = bc6_bits(b, 4, 1);
+        rw = bc6_bits(b, 5, 10), gw = bc6_bits(b, 15, 10), bw = bc6_bits(b, 25, 10);
+        rx = bc6_bits(b, 35, 5);
+        uint32_t gz4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4) | (gy4 << 4), gx = bc6_bits(b, 45, 5);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4) | (gz4 << 4), bx = bc6_bits(b, 55, 5);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4) | (by4 << 4), ry = bc6_bits(b, 65, 5);
+        uint32_t bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 5);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4);
+    } else if (m2 == 1) {
+        ep_bits = 7, db[0] = 6, db[1] = 6, db[2] = 6;
+        uint32_t gy5 = bc6_bits(b, 2, 1), gz4 = bc6_bits(b, 3, 1), gz5 = bc6_bits(b, 4, 1);
+        rw = bc6_bits(b, 5, 7);
+        uint32_t bz0 = bc6_bits(b, 12, 1), bz1 = bc6_bits(b, 13, 1), by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 7);
+        uint32_t by5 = bc6_bits(b, 22, 1), bz2 = bc6_bits(b, 23, 1), gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 7);
+        uint32_t bz3 = bc6_bits(b, 32, 1), bz5 = bc6_bits(b, 33, 1), bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 6), gy = bc6_bits(b, 41, 4) | (gy4 << 4) | (gy5 << 5);
+        gx = bc6_bits(b, 45, 6), gz = bc6_bits(b, 51, 4) | (gz4 << 4) | (gz5 << 5);
+        bx = bc6_bits(b, 55, 6), by = bc6_bits(b, 61, 4) | (by4 << 4) | (by5 << 5);
+        ry = bc6_bits(b, 65, 6), rz = bc6_bits(b, 71, 6);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4) | (bz5 << 5);
+    } else if (m5 == 2) {
+        ep_bits = 11, db[0] = 5, db[1] = 4, db[2] = 4;
+        rw = bc6_bits(b, 5, 10) | (bc6_bits(b, 40, 1) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_bits(b, 49, 1) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_bits(b, 59, 1) << 10);
+        rx = bc6_bits(b, 35, 5), gy = bc6_bits(b, 41, 4), gx = bc6_bits(b, 45, 4);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4), bx = bc6_bits(b, 55, 4);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4), ry = bc6_bits(b, 65, 5);
+        uint32_t bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 5);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3);
+    } else if (m5 == 6) {
+        ep_bits = 11, db[0] = 4, db[1] = 5, db[2] = 4;
+        rw = bc6_bits(b, 5, 10) | (bc6_bits(b, 39, 1) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_bits(b, 50, 1) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_bits(b, 59, 1) << 10);
+        rx = bc6_bits(b, 35, 4);
+        uint32_t gz4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4) | (bc6_bits(b, 75, 1) << 4), gx = bc6_bits(b, 45, 5);
+        gz = bc6_bits(b, 51, 4) | (gz4 << 4), bx = bc6_bits(b, 55, 4);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4), ry = bc6_bits(b, 65, 4);
+        uint32_t bz0 = bc6_bits(b, 69, 1), bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 4);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3);
+    } else if (m5 == 10) {
+        ep_bits = 11, db[0] = 4, db[1] = 4, db[2] = 5;
+        rw = bc6_bits(b, 5, 10) | (bc6_bits(b, 39, 1) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_bits(b, 49, 1) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_bits(b, 60, 1) << 10);
+        rx = bc6_bits(b, 35, 4);
+        uint32_t by4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4), gx = bc6_bits(b, 45, 4);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4), bx = bc6_bits(b, 55, 5);
+        by = bc6_bits(b, 61, 4) | (by4 << 4), ry = bc6_bits(b, 65, 4);
+        uint32_t bz1 = bc6_bits(b, 69, 1), bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 4);
+        uint32_t bz4 = bc6_bits(b, 75, 1), bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4);
+    } else if (m5 == 14) {
+        ep_bits = 9, db[0] = 5, db[1] = 5, db[2] = 5;
+        rw = bc6_bits(b, 5, 9);
+        uint32_t by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 9);
+        uint32_t gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 9);
+        uint32_t bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 5);
+        uint32_t gz4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4) | (gy4 << 4), gx = bc6_bits(b, 45, 5);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4) | (gz4 << 4), bx = bc6_bits(b, 55, 5);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4) | (by4 << 4), ry = bc6_bits(b, 65, 5);
+        uint32_t bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 5);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4);
+    } else if (m5 == 18) {
+        ep_bits = 8, db[0] = 6, db[1] = 5, db[2] = 5;
+        rw = bc6_bits(b, 5, 8);
+        uint32_t gz4 = bc6_bits(b, 13, 1), by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 8);
+        uint32_t bz2 = bc6_bits(b, 23, 1), gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 8);
+        uint32_t bz3 = bc6_bits(b, 33, 1), bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 6), gy = bc6_bits(b, 41, 4) | (gy4 << 4), gx = bc6_bits(b, 45, 5);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4) | (gz4 << 4), bx = bc6_bits(b, 55, 5);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4) | (by4 << 4), ry = bc6_bits(b, 65, 6), rz = bc6_bits(b, 71, 6);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4);
+    } else if (m5 == 22) {
+        ep_bits = 8, db[0] = 5, db[1] = 6, db[2] = 5;
+        rw = bc6_bits(b, 5, 8);
+        uint32_t bz0 = bc6_bits(b, 13, 1), by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 8);
+        uint32_t gy5 = bc6_bits(b, 23, 1), gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 8);
+        uint32_t gz5 = bc6_bits(b, 33, 1), bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 5);
+        uint32_t gz4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4) | (gy4 << 4) | (gy5 << 5);
+        gx = bc6_bits(b, 45, 6), gz = bc6_bits(b, 51, 4) | (gz4 << 4) | (gz5 << 5);
+        bx = bc6_bits(b, 55, 5);
+        uint32_t bz1 = bc6_bits(b, 60, 1);
+        by = bc6_bits(b, 61, 4) | (by4 << 4), ry = bc6_bits(b, 65, 5);
+        uint32_t bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 5);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4);
+    } else if (m5 == 26) {
+        ep_bits = 8, db[0] = 5, db[1] = 5, db[2] = 6;
+        rw = bc6_bits(b, 5, 8);
+        uint32_t bz1 = bc6_bits(b, 13, 1), by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 8);
+        uint32_t by5 = bc6_bits(b, 23, 1), gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 8);
+        uint32_t bz5 = bc6_bits(b, 33, 1), bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 5);
+        uint32_t gz4 = bc6_bits(b, 40, 1);
+        gy = bc6_bits(b, 41, 4) | (gy4 << 4), gx = bc6_bits(b, 45, 5);
+        uint32_t bz0 = bc6_bits(b, 50, 1);
+        gz = bc6_bits(b, 51, 4) | (gz4 << 4), bx = bc6_bits(b, 55, 6);
+        by = bc6_bits(b, 61, 4) | (by4 << 4) | (by5 << 5), ry = bc6_bits(b, 65, 5);
+        uint32_t bz2 = bc6_bits(b, 70, 1);
+        rz = bc6_bits(b, 71, 5);
+        uint32_t bz3 = bc6_bits(b, 76, 1);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4) | (bz5 << 5);
+    } else if (m5 == 30) {
+        trans = false, ep_bits = 6, db[0] = 6, db[1] = 6, db[2] = 6;
+        rw = bc6_bits(b, 5, 6);
+        uint32_t gz4 = bc6_bits(b, 11, 1), bz0 = bc6_bits(b, 12, 1), bz1 = bc6_bits(b, 13, 1), by4 = bc6_bits(b, 14, 1);
+        gw = bc6_bits(b, 15, 6);
+        uint32_t gy5 = bc6_bits(b, 21, 1), by5 = bc6_bits(b, 22, 1), bz2 = bc6_bits(b, 23, 1), gy4 = bc6_bits(b, 24, 1);
+        bw = bc6_bits(b, 25, 6);
+        uint32_t gz5 = bc6_bits(b, 31, 1), bz3 = bc6_bits(b, 32, 1), bz5 = bc6_bits(b, 33, 1), bz4 = bc6_bits(b, 34, 1);
+        rx = bc6_bits(b, 35, 6), gy = bc6_bits(b, 41, 4) | (gy4 << 4) | (gy5 << 5);
+        gx = bc6_bits(b, 45, 6), gz = bc6_bits(b, 51, 4) | (gz4 << 4) | (gz5 << 5);
+        bx = bc6_bits(b, 55, 6), by = bc6_bits(b, 61, 4) | (by4 << 4) | (by5 << 5);
+        ry = bc6_bits(b, 65, 6), rz = bc6_bits(b, 71, 6);
+        bz = bz0 | (bz1 << 1) | (bz2 << 2) | (bz3 << 3) | (bz4 << 4) | (bz5 << 5);
+    } else if (m5 == 3) {
+        two = false, trans = false, ep_bits = 10, db[0] = 10, db[1] = 10, db[2] = 10;
+        rw = bc6_bits(b, 5, 10), gw = bc6_bits(b, 15, 10), bw = bc6_bits(b, 25, 10);
+        rx = bc6_bits(b, 35, 10), gx = bc6_bits(b, 45, 10), bx = bc6_bits(b, 55, 10);
+    } else if (m5 == 7) {
+        two = false, ep_bits = 11, db[0] = 9, db[1] = 9, db[2] = 9;
+        rw = bc6_bits(b, 5, 10) | (bc6_bits(b, 44, 1) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_bits(b, 54, 1) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_bits(b, 64, 1) << 10);
+        rx = bc6_bits(b, 35, 9), gx = bc6_bits(b, 45, 9), bx = bc6_bits(b, 55, 9);
+    } else if (m5 == 11) {
+        two = false, ep_bits = 12, db[0] = 8, db[1] = 8, db[2] = 8;
+        rw = bc6_bits(b, 5, 10) | (bc6_rev(bc6_bits(b, 43, 2), 2) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_rev(bc6_bits(b, 53, 2), 2) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_rev(bc6_bits(b, 63, 2), 2) << 10);
+        rx = bc6_bits(b, 35, 8), gx = bc6_bits(b, 45, 8), bx = bc6_bits(b, 55, 8);
+    } else if (m5 == 15) {
+        two = false, ep_bits = 16, db[0] = 4, db[1] = 4, db[2] = 4;
+        rw = bc6_bits(b, 5, 10) | (bc6_rev(bc6_bits(b, 39, 6), 6) << 10);
+        gw = bc6_bits(b, 15, 10) | (bc6_rev(bc6_bits(b, 49, 6), 6) << 10);
+        bw = bc6_bits(b, 25, 10) | (bc6_rev(bc6_bits(b, 59, 6), 6) << 10);
+        rx = bc6_bits(b, 35, 4), gx = bc6_bits(b, 45, 4), bx = bc6_bits(b, 55, 4);
+    } else {
+        for (int i = 0; i < 16; i++) out[i][0] = 0, out[i][1] = 0, out[i][2] = 0, out[i][3] = 0x3C00;
+        return;
+    }
+
+    int32_t ep[4][3] = {
+        {int32_t(rw), int32_t(gw), int32_t(bw)},
+        {int32_t(rx), int32_t(gx), int32_t(bx)},
+        {int32_t(ry), int32_t(gy), int32_t(by)},
+        {int32_t(rz), int32_t(gz), int32_t(bz)},
+    };
+    uint32_t n_ep = two ? 4u : 2u, mask = (1u << ep_bits) - 1u;
+    if (is_signed) {
+        for (uint32_t c = 0; c < 3; c++) ep[0][c] = bc6_sxt(uint32_t(ep[0][c]), ep_bits);
+    }
+    if (trans) {
+        for (uint32_t i = 1; i < n_ep; i++) {
+            for (uint32_t c = 0; c < 3; c++) {
+                uint32_t sum = (uint32_t(ep[0][c]) + uint32_t(bc6_sxt(uint32_t(ep[i][c]), db[c]))) & mask;
+                ep[i][c] = is_signed ? bc6_sxt(sum, ep_bits) : int32_t(sum);
+            }
+        }
+    } else if (is_signed) {
+        for (uint32_t i = 1; i < n_ep; i++) {
+            for (uint32_t c = 0; c < 3; c++) ep[i][c] = bc6_sxt(uint32_t(ep[i][c]), ep_bits);
+        }
+    }
+    for (uint32_t i = 0; i < n_ep; i++) {
+        for (uint32_t c = 0; c < 3; c++) ep[i][c] = bc6_unq(ep[i][c], ep_bits, is_signed);
+    }
+    if (two) {
+        uint32_t part = bc6_bits(b, 77, 5), pos = 82;
+        uint16_t p_mask = kPart2[part];
+        uint8_t anchor1 = kAnchor2[part];
+        for (uint32_t i = 0; i < 16; i++) {
+            uint32_t sub = (p_mask >> i) & 1u;
+            uint32_t ib = (i == 0 || i == anchor1) ? 2u : 3u;
+            uint32_t idx = bc6_bits(b, pos, ib);
+            pos += ib;
+            int32_t w = kWeights3[idx];
+            const int32_t* a = ep[sub * 2u];
+            const int32_t* b2 = ep[sub * 2u + 1u];
+            for (int c = 0; c < 3; c++) out[i][c] = bc6_finish((a[c] * (64 - w) + b2[c] * w + 32) >> 6, is_signed);
+            out[i][3] = 0x3C00;
+        }
+    } else {
+        uint32_t pos = 65;
+        for (uint32_t i = 0; i < 16; i++) {
+            uint32_t ib = i == 0 ? 3u : 4u;
+            uint32_t idx = bc6_bits(b, pos, ib);
+            pos += ib;
+            int32_t w = kWeights4[idx];
+            for (int c = 0; c < 3; c++)
+                out[i][c] = bc6_finish((ep[0][c] * (64 - w) + ep[1][c] * w + 32) >> 6, is_signed);
+            out[i][3] = 0x3C00;
+        }
+    }
+}
+
+enum Kind { kNone, kBc1, kBc1a, kBc2, kBc3, kBc4, kBc4s, kBc5, kBc5s, kBc7, kBc6s, kBc6u };
 
 Kind kind(uint32_t nvn) {
     switch (nvn) {
@@ -186,25 +495,814 @@ Kind kind(uint32_t nvn) {
         case 0x4b: return kBc5;
         case 0x4c: return kBc5s;
         case 0x4d: case 0x4e: return kBc7;
-        case 0x4f: case 0x50: return kBc6;
+        case 0x4f: return kBc6s;
+        case 0x50: return kBc6u;
         default: return kNone;
     }
 }
+
+// ---- Direct BC1/BC1a/BC3 -> native ASTC 4x4 transcoder (Mali hardware compression: 1 B/px vs 4 B/px RGBA8) ----
+struct AstcLut {
+    uint8_t trit_enc[243]{};
+    struct C48 {
+        uint8_t digit;
+        uint8_t low4;
+        uint8_t val;
+    };
+    C48 c48[256]{};
+};
+
+const AstcLut& astc_lut() {
+    static const AstcLut lut = [] {
+        AstcLut t{};
+        std::memset(t.trit_enc, 0xFF, sizeof(t.trit_enc));
+        auto bit = [](uint32_t v, int i) -> uint32_t { return (v >> i) & 1u; };
+        for (uint32_t b = 0; b < 256; b++) {
+            uint32_t c, t3, t4;
+            if (((b >> 2) & 7u) == 7u) {
+                c = ((b >> 5) & 7u) << 2 | (b & 3u);
+                t4 = 2;
+                t3 = 2;
+            } else {
+                c = b & 0x1Fu;
+                if (((b >> 5) & 3u) == 3u) t4 = 2, t3 = bit(b, 7);
+                else t4 = bit(b, 7), t3 = (b >> 5) & 3u;
+            }
+            uint32_t t0, t1, t2;
+            if ((c & 3u) == 3u) t2 = 2, t1 = bit(c, 4), t0 = (bit(c, 3) << 1) | (bit(c, 2) & ~bit(c, 3) & 1u);
+            else if (((c >> 2) & 3u) == 3u) t2 = 2, t1 = 2, t0 = c & 3u;
+            else t2 = bit(c, 4), t1 = (c >> 2) & 3u, t0 = (bit(c, 1) << 1) | (bit(c, 0) & ~bit(c, 1) & 1u);
+            const uint32_t idx = (((t4 * 3u + t3) * 3u + t2) * 3u + t1) * 3u + t0;
+            if (idx < 243u && t.trit_enc[idx] == 0xFF) t.trit_enc[idx] = uint8_t(b);
+        }
+        // Unquantized values for ASTC crange=13 (trits=1, bits=4 -> 48 levels).
+        AstcLut::C48 vals[48];
+        int nv = 0;
+        for (uint32_t d = 0; d < 3; d++) {
+            for (uint32_t low = 0; low < 16; low++) {
+                const uint32_t a = (low & 1u) ? 0x1FFu : 0u;
+                const uint32_t bits = low >> 1;
+                const uint32_t bv = (bits << 6) | bits;
+                const uint32_t tv = (d * 22u + bv) ^ a;
+                const uint8_t u = uint8_t((a & 0x80u) | (tv >> 2));
+                vals[nv++] = {uint8_t(d), uint8_t(low), u};
+            }
+        }
+        for (int v = 0; v < 256; v++) {
+            int best = 0, berr = 999;
+            for (int j = 0; j < 48; j++) {
+                int err = std::abs(int(vals[j].val) - v);
+                if (err < berr) berr = err, best = j;
+            }
+            t.c48[v] = vals[best];
+        }
+        return t;
+    }();
+    return lut;
+}
+
+inline uint64_t astc_rev64(uint64_t v) {
+    v = ((v >> 1) & 0x5555555555555555ull) | ((v & 0x5555555555555555ull) << 1);
+    v = ((v >> 2) & 0x3333333333333333ull) | ((v & 0x3333333333333333ull) << 2);
+    v = ((v >> 4) & 0x0F0F0F0F0F0F0F0Full) | ((v & 0x0F0F0F0F0F0F0F0Full) << 4);
+    v = ((v >> 8) & 0x00FF00FF00FF00FFull) | ((v & 0x00FF00FF00FF00FFull) << 8);
+    v = ((v >> 16) & 0x0000FFFF0000FFFFull) | ((v & 0x0000FFFF0000FFFFull) << 16);
+    return (v >> 32) | (v << 32);
+}
+
+inline void expand565_rgb(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
+    uint32_t rv = c >> 11, gv = (c >> 5) & 63u, bv = c & 31u;
+    r = uint8_t((rv << 3) | (rv >> 2));
+    g = uint8_t((gv << 2) | (gv >> 4));
+    b = uint8_t((bv << 3) | (bv >> 2));
+}
+
+inline void write_astc128(uint64_t w0, uint64_t w1, uint8_t out[16]) {
+    std::memcpy(out, &w0, 8);
+    std::memcpy(out + 8, &w1, 8);
+}
+
+// Single-plane 4x4 ASTC (mode 0x042, 2-bit weights {0,21,43,64}, 8-bit endpoints) for 4-color opaque BC1.
+inline void emit_astc_rgb4(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1,
+                           uint32_t cbits, uint8_t out[16]) {
+    const bool swap = (int(r1) + g1 + b1) < (int(r0) + g0 + b0);
+    if (swap) std::swap(r0, r1), std::swap(g0, g1), std::swap(b0, b1);
+    const uint64_t hdr = 0x042ull | (8ull << 13);
+    const uint64_t ep = uint64_t(r0) | (uint64_t(r1) << 8) | (uint64_t(g0) << 16) |
+                        (uint64_t(g1) << 24) | (uint64_t(b0) << 32) | (uint64_t(b1) << 40);
+    const uint64_t w0 = hdr | (ep << 17);
+    const uint32_t ep_hi = b1 >> 7;  // bit 64 of val128 (bit 47 of ep shifted by 17 -> bit 64)
+    static constexpr uint32_t kMap[2][4] = {{0, 3, 1, 2}, {3, 0, 2, 1}};
+    const uint32_t* mp = kMap[swap ? 1 : 0];
+    uint32_t w32 = 0;
+    for (int i = 0; i < 16; i++) w32 |= mp[(cbits >> (2 * i)) & 3u] << (2 * i);
+    const uint64_t w1 = uint64_t(ep_hi) | astc_rev64(uint64_t(w32));
+    write_astc128(w0, w1, out);
+}
+
+// Single-plane 4x4 ASTC (mode 0x042, 2-bit weights, CEM=12 RGBA direct, 8-bit endpoints) for constant-alpha BC3/BC1a.
+inline void emit_astc_rgba4(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                            uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1,
+                            uint32_t w32, uint8_t out[16]) {
+    const bool swap = (int(r1) + g1 + b1) < (int(r0) + g0 + b0);
+    if (swap) {
+        std::swap(r0, r1), std::swap(g0, g1), std::swap(b0, b1), std::swap(a0, a1);
+        w32 ^= 0xFFFFFFFFu;
+    }
+    const uint64_t hdr = 0x042ull | (12ull << 13);
+    const uint64_t ep_lo = uint64_t(r0) | (uint64_t(r1) << 8) | (uint64_t(g0) << 16) |
+                           (uint64_t(g1) << 24) | (uint64_t(b0) << 32) | (uint64_t(b1) << 40);
+    const uint64_t w0 = hdr | (ep_lo << 17);
+    const uint64_t ep_hi = (uint64_t(b1) >> 7) | (uint64_t(a0) << 1) | (uint64_t(a1) << 9);  // bits 64..80
+    const uint64_t w1 = ep_hi | astc_rev64(uint64_t(w32));
+    write_astc128(w0, w1, out);
+}
+
+// Pack 8 crange=13 (48-level) endpoint values into 45 bits for dual-plane ASTC 4x4 (mode 0x442, CEM=12, CCS=3).
+inline uint64_t pack_c48_ep8(const AstcLut& lut, const AstcLut::C48 ep[8]) {
+    auto pack5 = [&](const AstcLut::C48 v[5]) -> uint64_t {
+        const uint32_t idx = (((uint32_t(v[4].digit) * 3u + v[3].digit) * 3u + v[2].digit) * 3u + v[1].digit) * 3u + v[0].digit;
+        const uint32_t tb = lut.trit_enc[idx];
+        uint64_t o = 0;
+        o |= uint64_t(v[0].low4) | (uint64_t(tb & 3u) << 4);
+        o |= (uint64_t(v[1].low4) << 6) | (uint64_t((tb >> 2) & 3u) << 10);
+        o |= (uint64_t(v[2].low4) << 12) | (uint64_t((tb >> 4) & 1u) << 16);
+        o |= (uint64_t(v[3].low4) << 17) | (uint64_t((tb >> 5) & 3u) << 21);
+        o |= (uint64_t(v[4].low4) << 23) | (uint64_t((tb >> 7) & 1u) << 27);
+        return o;
+    };
+    const uint64_t g0 = pack5(ep);
+    AstcLut::C48 tail[5] = {ep[5], ep[6], ep[7], {0, 0, 0}, {0, 0, 0}};
+    const uint64_t g1 = pack5(tail) & ((1ull << 17) - 1ull);
+    return g0 | (g1 << 28);
+}
+
+void bc1_to_astc4x4(const uint8_t* b, bool alpha, uint8_t out[16]) {
+    const uint16_t c0 = uint16_t(b[0] | (b[1] << 8));
+    const uint16_t c1 = uint16_t(b[2] | (b[3] << 8));
+    const uint32_t cbits = uint32_t(b[4] | (b[5] << 8) | (b[6] << 16) | (uint32_t(b[7]) << 24));
+    uint8_t r0, g0, b0, r1, g1, b1;
+    expand565_rgb(c0, r0, g0, b0);
+    expand565_rgb(c1, r1, g1, b1);
+    if (c0 > c1) {
+        emit_astc_rgb4(r0, g0, b0, r1, g1, b1, cbits, out);
+        return;
+    }
+    // 3-color + index 3 (transparent black if alpha, opaque black if !alpha)
+    bool has_idx3 = false;
+    for (int i = 0; i < 16; i++) {
+        if (((cbits >> (2 * i)) & 3u) == 3u) {
+            has_idx3 = true;
+            break;
+        }
+    }
+    if (!has_idx3) {
+        // Exact 3-color opaque using mode 0x051 (wrange=1 trits {0,32,64} = 0, 1/2, 1; 8-bit endpoints).
+        const AstcLut& lut = astc_lut();
+        const bool swap = (int(r1) + g1 + b1) < (int(r0) + g0 + b0);
+        if (swap) std::swap(r0, r1), std::swap(g0, g1), std::swap(b0, b1);
+        const uint64_t hdr = 0x051ull | (8ull << 13);
+        const uint64_t ep = uint64_t(r0) | (uint64_t(r1) << 8) | (uint64_t(g0) << 16) |
+                            (uint64_t(g1) << 24) | (uint64_t(b0) << 32) | (uint64_t(b1) << 40);
+        const uint64_t w0 = hdr | (ep << 17);
+        const uint32_t ep_hi = b1 >> 7;
+        uint8_t ts[16];
+        for (int i = 0; i < 16; i++) {
+            uint32_t idx = (cbits >> (2 * i)) & 3u;
+            uint8_t tr = (idx == 0) ? 0u : (idx == 1) ? 2u : 1u;
+            if (swap) tr = uint8_t(2u - tr);
+            ts[i] = tr;
+        }
+        auto enc5 = [&](int o) -> uint32_t {
+            uint32_t k = (((uint32_t(ts[o + 4]) * 3u + ts[o + 3]) * 3u + ts[o + 2]) * 3u + ts[o + 1]) * 3u + ts[o];
+            return lut.trit_enc[k];
+        };
+        const uint32_t w26 = enc5(0) | (enc5(5) << 8) | (enc5(10) << 16) |
+                             ((uint32_t(lut.trit_enc[ts[15]]) & 3u) << 24);
+        const uint64_t w1 = uint64_t(ep_hi) | astc_rev64(uint64_t(w26));
+        write_astc128(w0, w1, out);
+        return;
+    }
+    if (c0 == c1) {
+        // Exact 2-value block: index 3 = (0,0,0, alpha?0:255), others = (r0,g0,b0,255).
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) {
+            uint32_t w = (((cbits >> (2 * i)) & 3u) == 3u) ? 0u : 3u;
+            w32 |= w << (2 * i);
+        }
+        emit_astc_rgba4(0, 0, 0, alpha ? 0 : 255, r0, g0, b0, 255, w32, out);
+        return;
+    }
+    if (!alpha) {
+        // Opaque BC1 with index 3 = (0,0,0,255): interpolate from black to c1.
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) {
+            uint32_t idx = (cbits >> (2 * i)) & 3u;
+            uint32_t w = (idx == 3u) ? 0u : (idx == 1u) ? 3u : (idx == 2u) ? 2u : 1u;
+            w32 |= w << (2 * i);
+        }
+        emit_astc_rgba4(0, 0, 0, 255, r1, g1, b1, 255, w32, out);
+        return;
+    }
+    // BC1a with c0 < c1 and transparent index 3: dual-plane ASTC 4x4 (mode 0x442, CEM=12, CCS=3).
+    const AstcLut& lut = astc_lut();
+    AstcLut::C48 qr0 = lut.c48[r0], qr1 = lut.c48[r1];
+    AstcLut::C48 qg0 = lut.c48[g0], qg1 = lut.c48[g1];
+    AstcLut::C48 qb0 = lut.c48[b0], qb1 = lut.c48[b1];
+    AstcLut::C48 qa0 = lut.c48[0], qa1 = lut.c48[255];
+    const bool swap = (int(qr1.val) + qg1.val + qb1.val) < (int(qr0.val) + qg0.val + qb0.val);
+    if (swap) std::swap(qr0, qr1), std::swap(qg0, qg1), std::swap(qb0, qb1);
+    const AstcLut::C48 ep[8] = {qr0, qr1, qg0, qg1, qb0, qb1, qa0, qa1};
+    const uint64_t w0 = 0x442ull | (12ull << 13) | (pack_c48_ep8(lut, ep) << 17) | (3ull << 62);
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t idx = (cbits >> (2 * i)) & 3u;
+        uint32_t cw = (idx == 1u) ? 3u : (idx == 2u) ? 1u : 0u;
+        if (swap) cw ^= 3u;
+        uint32_t aw = (idx == 3u) ? 0u : 3u;
+        w64 |= uint64_t(cw | (aw << 2)) << (4 * i);
+    }
+    write_astc128(w0, astc_rev64(w64), out);
+}
+
+bool bc3_to_astc4x4(const uint8_t* b, uint8_t out[16]) {
+    uint8_t a[16];
+    bc4(b, a, false);
+    uint8_t amin = a[0], amax = a[0];
+    for (int i = 1; i < 16; i++) {
+        if (a[i] < amin) amin = a[i];
+        if (a[i] > amax) amax = a[i];
+    }
+    const uint16_t c0 = uint16_t(b[8] | (b[9] << 8));
+    const uint16_t c1 = uint16_t(b[10] | (b[11] << 8));
+    const uint32_t cbits = uint32_t(b[12] | (b[13] << 8) | (b[14] << 16) | (uint32_t(b[15]) << 24));
+    uint8_t r0, g0, b0, r1, g1, b1;
+    expand565_rgb(c0, r0, g0, b0);
+    expand565_rgb(c1, r1, g1, b1);
+    if (amin == 255 && amax == 255) {
+        emit_astc_rgb4(r0, g0, b0, r1, g1, b1, cbits, out);
+        return true;
+    }
+    if (amin == amax) {
+        static constexpr uint32_t kMap[4] = {0, 3, 1, 2};
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) w32 |= kMap[(cbits >> (2 * i)) & 3u] << (2 * i);
+        emit_astc_rgba4(r0, g0, b0, amin, r1, g1, b1, amin, w32, out);
+        return false;
+    }
+    const AstcLut& lut = astc_lut();
+    AstcLut::C48 qr0 = lut.c48[r0], qr1 = lut.c48[r1];
+    AstcLut::C48 qg0 = lut.c48[g0], qg1 = lut.c48[g1];
+    AstcLut::C48 qb0 = lut.c48[b0], qb1 = lut.c48[b1];
+    AstcLut::C48 qa0 = lut.c48[amin], qa1 = lut.c48[amax];
+    const bool swap = (int(qr1.val) + qg1.val + qb1.val) < (int(qr0.val) + qg0.val + qb0.val);
+    if (swap) std::swap(qr0, qr1), std::swap(qg0, qg1), std::swap(qb0, qb1);
+    const AstcLut::C48 ep[8] = {qr0, qr1, qg0, qg1, qb0, qb1, qa0, qa1};
+    const uint64_t w0 = 0x442ull | (12ull << 13) | (pack_c48_ep8(lut, ep) << 17) | (3ull << 62);
+    static constexpr uint32_t kMap[2][4] = {{0, 3, 1, 2}, {3, 0, 2, 1}};
+    const uint32_t* mp = kMap[swap ? 1 : 0];
+    const uint32_t span = uint32_t(amax - amin);
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        const uint32_t cw = mp[(cbits >> (2 * i)) & 3u];
+        uint32_t aw = (3u * uint32_t(a[i] - amin) + (span >> 1)) / span;
+        if (aw > 3u) aw = 3u;
+        w64 |= uint64_t(cw | (aw << 2)) << (4 * i);
+    }
+    write_astc128(w0, astc_rev64(w64), out);
+    return false;
+}
+
+// Single-plane 4x4 ASTC (mode 0x053, 3-bit weights, CEM=8 RGB direct, 8-bit endpoints) for opaque BC7 blocks.
+inline void emit_astc_rgb8(uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1,
+                           uint64_t w48, uint8_t out[16]) {
+    if ((int(r1) + g1 + b1) < (int(r0) + g0 + b0)) {
+        std::swap(r0, r1), std::swap(g0, g1), std::swap(b0, b1);
+        w48 ^= 0x0000FFFFFFFFFFFFull;
+    }
+    const uint64_t hdr = 0x053ull | (8ull << 13);
+    const uint64_t ep = uint64_t(r0) | (uint64_t(r1) << 8) | (uint64_t(g0) << 16) |
+                        (uint64_t(g1) << 24) | (uint64_t(b0) << 32) | (uint64_t(b1) << 40);
+    const uint64_t w0 = hdr | (ep << 17);
+    const uint64_t w1 = uint64_t(b1 >> 7) | astc_rev64(w48);
+    write_astc128(w0, w1, out);
+}
+
+// CPU fallback BC7 -> native ASTC 4x4 encoder (matches GPU compute kBc7AstcTranscodeSpirv:
+// void-extent for solid blocks, 1-plane 3-bit RGB / 2-bit RGBA + 2-plane 2-bit dual-channel C48).
+bool bc7_to_astc4x4(const uint8_t* b, uint8_t out[16]) {
+    uint8_t px[16][4];
+    bc7(b, px);
+    uint8_t cmin[4] = {px[0][0], px[0][1], px[0][2], px[0][3]};
+    uint8_t cmax[4] = {px[0][0], px[0][1], px[0][2], px[0][3]};
+    for (int i = 1; i < 16; i++) {
+        for (int c = 0; c < 4; c++) {
+            if (px[i][c] < cmin[c]) cmin[c] = px[i][c];
+            if (px[i][c] > cmax[c]) cmax[c] = px[i][c];
+        }
+    }
+    const bool all_opaque = (cmin[3] == 255);
+    if (cmin[0] == cmax[0] && cmin[1] == cmax[1] && cmin[2] == cmax[2] && cmin[3] == cmax[3]) {
+        const uint64_t w0 = 0xFFFFFDFCull | (0xFFFFFFFFull << 32);
+        const uint64_t w1 = uint64_t(uint32_t(cmin[0]) * 257u) |
+                            (uint64_t(uint32_t(cmin[1]) * 257u) << 16) |
+                            (uint64_t(uint32_t(cmin[2]) * 257u) << 32) |
+                            (uint64_t(uint32_t(cmin[3]) * 257u) << 48);
+        write_astc128(w0, w1, out);
+        return all_opaque;
+    }
+
+    const AstcLut& lut = astc_lut();
+    auto fit_dual = [&](int ccs, uint8_t dst[16]) -> float {
+        float mean[4] = {};
+        for (int i = 0; i < 16; i++)
+            for (int c = 0; c < 4; c++) mean[c] += float(px[i][c]);
+        for (int c = 0; c < 4; c++) mean[c] *= (1.0f / 16.0f);
+        int p0 = 0;
+        float best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                if (c == ccs) continue;
+                float v = float(px[i][c]) - mean[c];
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p0 = i;
+        }
+        int p1 = p0;
+        best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                if (c == ccs) continue;
+                float v = float(px[i][c]) - float(px[p0][c]);
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p1 = i;
+        }
+        float axis[4] = {};
+        float axis_len2 = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            if (c == ccs) continue;
+            axis[c] = float(px[p1][c]) - float(px[p0][c]);
+            axis_len2 += axis[c] * axis[c];
+        }
+        int i0 = 0, i1 = 0;
+        if (axis_len2 > 0.5f) {
+            float mn = 1e30f, mx = -1e30f;
+            for (int i = 0; i < 16; i++) {
+                float pr = 0.0f;
+                for (int c = 0; c < 4; c++)
+                    if (c != ccs) pr += float(px[i][c]) * axis[c];
+                if (pr < mn) mn = pr, i0 = i;
+                if (pr > mx) mx = pr, i1 = i;
+            }
+        }
+        AstcLut::C48 q0[4], q1[4];
+        for (int c = 0; c < 4; c++) {
+            uint8_t v0 = (c == ccs) ? cmin[c] : px[i0][c];
+            uint8_t v1 = (c == ccs) ? cmax[c] : px[i1][c];
+            q0[c] = lut.c48[v0];
+            q1[c] = lut.c48[v1];
+        }
+        float pd[4] = {}, pden = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            if (c == ccs) continue;
+            pd[c] = float(q1[c].val) - float(q0[c].val);
+            pden += pd[c] * pd[c];
+        }
+        if (pden < 1.0f) pden = 1.0f;
+        const float cd = std::max(1.0f, float(q1[ccs].val) - float(q0[ccs].val));
+        uint64_t w64 = 0;
+        float err = 0.0f;
+        for (int i = 0; i < 16; i++) {
+            float num = 0.0f;
+            for (int c = 0; c < 4; c++)
+                if (c != ccs) num += (float(px[i][c]) - float(q0[c].val)) * pd[c];
+            int pw = int(std::clamp(num / pden * 3.0f + 0.5f, 0.0f, 3.0f));
+            int cw = int(std::clamp((float(px[i][ccs]) - float(q0[ccs].val)) / cd * 3.0f + 0.5f, 0.0f, 3.0f));
+            w64 |= uint64_t(uint32_t(pw) | (uint32_t(cw) << 2)) << (4 * i);
+            for (int c = 0; c < 4; c++) {
+                const uint32_t w = (c == ccs) ? kWeights2[cw] : kWeights2[pw];
+                const float dec = (float(64u - w) * float(q0[c].val) + float(w) * float(q1[c].val)) * (1.0f / 64.0f);
+                const float diff = float(px[i][c]) - dec;
+                err += diff * diff;
+            }
+        }
+        if (int(q1[0].val) + q1[1].val + q1[2].val < int(q0[0].val) + q0[1].val + q0[2].val) {
+            for (int c = 0; c < 4; c++) std::swap(q0[c], q1[c]);
+            w64 ^= 0xFFFFFFFFFFFFFFFFull;
+        }
+        const AstcLut::C48 ep[8] = {q0[0], q1[0], q0[1], q1[1], q0[2], q1[2], q0[3], q1[3]};
+        const uint64_t w0 = 0x442ull | (12ull << 13) | (pack_c48_ep8(lut, ep) << 17) | (uint64_t(ccs) << 62);
+        write_astc128(w0, astc_rev64(w64), dst);
+        return err;
+    };
+
+    if (all_opaque) {
+        float mean[3] = {};
+        for (int i = 0; i < 16; i++)
+            for (int c = 0; c < 3; c++) mean[c] += float(px[i][c]);
+        for (int c = 0; c < 3; c++) mean[c] *= (1.0f / 16.0f);
+        int p0 = 0;
+        float best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                float v = float(px[i][c]) - mean[c];
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p0 = i;
+        }
+        int p1 = p0;
+        best_d = -1.0f;
+        for (int i = 0; i < 16; i++) {
+            float d = 0.0f;
+            for (int c = 0; c < 3; c++) {
+                float v = float(px[i][c]) - float(px[p0][c]);
+                d += v * v;
+            }
+            if (d > best_d) best_d = d, p1 = i;
+        }
+        float axis[3] = {float(px[p1][0]) - float(px[p0][0]),
+                         float(px[p1][1]) - float(px[p0][1]),
+                         float(px[p1][2]) - float(px[p0][2])};
+        int i0 = 0, i1 = 0;
+        if (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2] > 0.5f) {
+            float mn = 1e30f, mx = -1e30f;
+            for (int i = 0; i < 16; i++) {
+                float pr = float(px[i][0]) * axis[0] + float(px[i][1]) * axis[1] + float(px[i][2]) * axis[2];
+                if (pr < mn) mn = pr, i0 = i;
+                if (pr > mx) mx = pr, i1 = i;
+            }
+        }
+        float e0[3] = {float(px[i0][0]), float(px[i0][1]), float(px[i0][2])};
+        float e1[3] = {float(px[i1][0]), float(px[i1][1]), float(px[i1][2])};
+        for (int it = 0; it < 2; it++) {
+            float d[3] = {e1[0] - e0[0], e1[1] - e0[1], e1[2] - e0[2]};
+            float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            float a00 = 0.0f, a01 = 0.0f, a11 = 0.0f;
+            float b0[3] = {}, b1[3] = {};
+            for (int i = 0; i < 16; i++) {
+                float t = ((float(px[i][0]) - e0[0]) * d[0] + (float(px[i][1]) - e0[1]) * d[1] +
+                           (float(px[i][2]) - e0[2]) * d[2]) / den;
+                int wi = int(std::clamp(t * 7.0f + 0.5f, 0.0f, 7.0f));
+                float fw = float(kWeights3[wi]) * (1.0f / 64.0f), iw = 1.0f - fw;
+                a00 += iw * iw; a01 += iw * fw; a11 += fw * fw;
+                for (int c = 0; c < 3; c++) b0[c] += iw * float(px[i][c]), b1[c] += fw * float(px[i][c]);
+            }
+            float det = a00 * a11 - a01 * a01;
+            if (det > 1e-4f) {
+                float inv = 1.0f / det;
+                for (int c = 0; c < 3; c++) {
+                    e0[c] = std::clamp(std::floor((a11 * b0[c] - a01 * b1[c]) * inv + 0.5f), 0.0f, 255.0f);
+                    e1[c] = std::clamp(std::floor((-a01 * b0[c] + a00 * b1[c]) * inv + 0.5f), 0.0f, 255.0f);
+                }
+            }
+        }
+        uint8_t u0[3] = {uint8_t(e0[0] + 0.5f), uint8_t(e0[1] + 0.5f), uint8_t(e0[2] + 0.5f)};
+        uint8_t u1[3] = {uint8_t(e1[0] + 0.5f), uint8_t(e1[1] + 0.5f), uint8_t(e1[2] + 0.5f)};
+        float d[3] = {float(u1[0]) - float(u0[0]), float(u1[1]) - float(u0[1]), float(u1[2]) - float(u0[2])};
+        float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        uint64_t w48 = 0;
+        float err_1p = 0.0f, ch_err[3] = {};
+        for (int i = 0; i < 16; i++) {
+            float t = ((float(px[i][0]) - float(u0[0])) * d[0] + (float(px[i][1]) - float(u0[1])) * d[1] +
+                       (float(px[i][2]) - float(u0[2])) * d[2]) / den;
+            uint32_t wi = uint32_t(std::clamp(t * 7.0f + 0.5f, 0.0f, 7.0f));
+            w48 |= uint64_t(wi) << (3 * i);
+            const uint32_t w = kWeights3[wi];
+            for (int c = 0; c < 3; c++) {
+                float dec = (float(64u - w) * float(u0[c]) + float(w) * float(u1[c])) * (1.0f / 64.0f);
+                float df = float(px[i][c]) - dec;
+                ch_err[c] += df * df;
+                err_1p += df * df;
+            }
+        }
+        emit_astc_rgb8(u0[0], u0[1], u0[2], u1[0], u1[1], u1[2], w48, out);
+        if (err_1p > 1200.0f) {
+            int best_ccs = (ch_err[1] >= ch_err[0] && ch_err[1] >= ch_err[2]) ? 1
+                           : (ch_err[2] >= ch_err[0]) ? 2 : 0;
+            uint8_t cand[16];
+            if (fit_dual(best_ccs, cand) < err_1p) std::memcpy(out, cand, 16);
+        }
+        return true;
+    }
+
+    // Non-opaque block: try 1-plane 2-bit RGBA vs 2-plane (alpha separate).
+    float mean[4] = {};
+    for (int i = 0; i < 16; i++)
+        for (int c = 0; c < 4; c++) mean[c] += float(px[i][c]);
+    for (int c = 0; c < 4; c++) mean[c] *= (1.0f / 16.0f);
+    int p0 = 0;
+    float best_d = -1.0f;
+    for (int i = 0; i < 16; i++) {
+        float d = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            float v = float(px[i][c]) - mean[c];
+            d += v * v;
+        }
+        if (d > best_d) best_d = d, p0 = i;
+    }
+    int p1 = p0;
+    best_d = -1.0f;
+    for (int i = 0; i < 16; i++) {
+        float d = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            float v = float(px[i][c]) - float(px[p0][c]);
+            d += v * v;
+        }
+        if (d > best_d) best_d = d, p1 = i;
+    }
+    float axis[4] = {}, axis_len2 = 0.0f;
+    for (int c = 0; c < 4; c++) {
+        axis[c] = float(px[p1][c]) - float(px[p0][c]);
+        axis_len2 += axis[c] * axis[c];
+    }
+    int i0 = 0, i1 = 0;
+    if (axis_len2 > 0.5f) {
+        float mn = 1e30f, mx = -1e30f;
+        for (int i = 0; i < 16; i++) {
+            float pr = float(px[i][0]) * axis[0] + float(px[i][1]) * axis[1] +
+                       float(px[i][2]) * axis[2] + float(px[i][3]) * axis[3];
+            if (pr < mn) mn = pr, i0 = i;
+            if (pr > mx) mx = pr, i1 = i;
+        }
+    }
+    uint8_t u0[4] = {px[i0][0], px[i0][1], px[i0][2], px[i0][3]};
+    uint8_t u1[4] = {px[i1][0], px[i1][1], px[i1][2], px[i1][3]};
+    float d[4] = {float(u1[0]) - float(u0[0]), float(u1[1]) - float(u0[1]),
+                  float(u1[2]) - float(u0[2]), float(u1[3]) - float(u0[3])};
+    float den = std::max(1.0f, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3]);
+    uint32_t w32 = 0;
+    float err_1p = 0.0f;
+    for (int i = 0; i < 16; i++) {
+        float t = ((float(px[i][0]) - float(u0[0])) * d[0] + (float(px[i][1]) - float(u0[1])) * d[1] +
+                   (float(px[i][2]) - float(u0[2])) * d[2] + (float(px[i][3]) - float(u0[3])) * d[3]) / den;
+        uint32_t wi = uint32_t(std::clamp(t * 3.0f + 0.5f, 0.0f, 3.0f));
+        w32 |= wi << (2 * i);
+        const uint32_t w = kWeights2[wi];
+        for (int c = 0; c < 4; c++) {
+            float dec = (float(64u - w) * float(u0[c]) + float(w) * float(u1[c])) * (1.0f / 64.0f);
+            float df = float(px[i][c]) - dec;
+            err_1p += df * df;
+        }
+    }
+    emit_astc_rgba4(u0[0], u0[1], u0[2], u0[3], u1[0], u1[1], u1[2], u1[3], w32, out);
+    if (cmin[3] != cmax[3] && err_1p > 400.0f) {
+        uint8_t cand[16];
+        if (fit_dual(3, cand) < err_1p) std::memcpy(out, cand, 16);
+    }
+    return false;
+}
+
+void decode_rows(Kind k, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t bw, uint32_t bh,
+                 uint32_t bytes, uint32_t block_size, uint32_t row_begin, uint32_t row_end, uint8_t* out,
+                 bool astc_out, std::atomic<bool>* has_transp) {
+    bool local_transp = false;
+    if (astc_out) {
+        for (uint32_t row = row_begin; row < row_end; row++) {
+            for (uint32_t bx = 0; bx < bw; bx++) {
+                const uint8_t* b = blocks + (uint64_t(row) * bw + bx) * block_size;
+                uint8_t* dst = out + (uint64_t(row) * bw + bx) * 16u;
+                if (k == kBc7) {
+                    if (!bc7_to_astc4x4(b, dst)) local_transp = true;
+                } else if (k == kBc3) {
+                    if (!bc3_to_astc4x4(b, dst)) local_transp = true;
+                } else {
+                    if (k == kBc1a && !local_transp) {
+                        const uint16_t c0 = uint16_t(b[0] | (b[1] << 8));
+                        const uint16_t c1 = uint16_t(b[2] | (b[3] << 8));
+                        if (c0 <= c1) {
+                            const uint32_t cbits =
+                                uint32_t(b[4] | (b[5] << 8) | (b[6] << 16) | (uint32_t(b[7]) << 24));
+                            if ((cbits & (cbits >> 1) & 0x55555555u) != 0) local_transp = true;
+                        }
+                    }
+                    bc1_to_astc4x4(b, k == kBc1a, dst);
+                }
+            }
+        }
+        if (local_transp && has_transp) has_transp->store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (k == kBc6s || k == kBc6u) local_transp = true;
+    for (uint32_t row = row_begin; row < row_end; row++) {
+        const uint32_t s = row / bh;
+        const uint32_t by = row % bh;
+        const bool full_y = (by * 4u + 4u <= height);
+        for (uint32_t bx = 0; bx < bw; bx++) {
+            const uint8_t* b = blocks + (uint64_t(row) * bw + bx) * block_size;
+            const bool full_block = full_y && (bx * 4u + 4u <= width);
+            if (k == kBc6s || k == kBc6u) {
+                uint16_t px16[16][4];
+                bc6h(b, k == kBc6s, px16);
+                if (full_block) {
+                    const uint64_t row_base = ((uint64_t(s) * height + by * 4u) * width + bx * 4u) * 8u;
+                    const uint64_t stride = uint64_t(width) * 8u;
+                    for (uint32_t y = 0; y < 4; y++) std::memcpy(out + row_base + y * stride, px16[y * 4], 32);
+                } else {
+                    for (uint32_t y = 0; y < 4; y++) {
+                        uint32_t py = by * 4 + y;
+                        if (py >= height) break;
+                        for (uint32_t x = 0; x < 4; x++) {
+                            uint32_t pxx = bx * 4 + x;
+                            if (pxx >= width) break;
+                            std::memcpy(out + ((uint64_t(s) * height + py) * width + pxx) * 8, px16[y * 4 + x], 8);
+                        }
+                    }
+                }
+                continue;
+            }
+            uint8_t px[16][4] = {};
+            switch (k) {
+                case kBc1: bc1_colors(b, px, false, false); break;
+                case kBc1a: bc1_colors(b, px, false, true); break;
+                case kBc2:
+                    bc1_colors(b + 8, px, true, false);
+                    for (int i = 0; i < 16; i++) px[i][3] = uint8_t(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+                    break;
+                case kBc3: {
+                    uint8_t a[16];
+                    bc4(b, a, false);
+                    bc1_colors(b + 8, px, true, false);
+                    for (int i = 0; i < 16; i++) px[i][3] = a[i];
+                    break;
+                }
+                case kBc4: case kBc4s: {
+                    uint8_t r[16];
+                    bc4(b, r, k == kBc4s);
+                    for (int i = 0; i < 16; i++) px[i][0] = r[i];
+                    break;
+                }
+                case kBc5: case kBc5s: {
+                    uint8_t r[16], g[16];
+                    bc4(b, r, k == kBc5s);
+                    bc4(b + 8, g, k == kBc5s);
+                    for (int i = 0; i < 16; i++) px[i][0] = r[i], px[i][1] = g[i];
+                    break;
+                }
+                case kBc7: bc7(b, px); break;
+                default: break;
+            }
+            if (has_transp && !local_transp && (k == kBc1a || k == kBc2 || k == kBc3 || k == kBc7)) {
+                for (int i = 0; i < 16; i++) {
+                    if (px[i][3] < 255) {
+                        local_transp = true;
+                        break;
+                    }
+                }
+            }
+            if ((k == kBc1 || k == kBc1a) && bytes == 2) {
+                uint16_t px16[16];
+                if (k == kBc1) {
+                    for (int i = 0; i < 16; i++)
+                        px16[i] = uint16_t(((uint16_t(px[i][0] >> 3) << 11) |
+                                            (uint16_t(px[i][1] >> 2) << 5) |
+                                            uint16_t(px[i][2] >> 3)));
+                } else {
+                    for (int i = 0; i < 16; i++)
+                        px16[i] = uint16_t(((px[i][3] ? 0x8000u : 0u) |
+                                            (uint16_t(px[i][0] >> 3) << 10) |
+                                            (uint16_t(px[i][1] >> 3) << 5) |
+                                            uint16_t(px[i][2] >> 3)));
+                }
+                if (full_block) {
+                    const uint64_t row_base = ((uint64_t(s) * height + by * 4u) * width + bx * 4u) * 2u;
+                    const uint64_t stride = uint64_t(width) * 2u;
+                    for (uint32_t y = 0; y < 4; y++) std::memcpy(out + row_base + y * stride, &px16[y * 4], 8);
+                } else {
+                    for (uint32_t y = 0; y < 4; y++) {
+                        uint32_t py = by * 4 + y;
+                        if (py >= height) break;
+                        for (uint32_t x = 0; x < 4; x++) {
+                            uint32_t pxx = bx * 4 + x;
+                            if (pxx >= width) break;
+                            std::memcpy(out + ((uint64_t(s) * height + py) * width + pxx) * 2, &px16[y * 4 + x], 2);
+                        }
+                    }
+                }
+            } else if (full_block && bytes == 4) {
+                const uint64_t row_base = ((uint64_t(s) * height + by * 4u) * width + bx * 4u) * 4u;
+                const uint64_t stride = uint64_t(width) * 4u;
+                for (uint32_t y = 0; y < 4; y++) std::memcpy(out + row_base + y * stride, px[y * 4], 16);
+            } else {
+                for (uint32_t y = 0; y < 4; y++) {
+                    uint32_t py = by * 4 + y;
+                    if (py >= height) break;
+                    for (uint32_t x = 0; x < 4; x++) {
+                        uint32_t pxx = bx * 4 + x;
+                        if (pxx >= width) break;
+                        std::memcpy(out + ((uint64_t(s) * height + py) * width + pxx) * bytes, px[y * 4 + x], bytes);
+                    }
+                }
+            }
+        }
+    }
+    if (local_transp && has_transp) has_transp->store(true, std::memory_order_relaxed);
+}
+
+struct BcTask {
+    Kind k;
+    const uint8_t* blocks;
+    uint32_t width, height, bw, bh, bytes, block_size, total_rows;
+    uint8_t* out;
+    bool astc_out;
+    std::atomic<bool>* has_transp = nullptr;
+    std::atomic<uint32_t> next_row{0};
+};
+
+void drain_bc_task(BcTask& task) {
+    for (;;) {
+        const uint32_t r0 = task.next_row.fetch_add(4, std::memory_order_relaxed);
+        if (r0 >= task.total_rows) break;
+        const uint32_t r1 = std::min(r0 + 4u, task.total_rows);
+        decode_rows(task.k, task.blocks, task.width, task.height, task.bw, task.bh, task.bytes, task.block_size, r0, r1,
+                    task.out, task.astc_out, task.has_transp);
+    }
+}
+
+class BcPool {
+   public:
+    static constexpr int kWorkers = 4;
+    static BcPool& instance() {
+        static BcPool p;
+        return p;
+    }
+    void run(BcTask& task) {
+        std::unique_lock<std::mutex> rlk(run_m_, std::try_to_lock);
+        if (!rlk.owns_lock()) {
+            drain_bc_task(task);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            cur_ = &task;
+            pending_ = kWorkers;
+            gen_++;
+        }
+        cv_.notify_all();
+        drain_bc_task(task);
+        std::unique_lock<std::mutex> lk(m_);
+        done_cv_.wait(lk, [&] { return pending_ == 0; });
+        cur_ = nullptr;
+    }
+
+   private:
+    BcPool() {
+        for (int i = 0; i < kWorkers; i++) {
+            threads_.emplace_back([this] { worker_loop(); });
+            threads_.back().detach();
+        }
+    }
+    void worker_loop() {
+        plat::set_thread_name("bc-worker");
+#if defined(__ANDROID__)
+        plat::pin_current_thread_to_little_cores("bc-worker");
+        plat::set_thread_priority(4);
+#endif
+        uint64_t seen = 0;
+        for (;;) {
+            BcTask* t = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return gen_ != seen; });
+                seen = gen_;
+                t = cur_;
+            }
+            if (t) drain_bc_task(*t);
+            bool last = false;
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                if (pending_ > 0 && --pending_ == 0) last = true;
+            }
+            if (last) done_cv_.notify_one();
+        }
+    }
+    std::mutex run_m_, m_;
+    std::condition_variable cv_, done_cv_;
+    std::vector<std::thread> threads_;
+    BcTask* cur_ = nullptr;
+    uint64_t gen_ = 0;
+    int pending_ = 0;
+};
 
 }  // namespace
 
 bool bc_view_format(const GpuImage& img, uint32_t nvn, VkFormat& out) {
     if (!bc_host_decode(img.nvn_format)) return false;
-    // A view of a decoded image: the decoded format of the view's BC format when it decodes to the same texel size
-    // (BC7 UNORM seen as BC7 sRGB), else the image's own.
-    bool same = nvn && bc_host_decode(nvn) && bc_decoded_bytes(nvn) == bc_decoded_bytes(img.nvn_format);
+    // A view of a decoded image: the decoded format of the view's BC format when it decodes to the same texel/block
+    // layout (e.g. BC1a UNORM seen as BC1a sRGB, both ASTC 4x4 or both RGBA8), else the image's own.
+    bool same = nvn && bc_host_decode(nvn) &&
+                bc_astc_transcode(nvn) == bc_astc_transcode(img.nvn_format) &&
+                bc_decoded_bytes(nvn) == bc_decoded_bytes(img.nvn_format);
     out = same ? bc_decoded_format(nvn) : img.format;
     return true;
 }
 
 bool bc_host_decode(uint32_t nvn_format) {
     Kind k = kind(nvn_format);
-    if (k == kNone || k == kBc6) return false;
+    if (k == kNone) return false;
     static const bool force = std::getenv("NX_FORCE_BC_DECODE") != nullptr;
     if (force) return true;
     if (!vk_features().textureCompressionBC) return true;
@@ -217,72 +1315,113 @@ bool bc_host_decode(uint32_t nvn_format) {
     return false;
 }
 
+static bool bc_astc_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_MALI_BC_ASTC")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && astc_native() &&
+               (std::strcmp(game::kInfo.id, "p5r") == 0 || std::strcmp(game::kInfo.id, "fe3h") == 0 ||
+                std::strcmp(game::kInfo.id, "octopath2") == 0 || std::strcmp(game::kInfo.id, "trailssky1st") == 0);
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+static bool bc7_astc_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_MALI_BC7_ASTC")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && astc_native() &&
+               (std::strcmp(game::kInfo.id, "p5r") == 0 || std::strcmp(game::kInfo.id, "fe3h") == 0 ||
+                std::strcmp(game::kInfo.id, "octopath2") == 0 || std::strcmp(game::kInfo.id, "trailssky1st") == 0);
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+
+bool bc_astc_transcode(uint32_t nvn_format) {
+    if (!bc_astc_enabled() || !bc_host_decode(nvn_format)) return false;
+    Kind k = kind(nvn_format);
+    if (k == kBc7) {
+        if (!bc7_astc_enabled()) return false;
+        static bool logged_bc7 = false;
+        if (!logged_bc7) {
+            logged_bc7 = true;
+            log("nvn/vk: Mali BC7 -> native ASTC 4x4 transcoding active (4x VRAM & texture bandwidth reduction)");
+        }
+        return true;
+    }
+    if (k != kBc1 && k != kBc1a && k != kBc3) return false;
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        log("nvn/vk: Mali BC1/BC1a/BC3 -> native ASTC 4x4 transcoding active (4x VRAM & texture bandwidth reduction)");
+    }
+    return true;
+}
+
+static bool bc1_16bit_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_MALI_BC1_16BIT");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 VkFormat bc_decoded_format(uint32_t nvn_format) {
     bool srgb = nvn_format >= 0x45 && nvn_format <= 0x48 ? true : nvn_format == 0x4e;
-    switch (kind(nvn_format)) {
+    if (bc_astc_transcode(nvn_format))
+        return srgb ? VK_FORMAT_ASTC_4x4_SRGB_BLOCK : VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+    Kind k = kind(nvn_format);
+    if (!srgb && bc1_16bit_enabled()) {
+        if (k == kBc1) return VK_FORMAT_R5G6B5_UNORM_PACK16;
+        if (k == kBc1a) return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
+    }
+    switch (k) {
         case kBc4: return VK_FORMAT_R8_UNORM;
         case kBc4s: return VK_FORMAT_R8_SNORM;
         case kBc5: return VK_FORMAT_R8G8_UNORM;
         case kBc5s: return VK_FORMAT_R8G8_SNORM;
+        case kBc6s:
+        case kBc6u: return VK_FORMAT_R16G16B16A16_SFLOAT;
         default: return srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     }
 }
 
 uint32_t bc_decoded_bytes(uint32_t nvn_format) {
+    if (bc_astc_transcode(nvn_format)) return 16;  // 16 bytes per 4x4 ASTC block
+    bool srgb = nvn_format >= 0x45 && nvn_format <= 0x48 ? true : nvn_format == 0x4e;
     Kind k = kind(nvn_format);
+    if (!srgb && bc1_16bit_enabled() && (k == kBc1 || k == kBc1a)) return 2;
+    if (k == kBc6s || k == kBc6u) return 8;
     return k == kBc4 || k == kBc4s ? 1 : k == kBc5 || k == kBc5s ? 2 : 4;
 }
 
 void bc_decode(uint32_t nvn_format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t slices,
-               uint8_t* out) {
+               uint8_t* out, bool* all_opaque_out) {
     Kind k = kind(nvn_format);
+    const bool astc_out = bc_astc_transcode(nvn_format);
     uint32_t bytes = bc_decoded_bytes(nvn_format), bw = (width + 3) / 4, bh = (height + 3) / 4;
     uint32_t block_size = k == kBc1 || k == kBc1a || k == kBc4 || k == kBc4s ? 8 : 16;
-    for (uint32_t s = 0; s < slices; s++)
-        for (uint32_t by = 0; by < bh; by++)
-            for (uint32_t bx = 0; bx < bw; bx++) {
-                const uint8_t* b = blocks + ((uint64_t(s) * bh + by) * bw + bx) * block_size;
-                uint8_t px[16][4] = {};
-                switch (k) {
-                    case kBc1: bc1_colors(b, px, false, false); break;
-                    case kBc1a: bc1_colors(b, px, false, true); break;
-                    case kBc2:
-                        bc1_colors(b + 8, px, true, false);
-                        for (int i = 0; i < 16; i++) px[i][3] = uint8_t(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
-                        break;
-                    case kBc3: {
-                        uint8_t a[16];
-                        bc4(b, a, false);
-                        bc1_colors(b + 8, px, true, false);
-                        for (int i = 0; i < 16; i++) px[i][3] = a[i];
-                        break;
-                    }
-                    case kBc4: case kBc4s: {
-                        uint8_t r[16];
-                        bc4(b, r, k == kBc4s);
-                        for (int i = 0; i < 16; i++) px[i][0] = r[i];
-                        break;
-                    }
-                    case kBc5: case kBc5s: {
-                        uint8_t r[16], g[16];
-                        bc4(b, r, k == kBc5s);
-                        bc4(b + 8, g, k == kBc5s);
-                        for (int i = 0; i < 16; i++) px[i][0] = r[i], px[i][1] = g[i];
-                        break;
-                    }
-                    case kBc7: bc7(b, px); break;
-                    default: break;
-                }
-                for (uint32_t y = 0; y < 4; y++) {
-                    uint32_t py = by * 4 + y;
-                    if (py >= height) break;
-                    for (uint32_t x = 0; x < 4; x++) {
-                        uint32_t pxx = bx * 4 + x;
-                        if (pxx >= width) break;
-                        std::memcpy(out + ((uint64_t(s) * height + py) * width + pxx) * bytes, px[y * 4 + x], bytes);
-                    }
-                }
-            }
+    const uint32_t total_rows = slices * bh;
+    std::atomic<bool> has_transp{false};
+    std::atomic<bool>* transp_ptr = all_opaque_out ? &has_transp : nullptr;
+    static const bool single_thread = [] {
+        const char* e = std::getenv("NX_BC_THREADS");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    if (single_thread || uint64_t(total_rows) * bw < 2048 || total_rows < 8) {
+        decode_rows(k, blocks, width, height, bw, bh, bytes, block_size, 0, total_rows, out, astc_out, transp_ptr);
+        if (all_opaque_out) *all_opaque_out = !has_transp.load(std::memory_order_relaxed);
+        return;
+    }
+    BcTask task{k, blocks, width, height, bw, bh, bytes, block_size, total_rows, out, astc_out, transp_ptr};
+    BcPool::instance().run(task);
+    if (all_opaque_out) *all_opaque_out = !has_transp.load(std::memory_order_relaxed);
 }
 
 }  // namespace nx::nvn

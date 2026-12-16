@@ -86,19 +86,22 @@ VkShaderStageFlags stage_bit(ShaderStage s) {
 
 // `kinds`: per vertex input location, 0 float or the integer kind of its attribute format (vertex_int_kind).
 // `unwritten`: fragment input locations the vertex stage does not write (default_unwritten_inputs).
-VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0) {
-    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t>, VkShaderModule> cache;
+VkShaderModule module_of(const ShaderInfo* s, const uint8_t* kinds = nullptr, uint32_t unwritten = 0,
+                         uint32_t ufloat_outputs = 0, uint32_t unused_outputs = 0) {
+    static std::map<std::tuple<const ShaderInfo*, std::string, uint32_t, uint32_t, uint32_t>, VkShaderModule> cache;
     // The integer-vertex-input patch (skinned models' bone indices; without it Metal refuses every character's
     // pipeline, DEBUG.md #25/#26). NX_INT_ATTRIBS=0 turns it off.
     static const char* int_env = std::getenv("NX_INT_ATTRIBS");
     static const bool off = int_env && int_env[0] == '0';
     std::string k = kinds && !off ? std::string(reinterpret_cast<const char*>(kinds), 16) : std::string(16, '\0');
-    auto& m = cache[{s, k, unwritten}];
+    const uint32_t ufo = s->stage == ShaderStage::Fragment ? ufloat_outputs : 0u;
+    const uint32_t uo = s->stage == ShaderStage::Fragment ? unused_outputs : 0u;
+    auto& m = cache[{s, k, unwritten, ufo, uo}];
     if (!m) {
         const uint64_t module_t0 = plat::monotonic_ns();
         bool is_patched = false;
         const uint8_t* int_kinds = k != std::string(16, '\0') ? reinterpret_cast<const uint8_t*>(k.data()) : nullptr;
-        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched);
+        std::vector<uint32_t> code = patched_spirv(s, int_kinds, unwritten, &is_patched, ufo, uo);
         if (s->stage == ShaderStage::Vertex && uw_on()) {  // NX_ULTRAWIDE: gl_Position.x * spec constant 0
             std::vector<uint32_t> scaled;
             if (patch_x_scale(code, scaled)) code.swap(scaled);
@@ -268,6 +271,11 @@ bool descriptor_layout_counts(VkDescriptorSetLayout layout, uint32_t (&out)[16])
     return true;
 }
 
+void register_descriptor_layout_counts(VkDescriptorSetLayout layout, VkDescriptorType type, uint32_t count) {
+    if (!layout || uint32_t(type) >= 16u) return;
+    layout_counts()[layout][uint32_t(type)] += count;
+}
+
 // ---- layouts ----------------------------------------------------------------------------------------------------------
 
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages) {
@@ -331,7 +339,15 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
     }
     static const uint32_t max_dynamic_ssbo = [] {
         const char* e = std::getenv("NX_DYNAMIC_SSBO");
-        if (!e || e[0] != '1') return 0u;
+        bool on = false;
+        if (e) {
+            on = (e[0] == '1');
+        } else {
+#if defined(__ANDROID__)
+            on = is_mali() && !is_mali_legacy_driver();
+#endif
+        }
+        if (!on) return 0u;
         VkPhysicalDeviceProperties p{};
         p_vkGetPhysicalDeviceProperties(vk_physical(), &p);
         log("nvn/vk: storage buffers bound with dynamic offsets (up to %u per layout)",
@@ -938,12 +954,28 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
         log("nvn/vk: vs %s inputs (location:format/stream+offset)%s", key.vs->hash.c_str(), line.c_str());
     }
     uint32_t unwritten = unwritten_inputs(key.vs, key.fs);
+    uint32_t unused_outputs = 0;
+    if (key.fs) {
+        for (const ShaderIo& out : key.fs->refl.outputs) {
+            if (out.location < 32 &&
+                (out.location >= key.color_count ||
+                 (out.location < 8 && key.color_formats[out.location] == VK_FORMAT_UNDEFINED))) {
+                unused_outputs |= 1u << out.location;
+            }
+        }
+    }
+    uint32_t ufloat_outputs = 0;
+    for (uint32_t k = 0; k < key.color_count && k < 8; k++) {
+        if (key.color_formats[k] == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || ((key.ufloat_colors >> k) & 1u))
+            ufloat_outputs |= 1u << k;
+    }
     for (const ShaderInfo* s : {key.vs, key.fs}) {
         if (!s) continue;
         auto& st = stages[nstages++];
         st.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         st.stage = VkShaderStageFlagBits(stage_bit(s->stage));
-        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0);
+        st.module = module_of(s, s == key.vs ? int_kinds : nullptr, s == key.fs ? unwritten : 0,
+                              s == key.fs ? ufloat_outputs : 0u, s == key.fs ? unused_outputs : 0u);
         st.pName = "main";
         if (s == key.vs && key.uw_x > 0) {  // NX_ULTRAWIDE: constant 0 of the patched vertex module
             static VkSpecializationMapEntry entry{0, 0, sizeof(float)};

@@ -181,8 +181,8 @@ set(NX_RUNTIME_SOURCES
     runtime/src/nvn/nvn_spirv_clip.cpp
     runtime/src/nvn/nvn_ultrawide.cpp
     runtime/src/nvn/nvn_present.cpp
-    runtime/src/nvn/nvn_pipeline_cache.cpp
     runtime/src/nvn/nvn_bc.cpp
+    runtime/src/nvn/nvn_bc_gpu.cpp
     runtime/src/nvn/nvn_draw.cpp
     runtime/src/nvn/nvn_sets.cpp
     runtime/src/nvn/nvn_clears.cpp
@@ -225,7 +225,12 @@ if(ANDROID)
     set_source_files_properties("${GLUE}/android_native_app_glue.c" PROPERTIES
         COMPILE_DEFINITIONS "ANativeActivity_onCreate=glue_ANativeActivity_onCreate")
     target_link_libraries(${NX_GAME} PRIVATE ${NX_GAME_LIBS} android log aaudio mediandk)
-    target_compile_options(${NX_GAME} PRIVATE -O3 -fvisibility=hidden -fno-semantic-interposition -march=armv8-a+crypto -fomit-frame-pointer -fno-math-errno)
+    target_compile_options(${NX_GAME} PRIVATE -O3 -flto=thin -fvisibility=hidden -fno-semantic-interposition -march=armv8-a+crypto -fomit-frame-pointer -fno-math-errno)
+    # Keep translation units with module-level __asm__ blocks as native ELF objects under ThinLTO.
+    set_source_files_properties(runtime/src/hle_fiber.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
+    if(NX_NCE)
+        set_source_files_properties(runtime/src/nce/nce.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
+    endif()
     # Custom GPU drivers (Turnip / Mali / Panfrost): libadrenotools opens a driver .so the user imported, in place of the system Vulkan
     # driver (platform_android.cpp). Its hook libraries (libhook_impl.so and the three *_hook.so) are packed in the
     # APK next to lib<game>.so (android/build_apk.ps1 / build_apk.sh) and found through the app's nativeLibraryDir.
@@ -236,7 +241,7 @@ if(ANDROID)
     add_dependencies(${NX_GAME} hook_impl main_hook file_redirect_hook gsl_alloc_hook)
     target_compile_definitions(${NX_GAME} PRIVATE NX_CUSTOM_DRIVER=1)
     # The glue's ANativeActivity_onCreate must be exported. 16 KB page alignment: Android 15+ devices with 16 KB pages.
-    target_link_options(${NX_GAME} PRIVATE -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
+    target_link_options(${NX_GAME} PRIVATE -flto=thin -u ANativeActivity_onCreate -Wl,-z,max-page-size=16384)
 elseif(APPLE)
     # macOS: SDL3 (window, input, audio) and the Vulkan loader + MoltenVK from Homebrew
     # (brew install sdl3 vulkan-headers vulkan-loader molten-vk).
