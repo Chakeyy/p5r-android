@@ -7,6 +7,8 @@
 // thread on the middle ones; 2 puts both on everything but the slowest cluster. Re-applied every 60 ticks (Android
 // moves an app's threads between cpusets). Unset or 0: the scheduler decides, as before.
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <sys/resource.h>
 #endif
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "platform.h"
@@ -172,22 +175,6 @@ void place(int role) {
     sched_setaffinity(0, sizeof set, &set);
 }
 
-float thermal_headroom() {
-    using Acquire = void* (*)();
-    using Headroom = float (*)(void*, int);
-    static void* mgr = nullptr;
-    static Headroom headroom = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
-        if (void* lib = dlopen("libandroid.so", RTLD_NOW)) {
-            auto acquire = reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager"));
-            headroom = reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom"));
-            if (acquire && headroom) mgr = acquire();
-        }
-    }
-    return mgr && headroom ? headroom(mgr, 0) : -1.0f;
-}
 #endif
 
 struct Role {
@@ -209,6 +196,39 @@ void thread_usage(long faults[2], long switches[2]) {
 Role g_roles[2] = {{"replay+present"}, {"game main"}};
 
 }  // namespace
+
+float thermal_headroom() {
+#if defined(__ANDROID__)
+    // Poll Android's Thermal HAL asynchronously every 10 s (respecting NDK's 10 s rate limit so
+    // AThermal_getThermalHeadroom does not return NaN) so slow vendor Binder IPC never blocks replay+present.
+    static std::atomic<float> g_headroom{-1.0f};
+    static std::atomic<bool> g_started{false};
+    if (!g_started.exchange(true, std::memory_order_relaxed)) {
+        std::thread([] {
+            set_thread_name("thermal-poll");
+            pin_current_thread_to_little_cores("thermal-poll");
+            set_thread_priority(15);
+            using Acquire = void* (*)();
+            using Headroom = float (*)(void*, int);
+            void* lib = dlopen("libandroid.so", RTLD_NOW);
+            if (!lib) return;
+            auto acquire = reinterpret_cast<Acquire>(dlsym(lib, "AThermal_acquireManager"));
+            auto headroom = reinterpret_cast<Headroom>(dlsym(lib, "AThermal_getThermalHeadroom"));
+            if (!acquire || !headroom) return;
+            void* mgr = acquire();
+            if (!mgr) return;
+            for (;;) {
+                const float v = headroom(mgr, 0);
+                if (std::isfinite(v) && v >= 0.0f) g_headroom.store(v, std::memory_order_relaxed);
+                sleep_ns(10'000'000'000LL);
+            }
+        }).detach();
+    }
+    return g_headroom.load(std::memory_order_relaxed);
+#else
+    return -1.0f;
+#endif
+}
 
 void thread_counters(uint64_t& cpu_ns, long faults[2], long switches[2]) {
     cpu_ns = thread_cpu_ns();

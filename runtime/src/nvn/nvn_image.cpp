@@ -1,9 +1,17 @@
 // The VkImage behind an NVN texture, and its layout transitions (split from nvn_vk.cpp). Under the GPU lock.
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <tuple>
+#include <unordered_map>
+#include <vector>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include "nvn_vk.h"
 #include "platform.h"
@@ -77,6 +85,26 @@ struct StorageKey {
     }
 };
 std::map<StorageKey, std::weak_ptr<GpuImage>> g_live_images;
+std::atomic<int64_t> g_image_vram_bytes{0};
+std::atomic<int64_t> g_image_vram_count{0};
+std::atomic<uint64_t> g_image_vram_evicted{0};
+std::atomic<uint64_t> g_image_vram_evicted_bytes{0};
+
+void image_vram_account(int64_t delta_bytes, int64_t delta_count) {
+    g_image_vram_bytes.fetch_add(delta_bytes, std::memory_order_relaxed);
+    g_image_vram_count.fetch_add(delta_count, std::memory_order_relaxed);
+}
+
+void image_vram_log() {
+    const int64_t bytes = g_image_vram_bytes.load(std::memory_order_relaxed);
+    const int64_t count = g_image_vram_count.load(std::memory_order_relaxed);
+    const uint64_t ev = g_image_vram_evicted.exchange(0, std::memory_order_relaxed);
+    const uint64_t ev_b = g_image_vram_evicted_bytes.exchange(0, std::memory_order_relaxed);
+    if (count > 0 || ev > 0)
+        log("nvn/vk: VRAM images: %lld live (%.1f MB), evicted %llu (%.1f MB)",
+            (long long)count, double(std::max<int64_t>(0, bytes)) / (1024.0 * 1024.0),
+            (unsigned long long)ev, double(ev_b) / (1024.0 * 1024.0));
+}
 
 // NX_HUD_1080=1 (games turn it on, P5R by default): a plain 2D 1280x720 render target (COMPRESSIBLE, flags 8: P5R's
 // are 0xc, its window textures 0xd), not pitch-linear (the CPU writes those), one level and sample.
@@ -176,7 +204,7 @@ GpuImage* image_of(uint64_t guest) {
     bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
     if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
         if (auto it = g_live_images.find(key); it != g_live_images.end()) {
-            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r &&
+            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r && !shared->evicted &&
                                                  (shared->last_memory == 0 || shared->last_memory == t->memory) &&
                                                  !(shared->retired && (shared->rendered || shared->texels))) {
                 if (shared->in_free_pool) claim_free_image(shared);
@@ -352,6 +380,9 @@ GpuImage* image_of(uint64_t guest) {
     ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (!check(p_vkAllocateMemory(vk_device(), &ai, nullptr, &img->memory), "vkAllocateMemory")) return nullptr;
     p_vkBindImageMemory(vk_device(), img->image, img->memory, 0);
+    img->alloc_bytes = req.size;
+    img->created_ns = plat::monotonic_ns();
+    image_vram_account(int64_t(req.size), 1);
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
     img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
@@ -388,6 +419,150 @@ void transition(VkCommandBuffer cb, GpuImage& img, VkImageLayout to) {
     p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0,
                            nullptr, 1, &b);
     img.layout = to;
+}
+
+void trim_idle_images() {
+    static const uint64_t budget = []() -> uint64_t {
+        if (const char* e = std::getenv("NX_IMAGE_VRAM_MB"); e && e[0])
+            return uint64_t(std::max(0, std::atoi(e))) << 20;
+#if defined(__ANDROID__)
+        const double ram_gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
+        if (ram_gb <= 6.5) return uint64_t(384) << 20;
+        if (ram_gb <= 9.0) return uint64_t(512) << 20;
+        return uint64_t(768) << 20;
+#else
+        return 0;
+#endif
+    }();
+    static uint64_t calls = 0;
+    const uint64_t c = ++calls;
+    auto prune_live_map = [] {
+        for (auto it = g_live_images.begin(); it != g_live_images.end();) {
+            auto s = it->second.lock();
+            if (!s || s->evicted)
+                it = g_live_images.erase(it);
+            else
+                ++it;
+        }
+    };
+    if (c % 300 == 0) prune_live_map();
+    if (!budget || (c % 60 != 0)) return;
+    const int64_t cur = g_image_vram_bytes.load(std::memory_order_relaxed);
+    if (cur <= int64_t(budget)) return;
+
+    uint64_t target_free = uint64_t(cur) - (budget * 7 / 8);
+    const uint64_t drained = drain_free_images(target_free);
+    if (drained >= target_free) return;
+    target_free -= drained;
+
+    const uint64_t now = plat::monotonic_ns();
+    static uint64_t next_scan_ns = 0;
+    static int64_t last_empty_vram = 0;
+    if (now < next_scan_ns && cur < last_empty_vram + int64_t(32ull << 20)) return;
+    constexpr uint64_t kIdleNs = 20'000'000'000ull;  // 20 s unsampled across all guest + snapshot owners
+    constexpr size_t kMaxEvictPerPass = 64;
+
+    struct EvictPlan {
+        GpuImage* raw = nullptr;
+        uint64_t last = 0;
+        uint64_t bytes = 0;
+        std::vector<uint64_t> owner_keys;
+    };
+    std::vector<EvictPlan> chosen;
+    {
+        // Phase 1: scan read-only under shared_lock (no t->image mutations while guest threads hold shared_lock).
+        std::shared_lock lk(objects_lock());
+        struct ImgGroup {
+            uint64_t last = 0;
+            long use_cnt = 0;
+            uint64_t bytes = 0;
+            bool eligible = true;
+            std::vector<uint64_t> owner_keys;
+        };
+        std::unordered_map<GpuImage*, ImgGroup> groups;
+        groups.reserve(2048);
+        for (auto& [guest, up] : objects()) {
+            Texture* t = dynamic_cast<Texture*>(up.get());
+            if (!t || !t->image) continue;
+            GpuImage* raw = t->image.get();
+            ImgGroup& g = groups[raw];
+            if (g.owner_keys.empty()) {
+                g.use_cnt = t->image.use_count();
+                g.last = raw->created_ns;
+                g.bytes = raw->alloc_bytes;
+            }
+            g.owner_keys.push_back(guest);
+            const uint64_t ts = t->last_sampled.load(std::memory_order_relaxed);
+            if (ts > g.last) g.last = ts;
+            if (raw->is_window_target || !t->memory || !t->storage_size || t->stride || t->watched ||
+                raw->rendered || raw->texels || !raw->uploaded || raw->in_free_pool || raw->evicted || raw->retired ||
+                raw->alloc_bytes < (16ull << 10)) {
+                g.eligible = false;
+            }
+        }
+        std::vector<EvictPlan> cands;
+        cands.reserve(256);
+        for (auto& [raw, g] : groups) {
+            if (!g.eligible) continue;
+            if (long(g.owner_keys.size()) != g.use_cnt) continue;
+            if (now <= g.last || now - g.last < kIdleNs) continue;
+            cands.push_back({raw, g.last, g.bytes, std::move(g.owner_keys)});
+        }
+        std::sort(cands.begin(), cands.end(), [](const EvictPlan& a, const EvictPlan& b) { return a.last < b.last; });
+        uint64_t planned = 0;
+        for (auto& cand : cands) {
+            if (planned >= target_free || chosen.size() >= kMaxEvictPerPass) break;
+            planned += cand.bytes;
+            chosen.push_back(std::move(cand));
+        }
+    }
+
+    std::vector<std::shared_ptr<GpuImage>> to_retire;
+    uint64_t freed = 0;
+    if (!chosen.empty()) {
+        // Phase 2: mutate t->image exclusively under unique_lock (safe against MemoryPoolFlushMappedRange shared_lock).
+        std::unique_lock lk(objects_lock());
+        std::vector<Texture*> live_owners;
+        for (const EvictPlan& plan : chosen) {
+            if (freed >= target_free || to_retire.size() >= kMaxEvictPerPass) break;
+            live_owners.clear();
+            bool still_ok = true;
+            for (uint64_t guest : plan.owner_keys) {
+                auto o = objects().find(guest);
+                auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
+                if (!t || t->image.get() != plan.raw || t->stride || t->watched) {
+                    still_ok = false;
+                    break;
+                }
+                live_owners.push_back(t);
+            }
+            if (!still_ok || live_owners.empty()) continue;
+            GpuImage* raw = plan.raw;
+            if (live_owners[0]->image.use_count() != long(live_owners.size()) ||
+                raw->rendered || raw->texels || raw->in_free_pool || raw->evicted || raw->retired)
+                continue;
+            std::shared_ptr<GpuImage> dead = std::move(live_owners[0]->image);
+            for (size_t k = 1; k < live_owners.size(); k++) live_owners[k]->image.reset();
+            if (!dead) continue;
+            dead->retired = true;
+            dead->evicted = true;
+            freed += dead->alloc_bytes;
+            to_retire.push_back(std::move(dead));
+        }
+    }
+    if (!to_retire.empty()) {
+        next_scan_ns = 0;
+        last_empty_vram = 0;
+        const uint64_t n = to_retire.size();
+        for (auto& dead : to_retire) retire_evicted_image(std::move(dead));
+        g_image_vram_evicted.fetch_add(n, std::memory_order_relaxed);
+        g_image_vram_evicted_bytes.fetch_add(freed, std::memory_order_relaxed);
+        prune_live_map();
+        plat::purge_heap();
+    } else {
+        next_scan_ns = now + 10'000'000'000ull;
+        last_empty_vram = cur;
+    }
 }
 
 }  // namespace nx::nvn

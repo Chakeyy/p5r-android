@@ -32,7 +32,7 @@ namespace {
 using GetManager = void* (*)();
 using CreateSession = void* (*)(void*, const int32_t*, size_t, int64_t);
 using ReportActual = int (*)(void*, int64_t);
-using UpdateTarget = void (*)(void*, int64_t);
+using UpdateTarget = int (*)(void*, int64_t);
 using CloseSession = void (*)(void*);
 
 struct Api {
@@ -128,22 +128,51 @@ void perf_hint_frame(int64_t ns) {
     const Api& a = api();
     if (!a.ok || ns <= 0) return;
     std::lock_guard lk(g_lock);
-    // Keep a 16.67 ms ADPF target even when NX_FPS_CAP=30 (override via NX_ADPF_TARGET_MS):
-    // reporting 12 ms main-thread work against a 28 ms target causes MediaTek DVFS to aggressively
-    // downclock the A76 big cores + Mali-G57 when touch-boost expires.
-    static const int64_t target = []() -> int64_t {
-        if (const char* e = std::getenv("NX_ADPF_TARGET_MS")) return int64_t(std::max(8, std::atoi(e))) * 1'000'000LL;
-        return 16'666'667LL;
+    static const int64_t static_target = []() -> int64_t {
+        if (const char* e = std::getenv("NX_ADPF_TARGET_MS"); e && e[0])
+            return int64_t(std::max(8, std::atoi(e))) * 1'000'000LL;
+        return 0;
     }();
+    static const bool adaptive_30 = []() -> bool {
+        if (static_target > 0) return false;
+        if (const char* e = std::getenv("NX_ADPF_ADAPTIVE"); e && e[0] == '0') return false;
+        const char* cap = std::getenv("NX_FPS_CAP");
+        return !(cap && std::atoi(cap) >= 60);
+    }();
+    static int64_t cur_target = static_target > 0 ? static_target : (adaptive_30 ? 19'000'000LL : 16'666'667LL);
+    static int64_t ema_ns = 0;
+    static uint32_t frames_since_update = 0;
+
     if (g_dirty && !g_tids.empty()) {  // a new thread made part of the frame: a session with all of them
         if (g_session) a.close(g_session);
-        g_session = a.create(a.get_manager(), g_tids.data(), g_tids.size(), target);
+        g_session = a.create(a.get_manager(), g_tids.data(), g_tids.size(), cur_target);
         g_dirty = false;
-        log("adpf: %s for %zu threads", g_session ? "session made" : "no session", g_tids.size());
+        log("adpf: %s for %zu threads (target %.2f ms%s)", g_session ? "session made" : "no session", g_tids.size(),
+            double(cur_target) / 1e6, adaptive_30 ? ", adaptive 30fps" : "");
         __android_log_print(ANDROID_LOG_INFO, "P5R-ADPF", "ADPF hint session %s for %zu threads (target %lld ns)",
-                            g_session ? "created" : "failed to create", g_tids.size(), (long long)target);
+                            g_session ? "created" : "failed to create", g_tids.size(), (long long)cur_target);
     }
     if (g_session) {
+        if (adaptive_30 && a.update_target) {
+            const int64_t clamped = std::clamp<int64_t>(ns, 2'000'000LL, 60'000'000LL);
+            ema_ns = ema_ns ? (ema_ns * 7 + clamped) / 8 : clamped;
+            frames_since_update++;
+            // Stay tight enough (16.67..19 ms) during active 3D so MediaTek DVFS never oscillates,
+            // relax to 22 ms only in genuinely light menus/Leblanc, and add thermal backoff only at >= 0.85.
+            int64_t desired = 19'000'000LL;
+            if (ema_ns >= 21'000'000LL || clamped >= 22'000'000LL)
+                desired = 16'666'667LL;  // heavy 3D corridor: full clocks before 33.3 ms ceiling
+            else if (ema_ns < 12'000'000LL && clamped < 15'000'000LL)
+                desired = 22'000'000LL;  // light scene / menus / title: save power & heat
+            const float th = thermal_headroom();
+            if (th >= 0.85f) desired = std::min<int64_t>(desired + 3'000'000LL, 28'000'000LL);
+            const bool urgent_tighten = (desired < cur_target && clamped > cur_target);
+            if (desired != cur_target && (urgent_tighten || frames_since_update >= 30u)) {
+                cur_target = desired;
+                frames_since_update = 0;
+                a.update_target(g_session, cur_target);
+            }
+        }
         a.report(g_session, ns);
     }
 }

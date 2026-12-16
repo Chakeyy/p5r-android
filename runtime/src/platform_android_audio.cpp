@@ -14,10 +14,12 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +33,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define VK_NO_PROTOTYPES
@@ -56,82 +59,141 @@ namespace {
 // delay of D, D earlier, so the game queues D more sound ahead and what it mixes reaches the speaker D later, while
 // its own audio clock keeps real time (audio_set_delay_ms, set from the frame rate: nvn_queue.cpp).
 constexpr uint64_t kRingFrames = 1 << 16;  // ~1.4 s of 48 kHz stereo s16
+constexpr uint64_t kRingMask = kRingFrames - 1;
+constexpr uint32_t kPendCap = 256;
+constexpr uint32_t kPendMask = kPendCap - 1;
+constexpr uint32_t kDoneCap = 256;
+constexpr uint32_t kDoneMask = kDoneCap - 1;
+
 struct Pending {
     uint64_t end;  // ring position (frames) after its last frame
     void* ctx;
 };
-std::mutex g_audio;
-std::vector<uint32_t> g_ring(kRingFrames);  // one stereo s16 frame per element
-uint64_t g_written = 0, g_read = 0;         // frames, since the stream opened
-uint64_t g_device = 0;                      // frames the callback gave the device (silence included): AAudio's count
-std::atomic<uint64_t> g_latency_ns{0};      // audio_latency_ns
-std::deque<Pending> g_pending;
+
+// Producer/lifecycle mutex only: NEVER acquired inside AAudio's real-time audio_cb().
+std::mutex g_prod_lock;
+uint32_t g_ring[kRingFrames];                    // one stereo s16 frame per element (lock-free SPSC)
+std::atomic<uint64_t> g_written{0}, g_read{0};   // frames, since the stream opened
+std::atomic<uint64_t> g_device{0};               // frames the callback gave the device (silence included)
+std::atomic<uint64_t> g_latency_ns{0};           // audio_latency_ns
+Pending g_pending[kPendCap];
+std::atomic<uint32_t> g_pend_head{0}, g_pend_tail{0};
+void* g_done_q[kDoneCap];
+std::atomic<uint32_t> g_done_head{0}, g_done_tail{0};
+std::atomic<uint32_t> g_done_futex{0};
+static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t) && std::atomic<uint32_t>::is_always_lock_free);
+
 std::atomic<uint32_t> g_delay_frames{0};
 std::atomic<uint64_t> g_occ_min{~uint64_t(0)}, g_occ_max{0};
 std::atomic<uint64_t> g_truncations{0}, g_pending_max{0};
 std::atomic<uint64_t> g_latency_ok{0}, g_latency_early{0};
+std::atomic<uint64_t> g_cb_calls{0}, g_cb_underruns{0}, g_cb_silent_frames{0}, g_cb_max_gap_ns{0};
+std::atomic<int32_t> g_cb_min_frames{1 << 30}, g_cb_max_frames{0};
+uint64_t g_cb_last_ns = 0;  // audio_cb thread only
 AudioDone g_done = nullptr;
 AAudioStream* g_stream = nullptr;
-// Per ~2 s, logged from the callback: how the device pulls (callbacks, frames per call) and how often the game's
-// buffers ran out (underruns: silence played, and the game's buffers come back late, its clock stalls).
-struct CbStats {
-    uint64_t from_ns = 0, calls = 0, frames = 0, underruns = 0, silent_frames = 0, max_gap_ns = 0, last_ns = 0;
-    int32_t min_frames = 1 << 30, max_frames = 0;
-} g_cb;
+std::atomic<bool> g_done_thread_started{false};
 
-void cb_stats(int32_t frames, size_t missing_bytes) {
-    CbStats& s = g_cb;
-    const uint64_t now = monotonic_ns();
-    if (!s.from_ns) s.from_ns = now;
-    if (s.last_ns) s.max_gap_ns = std::max(s.max_gap_ns, now - s.last_ns);
-    s.last_ns = now;
-    s.calls++, s.frames += uint64_t(frames);
-    s.min_frames = std::min(s.min_frames, frames), s.max_frames = std::max(s.max_frames, frames);
-    if (missing_bytes) s.underruns++, s.silent_frames += missing_bytes / 4;
-    if (now - s.from_ns < 2'000'000'000ull) return;
-    if (s.underruns || std::getenv("NX_AUDIO_STATS"))
-        nx::log("audio: device pulled %llu times in %.1f s (%d..%d frames, longest %.1f ms apart); %llu underruns, "
-                "%.0f ms of silence", (unsigned long long)s.calls, double(now - s.from_ns) / 1e9, s.min_frames,
-                s.max_frames, double(s.max_gap_ns) / 1e6, (unsigned long long)s.underruns,
-                double(s.silent_frames) / 48.0);
-    s = {};
-    s.from_ns = s.last_ns = now;
+void audio_done_thread() {
+    set_thread_name("audio-done");
+    pin_current_thread_to_little_cores("audio-done");
+    set_thread_priority(-2);
+    static const bool log_always = std::getenv("NX_AUDIO_STATS") != nullptr;
+    uint64_t stats_from = monotonic_ns();
+    for (;;) {
+        uint32_t dhead = g_done_head.load(std::memory_order_relaxed);
+        const uint32_t dtail = g_done_tail.load(std::memory_order_acquire);
+        if (dhead != dtail) {
+            while (dhead != dtail) {
+                void* ctx = g_done_q[dhead & kDoneMask];
+                dhead++;
+                if (g_done) g_done(ctx);
+            }
+            g_done_head.store(dhead, std::memory_order_release);
+            continue;
+        }
+        const uint64_t now = monotonic_ns();
+        if (now - stats_from >= 2'000'000'000ull) {
+            const uint64_t calls = g_cb_calls.exchange(0, std::memory_order_relaxed);
+            const uint64_t underruns = g_cb_underruns.exchange(0, std::memory_order_relaxed);
+            const uint64_t silent = g_cb_silent_frames.exchange(0, std::memory_order_relaxed);
+            const uint64_t max_gap = g_cb_max_gap_ns.exchange(0, std::memory_order_relaxed);
+            const int32_t mn = g_cb_min_frames.exchange(1 << 30, std::memory_order_relaxed);
+            const int32_t mx = g_cb_max_frames.exchange(0, std::memory_order_relaxed);
+            if (calls && (underruns || log_always)) {
+                nx::log("audio: device pulled %llu times in %.1f s (%d..%d frames, longest %.1f ms apart); %llu underruns, "
+                        "%.0f ms of silence", (unsigned long long)calls, double(now - stats_from) / 1e9, mn, mx,
+                        double(max_gap) / 1e6, (unsigned long long)underruns, double(silent) / 48.0);
+            }
+            stats_from = now;
+        }
+        const uint32_t seq = g_done_futex.load(std::memory_order_acquire);
+        if (g_done_head.load(std::memory_order_relaxed) != g_done_tail.load(std::memory_order_acquire)) continue;
+        timespec ts{0, 500'000'000};
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAIT, seq, &ts, nullptr, 0);
+    }
 }
 
+// Lock-free, allocation-free, log-free real-time AAudio callback.
 aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t frames) {
-#if NX_DIAGNOSTICS_ON
-    const uint64_t diag_start = monotonic_ns();
-#endif
+    const uint64_t now = monotonic_ns();
     auto* dst = static_cast<uint32_t*>(out);
-    size_t missing = 0;
-    uint64_t occupancy_now = 0, pending_now = 0;
-    std::vector<void*> finished;
-    {
-        std::lock_guard lk(g_audio);
-        const uint64_t occupancy = g_written - g_read;
-        occupancy_now = occupancy;
-        g_occ_min.store(std::min(g_occ_min.load(std::memory_order_relaxed), occupancy), std::memory_order_relaxed);
-        g_occ_max.store(std::max(g_occ_max.load(std::memory_order_relaxed), occupancy), std::memory_order_relaxed);
-        const uint64_t n = std::min<uint64_t>(uint64_t(frames), occupancy);
-        const uint64_t rpos = g_read % kRingFrames;
-        const uint64_t first = std::min(n, kRingFrames - rpos);
-        std::memcpy(dst, &g_ring[rpos], first * 4);
-        if (n > first) std::memcpy(dst + first, &g_ring[0], (n - first) * 4);
-        g_read += n;
-        g_device += uint64_t(frames);
-        missing = size_t(frames) - size_t(n);
-        if (missing) std::memset(dst + n, 0, missing * 4);  // underrun: silence
-        const uint64_t due = g_read + g_delay_frames.load(std::memory_order_relaxed);
-        while (!g_pending.empty() && g_pending.front().end <= due) {
-            finished.push_back(g_pending.front().ctx);
-            g_pending.pop_front();
-        }
-        pending_now = g_pending.size();
+    const uint64_t r = g_read.load(std::memory_order_relaxed);
+    const uint64_t w = g_written.load(std::memory_order_acquire);
+    const uint64_t occupancy = w >= r ? (w - r) : 0;
+    const uint64_t prev_min = g_occ_min.load(std::memory_order_relaxed);
+    if (occupancy < prev_min) g_occ_min.store(occupancy, std::memory_order_relaxed);
+    const uint64_t prev_max = g_occ_max.load(std::memory_order_relaxed);
+    if (occupancy > prev_max) g_occ_max.store(occupancy, std::memory_order_relaxed);
+
+    const uint64_t n = std::min<uint64_t>(uint64_t(frames), occupancy);
+    const uint64_t rpos = r & kRingMask;
+    const uint64_t first = std::min(n, kRingFrames - rpos);
+    if (first) std::memcpy(dst, &g_ring[rpos], first * 4);
+    if (n > first) std::memcpy(dst + first, &g_ring[0], (n - first) * 4);
+    const uint64_t new_r = r + n;
+    g_read.store(new_r, std::memory_order_release);
+    g_device.fetch_add(uint64_t(frames), std::memory_order_relaxed);
+
+    const size_t missing = size_t(frames) - size_t(n);
+    if (missing) std::memset(dst + n, 0, missing * 4);  // underrun: silence
+
+    const uint64_t due = new_r + g_delay_frames.load(std::memory_order_relaxed);
+    uint32_t phead = g_pend_head.load(std::memory_order_relaxed);
+    const uint32_t ptail = g_pend_tail.load(std::memory_order_acquire);
+    uint32_t dtail = g_done_tail.load(std::memory_order_relaxed);
+    const uint32_t dhead = g_done_head.load(std::memory_order_acquire);
+    uint32_t pushed = 0;
+    while (phead != ptail && (dtail - dhead) < kDoneCap) {
+        const Pending& pe = g_pending[phead & kPendMask];
+        if (pe.end > due) break;
+        g_done_q[dtail & kDoneMask] = pe.ctx;
+        dtail++;
+        phead++;
+        pushed++;
     }
-    cb_stats(frames, missing * 4);
-    for (void* c : finished) g_done(c);
+    if (pushed) {
+        g_pend_head.store(phead, std::memory_order_release);
+        g_done_tail.store(dtail, std::memory_order_release);
+        g_done_futex.fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+    }
+
+    if (g_cb_last_ns) {
+        const uint64_t gap = now - g_cb_last_ns;
+        const uint64_t mg = g_cb_max_gap_ns.load(std::memory_order_relaxed);
+        if (gap > mg) g_cb_max_gap_ns.store(gap, std::memory_order_relaxed);
+    }
+    g_cb_last_ns = now;
+    g_cb_calls.fetch_add(1, std::memory_order_relaxed);
+    if (frames < g_cb_min_frames.load(std::memory_order_relaxed)) g_cb_min_frames.store(frames, std::memory_order_relaxed);
+    if (frames > g_cb_max_frames.load(std::memory_order_relaxed)) g_cb_max_frames.store(frames, std::memory_order_relaxed);
+    if (missing) {
+        g_cb_underruns.fetch_add(1, std::memory_order_relaxed);
+        g_cb_silent_frames.fetch_add(missing, std::memory_order_relaxed);
+    }
 #if NX_DIAGNOSTICS_ON
-    diag::audio_callback(diag_start, monotonic_ns(), frames, uint64_t(missing), occupancy_now, pending_now);
+    diag::audio_callback(now, monotonic_ns(), frames, uint64_t(missing), occupancy, uint64_t(ptail - phead));
 #endif
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
@@ -174,10 +236,15 @@ bool audio_open(AudioDone done) {
     g_done = done;
     // NX_MUTE=1 (and headless test runs): no device, the callers pace themselves with a timer (as on Windows and macOS).
     if (headless() || std::getenv("NX_MUTE")) return false;
+    std::lock_guard lk(g_prod_lock);
+    if (!g_done_thread_started.exchange(true, std::memory_order_acq_rel)) {
+        std::thread(audio_done_thread).detach();
+    }
     return audio_stream_create();
 }
 
 void audio_pause(bool paused) {
+    std::lock_guard lk(g_prod_lock);
     if (!g_stream) return;
     if (paused) {
         AAudioStream_requestPause(g_stream);
@@ -216,34 +283,52 @@ static void measure_latency(uint64_t start, uint64_t read, uint64_t device) {
 }
 
 bool audio_submit(const void* data, size_t bytes, void* ctx) {
-    audio_reopen_if_disconnected();
-    if (!g_stream) return false;
-    uint64_t start, read, device;
+    uint64_t start = 0, read = 0, device = 0;
+    bool overflow_ctx = false;
 #if NX_DIAGNOSTICS_ON
     uint64_t diag_pending = 0;
     bool diag_truncated = false;
 #endif
     {
-        std::lock_guard lk(g_audio);
-        start = g_written, read = g_read, device = g_device;
+        std::lock_guard lk(g_prod_lock);
+        audio_reopen_if_disconnected();
+        if (!g_stream) return false;
+        start = g_written.load(std::memory_order_relaxed);
+        read = g_read.load(std::memory_order_acquire);
+        device = g_device.load(std::memory_order_relaxed);
+        const uint64_t occ = start >= read ? (start - read) : 0;
+        const uint64_t free_frames = occ < kRingFrames ? (kRingFrames - occ) : 0;
         const uint64_t want = bytes / 4;
-        const uint64_t n = std::min<uint64_t>(want, kRingFrames - (g_written - g_read));  // never more than a full ring
+        const uint64_t n = std::min<uint64_t>(want, free_frames);  // never more than a full ring
         if (n < want) g_truncations.fetch_add(1, std::memory_order_relaxed);
         const auto* src = static_cast<const uint8_t*>(data);
-        const uint64_t wpos = g_written % kRingFrames;
+        const uint64_t wpos = start & kRingMask;
         const uint64_t first = std::min(n, kRingFrames - wpos);
-        std::memcpy(&g_ring[wpos], src, first * 4);
+        if (first) std::memcpy(&g_ring[wpos], src, first * 4);
         if (n > first) std::memcpy(&g_ring[0], src + first * 4, (n - first) * 4);
-        g_written += n;
-        g_pending.push_back({g_written, ctx});
-        g_pending_max.store(std::max(g_pending_max.load(std::memory_order_relaxed), uint64_t(g_pending.size())),
-                            std::memory_order_relaxed);
+        const uint64_t new_w = start + n;
+        g_written.store(new_w, std::memory_order_release);
+
+        const uint32_t ptail = g_pend_tail.load(std::memory_order_relaxed);
+        const uint32_t phead = g_pend_head.load(std::memory_order_acquire);
+        if (ptail - phead < kPendCap) {
+            g_pending[ptail & kPendMask] = {new_w, ctx};
+            g_pend_tail.store(ptail + 1, std::memory_order_release);
+            const uint64_t pcnt = uint64_t((ptail + 1) - phead);
+            const uint64_t pmax = g_pending_max.load(std::memory_order_relaxed);
+            if (pcnt > pmax) g_pending_max.store(pcnt, std::memory_order_relaxed);
 #if NX_DIAGNOSTICS_ON
-        diag_pending = g_pending.size();
+            diag_pending = pcnt;
+#endif
+        } else {
+            overflow_ctx = true;
+        }
+#if NX_DIAGNOSTICS_ON
         diag_truncated = n < want;
 #endif
+        measure_latency(start, read, device);
     }
-    measure_latency(start, read, device);
+    if (overflow_ctx && g_done) g_done(ctx);
 #if NX_DIAGNOSTICS_ON
     diag::audio_submit(diag_pending, diag_truncated);
 #endif
@@ -265,8 +350,9 @@ AudioDiagnostics audio_diagnostics() {
 void audio_set_delay_ms(uint32_t ms) { g_delay_frames.store(std::min<uint32_t>(ms, 500) * 48, std::memory_order_relaxed); }
 
 uint32_t audio_queued() {
-    std::lock_guard lk(g_audio);
-    return uint32_t(g_pending.size());
+    const uint32_t ptail = g_pend_tail.load(std::memory_order_acquire);
+    const uint32_t phead = g_pend_head.load(std::memory_order_acquire);
+    return ptail - phead;
 }
 
 }  // namespace nx::plat

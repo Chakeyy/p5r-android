@@ -49,6 +49,8 @@ struct GpuImage {
     bool bloom_cleared = false;     // cleared to black when NX_DISABLE_BLOOM skips P5R's blur passes
     bool is_window_target = false;  // presented by gpu_present (only present_crop region is read)
     int32_t present_crop_x = 0, present_crop_y = 0, present_crop_w = 0, present_crop_h = 0;
+    uint64_t alloc_bytes = 0, created_ns = 0;
+    bool evicted = false;
 };
 
 // NX_LOW_3D (nvn_image.cpp): 3D scene render targets (960x540) are created at 720x405 (0.75x, 480p) or 640x360 (0.667x, 360p)
@@ -327,6 +329,11 @@ struct FrameTimes {
 FrameTimes& frame_times();
 void frame_log(uint64_t frames);  // the mode's counters, with the timing log
 void free_retired_images(uint64_t completed);
+void retire_evicted_image(std::shared_ptr<GpuImage> img);
+uint64_t drain_free_images(uint64_t target_bytes);
+void trim_idle_images();
+void image_vram_account(int64_t delta_bytes, int64_t delta_count);
+void image_vram_log();
 // A GPU-written image of a destroyed texture with the same memory and shape (nvn_frames.cpp), or null.
 std::shared_ptr<GpuImage> reuse_image(const Texture& t);  // images of textures destroyed before submit `completed` + 1
 std::shared_ptr<GpuImage> take_free_image(const GpuImage& proto);

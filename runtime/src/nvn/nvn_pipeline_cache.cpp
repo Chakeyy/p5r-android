@@ -6,6 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 
 #include <atomic>
 #include <mutex>
@@ -34,6 +37,8 @@ std::mutex g_warm_lock;
 std::mutex g_disk_lock;
 std::shared_mutex g_cache_rwlock;
 std::atomic<bool> g_cache_dirty{false};
+std::atomic<bool> g_keys_dirty{false};
+std::atomic<uint32_t> g_new_pipelines_since_save{0};
 std::atomic<bool> g_save_in_flight{false};
 std::unordered_set<uint64_t> g_known;  // hashes of the records in the .keys file or already queued to it
 std::vector<WarmRec> g_new_recs;
@@ -69,6 +74,9 @@ std::vector<uint8_t> read_cache_file(const std::string& path) {
             size_t read_bytes = std::fread(data.data(), 1, data.size(), f);
             data.resize(read_bytes);
         }
+#if defined(__linux__)
+        posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+#endif
         std::fclose(f);
     }
     return data;
@@ -100,8 +108,11 @@ VkPipelineCache pipeline_cache() {
         ci.initialDataSize = 0, ci.pInitialData = nullptr;  // a cache the driver refuses: start empty
         p_vkCreatePipelineCache(vk_device(), &ci, nullptr, &g_cache);
     }
-    g_saved_size = data.size();
-    log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), data.size());
+    const size_t loaded_sz = data.size();
+    std::vector<uint8_t>().swap(data);
+    plat::purge_heap();
+    g_saved_size = loaded_sz;
+    log("nvn/vk: pipeline cache %s (%zu bytes loaded)", g_path.c_str(), loaded_sz);
     return g_cache;
 }
 
@@ -120,14 +131,21 @@ void pipeline_cache_save() {
     std::string tmp = g_path + ".tmp";
     if (FILE* f = plat::fopen_utf8(tmp, "wb")) {
         bool ok = std::fwrite(data.data(), 1, n, f) == n;
+        std::fflush(f);
+#if defined(__linux__)
+        posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+#endif
         ok = std::fclose(f) == 0 && ok;
         std::remove(g_path.c_str());
         if (ok && std::rename(tmp.c_str(), g_path.c_str()) == 0) g_saved_size = n;
     }
+    std::vector<uint8_t>().swap(data);
+    plat::purge_heap();
 }
 
 void note_pipeline_created(uint64_t ns, bool worker) {
     (worker ? g_worker_pipelines : g_pipelines)++, (worker ? g_worker_ns : g_pipeline_ns) += ns;
+    g_new_pipelines_since_save.fetch_add(1, std::memory_order_relaxed);
     g_cache_dirty.store(true, std::memory_order_release);
 }
 void note_pipeline_waited(uint64_t ns) { g_waited++, g_waited_ns += ns; }
@@ -203,7 +221,7 @@ void warm_record(const PipelineKey& k) {
     std::lock_guard lk(g_warm_lock);
     if (g_known.size() < 16384 && g_known.insert(rec_hash(r)).second) {
         g_new_recs.push_back(r);  // ~700 bytes each
-        g_cache_dirty.store(true, std::memory_order_release);
+        g_keys_dirty.store(true, std::memory_order_release);
     }
 }
 
@@ -255,18 +273,35 @@ void creation_log(uint64_t frames) {
     g_worker_pipelines = 0, g_worker_ns = 0;
     g_prewarmed = g_waited = g_waited_ns = g_skipped = 0;
     g_pipelines = 0, g_pipeline_ns = 0, g_astc = g_astc_ns = 0;
-    static uint64_t last_save_ns = 0;
+    static uint64_t last_bin_save_ns = 0;
+    static uint64_t last_keys_save_ns = 0;
     const uint64_t now_ns = plat::monotonic_ns();
-    if (g_cache && g_cache_dirty.load(std::memory_order_acquire) && !pipeline_workers_busy() &&
-        now_ns - last_save_ns >= 20ULL * 1'000'000'000ULL &&
+    const uint32_t new_pipes = g_new_pipelines_since_save.load(std::memory_order_relaxed);
+    const bool want_bin = g_cache && g_cache_dirty.load(std::memory_order_acquire) &&
+                          ((new_pipes >= 32u && now_ns - last_bin_save_ns >= 30ULL * 1'000'000'000ULL) ||
+                           (new_pipes >= 1u && now_ns - last_bin_save_ns >= 180ULL * 1'000'000'000ULL));
+    const bool want_keys = g_cache && g_keys_dirty.load(std::memory_order_acquire) &&
+                           now_ns - last_keys_save_ns >= 20ULL * 1'000'000'000ULL;
+    if ((want_bin || want_keys) && !pipeline_workers_busy() &&
         !g_save_in_flight.exchange(true, std::memory_order_acq_rel)) {
-        last_save_ns = now_ns;
-        g_cache_dirty.store(false, std::memory_order_release);
-        std::thread([] {
+        if (want_bin) {
+            last_bin_save_ns = now_ns;
+            last_keys_save_ns = now_ns;
+            g_cache_dirty.store(false, std::memory_order_release);
+            g_keys_dirty.store(false, std::memory_order_release);
+            g_new_pipelines_since_save.store(0, std::memory_order_relaxed);
+        } else {
+            last_keys_save_ns = now_ns;
+            g_keys_dirty.store(false, std::memory_order_release);
+        }
+        std::thread([want_bin] {
             plat::set_thread_name("cache-writer");
-            plat::reset_current_thread_affinity("cache-writer");
-            plat::set_thread_priority(10);
-            pipeline_cache_save();
+            plat::pin_current_thread_to_little_cores("cache-writer");
+            plat::set_thread_priority(15);
+            if (want_bin)
+                pipeline_cache_save();
+            else
+                warm_save();
             g_save_in_flight.store(false, std::memory_order_release);
         }).detach();
     }

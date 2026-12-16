@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -113,6 +115,8 @@ struct FdStorage : Storage {
     }
     void read(uint64_t off, void* dst, size_t n) override {
         if (off + n > size) fail("%s: read past the end (offset %llu)", name.c_str(), (unsigned long long)off);
+        const uint64_t orig_off = off;
+        const size_t orig_n = n;
         uint8_t* p = static_cast<uint8_t*>(dst);
         while (n) {
             ssize_t r = pread(fd, p, n, off_t(off));
@@ -120,6 +124,20 @@ struct FdStorage : Storage {
             if (r <= 0) fail("%s: read error at %llu (%s)", name.c_str(), (unsigned long long)off, r < 0 ? strerror(errno) : "end of file");
             p += r, off += uint64_t(r), n -= size_t(r);
         }
+#if defined(__ANDROID__) || defined(__linux__)
+        static const bool drop_cache = [] {
+            const char* e = std::getenv("NX_NO_FADVISE");
+            return !(e && e[0] == '1');
+        }();
+        // Trim OS page cache ONLY on large bulk streaming reads (>= 256 KiB) over their exact byte range
+        // so small sequential CPK index reads and kernel readahead windows stay hot without flash stalls.
+        if (drop_cache && orig_n >= (256u << 10)) {
+            const off_t page_sz = 4096;
+            const off_t start = (off_t(orig_off) + page_sz - 1) & ~(page_sz - 1);
+            const off_t end = off_t(orig_off + orig_n) & ~(page_sz - 1);
+            if (end > start) posix_fadvise(fd, start, end - start, POSIX_FADV_DONTNEED);
+        }
+#endif
     }
 };
 
@@ -167,6 +185,17 @@ void ctr_read(Storage* raw, uint64_t raw_off, uint64_t ctr_off, const Aes128& ke
     uint8_t* out = static_cast<uint8_t*>(dst);
     while (n) {
         size_t want = std::min<size_t>(n, kChunk);
+        // Zero-copy fast path for 16-byte-aligned whole blocks directly into caller's output buffer.
+        if (skip == 0 && want >= 16 && raw_off + (want & ~size_t(15)) <= raw->size) {
+            const size_t bulk = want & ~size_t(15);
+            raw->read(raw_off, out, bulk);
+            uint8_t iv[16];
+            std::memcpy(iv, upper, 8);
+            wr_be64(iv + 8, ctr_off >> 4);
+            aes_ctr(key, iv, out, bulk);
+            out += bulk, n -= bulk, raw_off += bulk, ctr_off += bulk;
+            continue;
+        }
         size_t span = size_t((skip + want + 15) & ~uint64_t(15));
         uint64_t rstart = raw_off - skip;
         size_t avail = size_t(std::min<uint64_t>(span, raw->size - rstart));
@@ -1463,6 +1492,8 @@ int run_import(const std::vector<InputFile>& inputs, const Options& opt, std::st
 // ---- the game read in place (nxgame.h) ----
 
 struct GameImage::Impl {
+    static inline std::atomic<uint64_t> s_next_image_id{1};
+    uint64_t image_id = s_next_image_id.fetch_add(1, std::memory_order_relaxed);
     std::vector<std::unique_ptr<Storage>> files;
     std::unique_ptr<Nca> base;
     uint64_t title = 0;
@@ -1473,15 +1504,80 @@ struct GameImage::Impl {
     std::map<std::string, Entry> entries;                  // every file and folder (folders: dir = true)
     std::map<std::string, std::vector<std::string>> kids;  // folder -> its children's names
 
-    // Bytes of the section's decrypted data at [pos, pos + n): no shared state, so any thread may read.
+    // Bytes of the section's decrypted data at [pos, pos + n): lock-free TLS cache for small/medium reads.
     void read_section(uint64_t pos, void* dst, size_t n) const {
+        if (!n) return;
         const Section& s = base->sec[sec];
+        static const bool cache_on = [] {
+            const char* e = std::getenv("NX_NO_ROMFS_CACHE");
+            return !(e && e[0] == '1');
+        }();
+        constexpr uint64_t kBlock = 64u << 10;  // 64 KiB decrypted cache blocks
+        constexpr size_t kSlots = 8;            // 512 KiB max per active reader thread
+        thread_local std::vector<uint8_t> tl_buf;
+        if (cache_on && n <= (128u << 10)) {
+            const uint64_t file_avail = base->file->size > s.off ? base->file->size - s.off : 0;
+            const uint64_t sec_limit = std::min<uint64_t>(s.size, file_avail);
+            if (pos < sec_limit) {
+                struct Slot {
+                    uint64_t id = 0;
+                    uint64_t blk = ~uint64_t(0);
+                    uint64_t stamp = 0;
+                    uint32_t valid = 0;
+                    std::vector<uint8_t> data;
+                };
+                thread_local Slot tl_slots[kSlots];
+                thread_local uint64_t tl_clock = 0;
+                uint8_t* out = static_cast<uint8_t*>(dst);
+                uint64_t cur = pos;
+                size_t rem = n;
+                while (rem && cur < sec_limit) {
+                    const uint64_t blk = cur & ~(kBlock - 1ull);
+                    size_t hit = kSlots, lru = 0;
+                    for (size_t i = 0; i < kSlots; i++) {
+                        if (tl_slots[i].id == image_id && tl_slots[i].blk == blk) {
+                            hit = i;
+                            break;
+                        }
+                        if (tl_slots[i].stamp < tl_slots[lru].stamp) lru = i;
+                    }
+                    if (hit == kSlots) {
+                        hit = lru;
+                        Slot& sl = tl_slots[hit];
+                        const size_t blen = size_t(std::min<uint64_t>(kBlock, sec_limit - blk));
+                        sl.data.resize(blen);
+                        if (s.crypt() == 1) {
+                            base->file->read(s.off + blk, sl.data.data(), blen);
+                        } else {
+                            ctr_read(base->file.get(), s.off + blk, s.off + blk, base->key, s.upper, sl.data.data(),
+                                     blen, tl_buf);
+                        }
+                        sl.id = image_id;
+                        sl.blk = blk;
+                        sl.valid = uint32_t(blen);
+                    }
+                    Slot& sl = tl_slots[hit];
+                    sl.stamp = ++tl_clock;
+                    const size_t in = size_t(cur - blk);
+                    if (in >= sl.valid) break;
+                    const size_t m = std::min<size_t>(rem, sl.valid - in);
+                    std::memcpy(out, sl.data.data() + in, m);
+                    out += m;
+                    cur += m;
+                    rem -= m;
+                }
+                if (rem == 0) return;
+                pos = cur;
+                dst = out;
+                n = rem;
+            }
+        }
         if (s.crypt() == 1) {
             base->file->read(s.off + pos, dst, n);
             return;
         }
-        std::vector<uint8_t> buf;
-        ctr_read(base->file.get(), s.off + pos, s.off + pos, base->key, s.upper, dst, n, buf);
+        ctr_read(base->file.get(), s.off + pos, s.off + pos, base->key, s.upper, dst, n, tl_buf);
+        if (tl_buf.capacity() > (256u << 10)) std::vector<uint8_t>().swap(tl_buf);
     }
 };
 

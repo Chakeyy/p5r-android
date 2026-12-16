@@ -261,6 +261,7 @@ const char* source_name(NvnSource s);
 const ShaderInfo* shader_for(uint64_t code_host, uint64_t control);
 const ShaderInfo* shader_for_prewarm(const std::string& hash);
 const ShaderInfo* shader_by_hash(const std::string& hash);  // one already loaded, or null
+void shader_pak_finish_prewarm();
 uint64_t shader_epoch();
 #endif
 

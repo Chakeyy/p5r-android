@@ -101,6 +101,19 @@ void decommit(uint64_t addr, uint64_t size) {
     mprotect(reinterpret_cast<void*>(addr), size, PROT_NONE);
 }
 
+void release_pages(uint64_t addr, uint64_t size) {
+    const uint64_t lo = (addr + 0xFFFull) & ~0xFFFull;
+    const uint64_t hi = (addr + size) & ~0xFFFull;
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
+}
+
+void purge_heap() {
+#ifndef M_PURGE
+#define M_PURGE (-101)
+#endif
+    mallopt(M_PURGE, 0);
+}
+
 // ---- threads and time -----------------------------------------------------------------------------------------
 
 struct ThreadStart {

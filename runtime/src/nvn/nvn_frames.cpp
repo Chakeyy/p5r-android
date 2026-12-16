@@ -773,6 +773,7 @@ uint64_t frame_ring_size() { return async_gpu() ? g_ring_size : 0; }
 
 void frame_log(uint64_t frames) {
     gpu_busy_log(frames);
+    image_vram_log();
     if (uint64_t waits = g_game_waits.exchange(0))
         log("nvn/vk: the game's waits (syncs, finish, pool invalidate/finalize): %llu blocked, %.2f ms per frame",
             (unsigned long long)waits, double(g_game_wait_ns.exchange(0)) / 1e6 / double(frames));
@@ -1021,7 +1022,7 @@ void free_retired_images(uint64_t completed) {
     for (auto& img : dead) {
         if (!img || !img->image) continue;
         if (img.use_count() > 1) continue;  // another live texture shares it (image_of): freed with the last one
-        if (!img->rendered && img->memory && img->view) {
+        if (!img->rendered && !img->evicted && img->memory && img->view) {
             std::lock_guard lk(g_grave_lock);
             if (g_free_image_count < kMaxFreeImages) {
                 img->in_free_pool = true;
@@ -1033,9 +1034,61 @@ void free_retired_images(uint64_t completed) {
         forget_image_views(*img, false);
         if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
         p_vkDestroyImage(vk_device(), img->image, nullptr);
-        if (img->memory) p_vkFreeMemory(vk_device(), img->memory, nullptr);
+        if (img->memory) {
+            p_vkFreeMemory(vk_device(), img->memory, nullptr);
+            if (img->alloc_bytes) {
+                image_vram_account(-int64_t(img->alloc_bytes), -1);
+                img->alloc_bytes = 0;
+            }
+        }
         img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
     }
+}
+
+void retire_evicted_image(std::shared_ptr<GpuImage> img) {
+    if (!img) return;
+    std::lock_guard lk(g_grave_lock);
+    g_grave.push_back({g_submitted + 1, std::move(img)});
+}
+
+uint64_t drain_free_images(uint64_t target_bytes) {
+    std::vector<std::shared_ptr<GpuImage>> drop;
+    uint64_t queued_bytes = 0;
+    {
+        std::lock_guard lk(g_grave_lock);
+        for (auto it = g_free_images.begin(); it != g_free_images.end() && queued_bytes < target_bytes;) {
+            auto& vec = it->second;
+            while (!vec.empty() && queued_bytes < target_bytes) {
+                auto img = std::move(vec.back());
+                vec.pop_back();
+                if (g_free_image_count > 0) g_free_image_count--;
+                img->in_free_pool = false;
+                queued_bytes += img->alloc_bytes;
+                drop.push_back(std::move(img));
+            }
+            if (vec.empty())
+                it = g_free_images.erase(it);
+            else
+                ++it;
+        }
+    }
+    uint64_t freed = 0;
+    for (auto& img : drop) {
+        if (!img || !img->image || img.use_count() > 1) continue;
+        forget_image_views(*img, false);
+        if (img->view) p_vkDestroyImageView(vk_device(), img->view, nullptr);
+        p_vkDestroyImage(vk_device(), img->image, nullptr);
+        if (img->memory) {
+            p_vkFreeMemory(vk_device(), img->memory, nullptr);
+            if (img->alloc_bytes) {
+                freed += img->alloc_bytes;
+                image_vram_account(-int64_t(img->alloc_bytes), -1);
+                img->alloc_bytes = 0;
+            }
+        }
+        img->image = VK_NULL_HANDLE, img->memory = VK_NULL_HANDLE, img->view = VK_NULL_HANDLE;
+    }
+    return freed;
 }
 
 bool claim_free_image(const std::shared_ptr<GpuImage>& img) {
@@ -1095,6 +1148,9 @@ std::shared_ptr<GpuImage> take_free_image(const GpuImage& proto) {
     fresh->mutable_format = old->mutable_format;
     fresh->cube_compat = old->cube_compat;
     fresh->alpha_from_r = old->alpha_from_r;
+    fresh->alloc_bytes = old->alloc_bytes;
+    fresh->created_ns = plat::monotonic_ns();
+    old->alloc_bytes = 0;
     old->image = VK_NULL_HANDLE;
     old->memory = VK_NULL_HANDLE;
     old->view = VK_NULL_HANDLE;

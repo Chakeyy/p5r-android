@@ -3,7 +3,7 @@
 // only used on a few kilobytes (NCA headers, key unwrapping) and is the plain byte-wise inverse cipher.
 #include "nxcrypto.h"
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_AES)
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_AES) || defined(__ARM_FEATURE_SHA2))
 #include <arm_neon.h>
 #endif
 
@@ -234,6 +234,39 @@ Sha256::Sha256() {
 }
 
 void Sha256::block(const uint8_t* p) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+    uint32x4_t abcd0 = vld1q_u32(&h_[0]);
+    uint32x4_t efgh0 = vld1q_u32(&h_[4]);
+    uint32x4_t abcd = abcd0, efgh = efgh0;
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+    auto step = [&](uint32x4_t msg, int r) {
+        uint32x4_t tmp = vaddq_u32(msg, vld1q_u32(&K256[r]));
+        uint32x4_t prev = abcd;
+        abcd = vsha256hq_u32(abcd, efgh, tmp);
+        efgh = vsha256h2q_u32(efgh, prev, tmp);
+    };
+    step(m0, 0);  m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+    step(m1, 4);  m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+    step(m2, 8);  m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+    step(m3, 12); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+    step(m0, 16); m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+    step(m1, 20); m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+    step(m2, 24); m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+    step(m3, 28); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+    step(m0, 32); m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+    step(m1, 36); m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+    step(m2, 40); m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+    step(m3, 44); m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+    step(m0, 48);
+    step(m1, 52);
+    step(m2, 56);
+    step(m3, 60);
+    vst1q_u32(&h_[0], vaddq_u32(abcd, abcd0));
+    vst1q_u32(&h_[4], vaddq_u32(efgh, efgh0));
+#else
     uint32_t w[64];
     for (int i = 0; i < 16; i++) w[i] = uint32_t(p[4 * i]) << 24 | uint32_t(p[4 * i + 1]) << 16 | uint32_t(p[4 * i + 2]) << 8 | p[4 * i + 3];
     for (int i = 16; i < 64; i++) {
@@ -248,6 +281,7 @@ void Sha256::block(const uint8_t* p) {
         h = g, g = f, f = e, e = d + t1, d = c, c = b, b = a, a = t1 + t2;
     }
     h_[0] += a, h_[1] += b, h_[2] += c, h_[3] += d, h_[4] += e, h_[5] += f, h_[6] += g, h_[7] += h;
+#endif
 }
 
 void Sha256::update(const void* data, size_t n) {

@@ -10,12 +10,26 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+#include <arm_neon.h>
+#endif
 
 #ifndef NX_SHADERS_STANDALONE
 #include <atomic>
+#include <cerrno>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <unordered_set>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <nx/runtime.h>
 
@@ -42,6 +56,60 @@ inline uint32_t rd32(const uint8_t* p) {
 Sha1::Sha1() : h_{0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0} {}
 
 void Sha1::block(const uint8_t* p) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA2)
+    const uint32x4_t k0 = vdupq_n_u32(0x5a827999u);
+    const uint32x4_t k1 = vdupq_n_u32(0x6ed9eba1u);
+    const uint32x4_t k2 = vdupq_n_u32(0x8f1bbcdcu);
+    const uint32x4_t k3 = vdupq_n_u32(0xca62c1d6u);
+    uint32x4_t abcd0 = vld1q_u32(&h_[0]);
+    uint32_t e0 = h_[4];
+    uint32x4_t abcd = abcd0;
+    uint32_t e = e0;
+    uint32x4_t m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 0)));
+    uint32x4_t m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16)));
+    uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 32)));
+    uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 48)));
+    auto rc = [&](uint32x4_t msg, uint32x4_t k) {
+        uint32_t e_next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+        abcd = vsha1cq_u32(abcd, e, vaddq_u32(msg, k));
+        e = e_next;
+    };
+    auto rp = [&](uint32x4_t msg, uint32x4_t k) {
+        uint32_t e_next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+        abcd = vsha1pq_u32(abcd, e, vaddq_u32(msg, k));
+        e = e_next;
+    };
+    auto rm = [&](uint32x4_t msg, uint32x4_t k) {
+        uint32_t e_next = vsha1h_u32(vgetq_lane_u32(abcd, 0));
+        abcd = vsha1mq_u32(abcd, e, vaddq_u32(msg, k));
+        e = e_next;
+    };
+    auto su = [](uint32x4_t a, uint32x4_t b, uint32x4_t c, uint32x4_t d) {
+        return vsha1su1q_u32(vsha1su0q_u32(a, b, c), d);
+    };
+    rc(m0, k0); m0 = su(m0, m1, m2, m3);
+    rc(m1, k0); m1 = su(m1, m2, m3, m0);
+    rc(m2, k0); m2 = su(m2, m3, m0, m1);
+    rc(m3, k0); m3 = su(m3, m0, m1, m2);
+    rc(m0, k0); m0 = su(m0, m1, m2, m3);
+    rp(m1, k1); m1 = su(m1, m2, m3, m0);
+    rp(m2, k1); m2 = su(m2, m3, m0, m1);
+    rp(m3, k1); m3 = su(m3, m0, m1, m2);
+    rp(m0, k1); m0 = su(m0, m1, m2, m3);
+    rp(m1, k1); m1 = su(m1, m2, m3, m0);
+    rm(m2, k2); m2 = su(m2, m3, m0, m1);
+    rm(m3, k2); m3 = su(m3, m0, m1, m2);
+    rm(m0, k2); m0 = su(m0, m1, m2, m3);
+    rm(m1, k2); m1 = su(m1, m2, m3, m0);
+    rm(m2, k2); m2 = su(m2, m3, m0, m1);
+    rp(m3, k3); m3 = su(m3, m0, m1, m2);
+    rp(m0, k3);
+    rp(m1, k3);
+    rp(m2, k3);
+    rp(m3, k3);
+    vst1q_u32(&h_[0], vaddq_u32(abcd, abcd0));
+    h_[4] = e + e0;
+#else
     uint32_t w[80];
     for (int i = 0; i < 16; i++)
         w[i] = uint32_t(p[4 * i]) << 24 | uint32_t(p[4 * i + 1]) << 16 | uint32_t(p[4 * i + 2]) << 8 | p[4 * i + 3];
@@ -57,6 +125,7 @@ void Sha1::block(const uint8_t* p) {
         e = d, d = c, c = rol(b, 30), b = a, a = t;
     }
     h_[0] += a, h_[1] += b, h_[2] += c, h_[3] += d, h_[4] += e;
+#endif
 }
 
 void Sha1::update(const void* data, size_t size) {
@@ -259,6 +328,299 @@ bool read_whole(const std::string& path, std::string& out) {
     return ok;
 }
 
+// Append-only mmap-backed hot shader bundle (<data_root>/spirv/shaders_cache.pak).
+// Eliminates thousands of Android FUSE open()/stat() calls inside the 29K-file spirv/ directory.
+// Format: 16-byte header {magic="SPK1", version=1, reserved=0} followed by sequential records:
+//   PakRecHeader {rec_magic="PSHR", size, hash[16]} + `size` bytes of SPIR-V words (starting with 0x07230203).
+// NX_SHADER_PAK=0 disables and reads loose .spv files directly.
+struct ShaderPak {
+    static constexpr uint32_t kFileMagic = 0x314B5053u;   // "SPK1"
+    static constexpr uint32_t kRecMagic = 0x52485350u;    // "PSHR"
+    static constexpr uint32_t kSpirvMagic = 0x07230203u;
+    struct FileHeader {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t reserved;
+    };
+    struct RecHeader {
+        uint32_t rec_magic;
+        uint32_t size;
+        char hash[16];
+    };
+    struct Entry {
+        uint64_t off;
+        uint32_t size;
+    };
+    struct PendingRec {
+        char hash[16];
+        std::vector<uint32_t> words;
+    };
+
+    std::once_flag init_flag;
+    bool enabled = false;
+    std::string path;
+    // Immutable after call_once init(): safe for lock-free concurrent reads from prewarm + replay threads.
+    const uint8_t* mapped = nullptr;
+    size_t mapped_size = 0;
+    int mapped_fd = -1;
+    std::unordered_map<uint64_t, Entry> index;
+
+    std::mutex pending_lock;
+    std::unordered_set<uint64_t> queued_keys;
+    std::vector<PendingRec> pending;
+    uint64_t last_flush_ns = 0;
+    std::atomic<bool> flush_in_flight{false};
+    std::mutex write_lock;
+    uint64_t disk_end = 0;
+
+    std::atomic<uint64_t> hits{0}, misses{0};
+
+    static bool parse_hex64(const char* s, size_t len, uint64_t& out) {
+        if (len != 16) return false;
+        uint64_t v = 0;
+        for (size_t i = 0; i < 16; i++) {
+            unsigned char c = static_cast<unsigned char>(s[i]);
+            uint64_t d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else return false;
+            v = (v << 4) | d;
+        }
+        out = v;
+        return true;
+    }
+
+    void ensure_init(const std::string& dir) {
+        std::call_once(init_flag, [&] {
+#if !defined(_WIN32)
+            if (const char* e = std::getenv("NX_SHADER_PAK"); e && e[0] == '0') return;
+            path = dir + "shaders_cache.pak";
+            enabled = true;
+            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return;
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || st.st_size < int64_t(sizeof(FileHeader))) {
+                close(fd);
+                return;
+            }
+            size_t fsz = size_t(st.st_size);
+            void* p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED) {
+                close(fd);
+                return;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(p);
+            FileHeader fh{};
+            std::memcpy(&fh, bytes, sizeof fh);
+            if (fh.magic != kFileMagic || fh.version != 1) {
+                munmap(p, fsz);
+                close(fd);
+                return;
+            }
+            uint64_t off = sizeof(FileHeader);
+            index.reserve(2048);
+            while (off + sizeof(RecHeader) <= fsz) {
+                RecHeader rh{};
+                std::memcpy(&rh, bytes + off, sizeof rh);
+                if (rh.rec_magic != kRecMagic || rh.size < 20 || (rh.size & 3u) != 0 || rh.size > (16u << 20)) break;
+                const uint64_t data_off = off + sizeof(RecHeader);
+                if (data_off + rh.size > fsz) break;
+                uint32_t magic = 0;
+                std::memcpy(&magic, bytes + data_off, 4);
+                if (magic != kSpirvMagic) break;
+                uint64_t key = 0;
+                if (parse_hex64(rh.hash, 16, key)) index.emplace(key, Entry{data_off, rh.size});
+                off = data_off + rh.size;
+            }
+            if (off < fsz) {
+                // Trim any partial record left by an earlier crash BEFORE keeping the read-only mmap active.
+                munmap(p, fsz);
+                close(fd);
+                int wfd = open(path.c_str(), O_RDWR | O_CLOEXEC);
+                if (wfd >= 0) {
+                    if (ftruncate(wfd, off_t(off)) != 0) off = 0;
+                    close(wfd);
+                } else {
+                    off = 0;
+                }
+                index.clear();
+                if (off < sizeof(FileHeader)) return;
+                fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) return;
+                p = mmap(nullptr, size_t(off), PROT_READ, MAP_PRIVATE, fd, 0);
+                if (p == MAP_FAILED) {
+                    close(fd);
+                    return;
+                }
+                bytes = static_cast<const uint8_t*>(p);
+                fsz = size_t(off);
+                uint64_t roff = sizeof(FileHeader);
+                while (roff + sizeof(RecHeader) <= fsz) {
+                    RecHeader rh{};
+                    std::memcpy(&rh, bytes + roff, sizeof rh);
+                    const uint64_t data_off = roff + sizeof(RecHeader);
+                    if (rh.rec_magic != kRecMagic || data_off + rh.size > fsz) break;
+                    uint64_t key = 0;
+                    if (parse_hex64(rh.hash, 16, key)) index.emplace(key, Entry{data_off, rh.size});
+                    roff = data_off + rh.size;
+                }
+            }
+            mapped = bytes;
+            mapped_size = fsz;
+            mapped_fd = fd;
+            disk_end = fsz;
+            log("nvn: shader pak: mapped %zu shaders (%.1f MB) from %s", index.size(), double(fsz) / (1024.0 * 1024.0),
+                path.c_str());
+#else
+            (void)dir;
+#endif
+        });
+    }
+
+    bool lookup(const std::string& dir, const std::string& hash, std::vector<uint32_t>& words) {
+        ensure_init(dir);
+        if (!mapped) return false;
+        uint64_t key = 0;
+        if (!parse_hex64(hash.data(), hash.size(), key)) return false;
+        auto it = index.find(key);
+        if (it == index.end()) return false;
+        words.resize(it->second.size / 4);
+        std::memcpy(words.data(), mapped + it->second.off, it->second.size);
+        hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    void queue_append(const std::string& hash, const std::vector<uint32_t>& words) {
+        if (!enabled || hash.size() != 16 || words.size() < 5 || words[0] != kSpirvMagic) return;
+        uint64_t key = 0;
+        if (!parse_hex64(hash.data(), hash.size(), key)) return;
+        if (index.count(key)) return;
+        misses.fetch_add(1, std::memory_order_relaxed);
+        bool trigger = false;
+        {
+            std::lock_guard lk(pending_lock);
+            if (queued_keys.size() >= 8192 || !queued_keys.insert(key).second) return;
+            PendingRec rec;
+            std::memcpy(rec.hash, hash.data(), 16);
+            rec.words = words;
+            pending.push_back(std::move(rec));
+            const uint64_t now = plat::monotonic_ns();
+            if (pending.size() >= 64 && now - last_flush_ns >= 15ULL * 1'000'000'000ULL) {
+                last_flush_ns = now;
+                trigger = true;
+            }
+        }
+        if (trigger) flush_async();
+    }
+
+    void flush_async() {
+#if !defined(_WIN32)
+        if (!enabled || path.empty()) return;
+        if (flush_in_flight.exchange(true, std::memory_order_acq_rel)) return;
+        std::thread([this] {
+            plat::set_thread_name("shader-pak-wr");
+            plat::pin_current_thread_to_little_cores("shader-pak-wr");
+            plat::set_thread_priority(15);
+            for (;;) {
+                std::vector<PendingRec> batch;
+                {
+                    std::lock_guard lk(pending_lock);
+                    if (pending.empty()) break;
+                    batch.swap(pending);
+                }
+                std::lock_guard wlk(write_lock);
+                int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0660);
+                if (fd < 0) break;
+                auto pwrite_all = [&](uint64_t pos, const uint8_t* p, size_t n) -> bool {
+                    while (n) {
+                        ssize_t r = pwrite(fd, p, n, off_t(pos));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) return false;
+                        p += r, pos += uint64_t(r), n -= size_t(r);
+                    }
+                    return true;
+                };
+                bool ok = true;
+                if (disk_end == 0) {
+                    if (ftruncate(fd, 0) != 0) ok = false;
+                    FileHeader fh{kFileMagic, 1u, 0ull};
+                    if (ok && pwrite_all(0, reinterpret_cast<const uint8_t*>(&fh), sizeof fh))
+                        disk_end = sizeof fh;
+                    else
+                        ok = false;
+                }
+                std::vector<uint8_t> chunk;
+                chunk.reserve(1u << 20);
+                size_t wrote_cnt = 0;
+                uint64_t wrote_bytes = 0;
+                auto flush_chunk = [&]() -> bool {
+                    if (chunk.empty()) return true;
+                    if (!pwrite_all(disk_end, chunk.data(), chunk.size())) return false;
+                    disk_end += chunk.size();
+                    wrote_bytes += chunk.size();
+                    chunk.clear();
+                    return true;
+                };
+                for (const PendingRec& rec : batch) {
+                    if (!ok) break;
+                    const uint32_t sz = uint32_t(rec.words.size() * 4);
+                    if (chunk.size() + sizeof(RecHeader) + sz > (2u << 20)) ok = flush_chunk();
+                    if (!ok) break;
+                    RecHeader rh{kRecMagic, sz, {}};
+                    std::memcpy(rh.hash, rec.hash, 16);
+                    const size_t at = chunk.size();
+                    chunk.resize(at + sizeof rh + sz);
+                    std::memcpy(chunk.data() + at, &rh, sizeof rh);
+                    std::memcpy(chunk.data() + at + sizeof rh, rec.words.data(), sz);
+                    wrote_cnt++;
+                }
+                if (ok) ok = flush_chunk();
+#if defined(__linux__)
+                posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                close(fd);
+                if (ok && wrote_cnt > 0) {
+                    log("nvn: shader pak: appended %zu shaders (+%.1f MB, total %.1f MB)", wrote_cnt,
+                        double(wrote_bytes) / (1024.0 * 1024.0), double(disk_end) / (1024.0 * 1024.0));
+                }
+                std::vector<uint8_t>().swap(chunk);
+                plat::purge_heap();
+            }
+            flush_in_flight.store(false, std::memory_order_release);
+        }).detach();
+#endif
+    }
+
+    void finish_prewarm() {
+#if !defined(_WIN32)
+        const uint64_t h = hits.load(std::memory_order_relaxed);
+        const uint64_t m = misses.load(std::memory_order_relaxed);
+        if (h || m) log("nvn: shader pak: prewarm %llu pak hits, %llu loose .spv reads",
+                        (unsigned long long)h, (unsigned long long)m);
+        if (mapped && mapped_size) {
+            madvise(const_cast<uint8_t*>(mapped), mapped_size, MADV_DONTNEED);
+        }
+        flush_async();
+#endif
+    }
+};
+
+ShaderPak& shader_pak() {
+    static ShaderPak p;
+    return p;
+}
+
+bool read_shader_spv(const std::string& dir, const std::string& hash, std::vector<uint32_t>& words) {
+    if (shader_pak().lookup(dir, hash, words)) return true;
+    std::string bytes;
+    if (!read_whole(dir + hash + ".spv", bytes) || (bytes.size() & 3u) != 0 || bytes.size() < 20) return false;
+    words.resize(bytes.size() / 4);
+    std::memcpy(words.data(), bytes.data(), bytes.size());
+    shader_pak().queue_append(hash, words);
+    return true;
+}
+
 struct Cache {
     std::mutex lock;
     std::unordered_map<std::string, std::unique_ptr<ShaderInfo>> by_hash;  // null: no usable .spv (logged once)
@@ -301,6 +663,8 @@ void populate_control(ShaderInfo& info, const uint8_t* code, const ShaderControl
 
 uint64_t shader_epoch() { return g_shader_epoch.load(std::memory_order_acquire); }
 
+void shader_pak_finish_prewarm() { shader_pak().finish_prewarm(); }
+
 const ShaderInfo* shader_by_hash(const std::string& hash) {
     Cache& k = cache();
     std::lock_guard lk(k.lock);
@@ -324,14 +688,12 @@ const ShaderInfo* shader_for_prewarm(const std::string& hash) {
         }
     }
     std::string dir = plat::data_root() + "/spirv/";
-    std::string bytes;
-    if (!read_whole(dir + hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty()) {
+    std::vector<uint32_t> words;
+    if (!read_shader_spv(dir, hash, words)) {
         std::lock_guard lk(k.lock);
         k.by_hash.emplace(hash, nullptr);
         return nullptr;
     }
-    std::vector<uint32_t> words(bytes.size() / 4);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
     auto info = std::make_unique<ShaderInfo>();
     info->hash = hash;
     std::string error;
@@ -396,8 +758,8 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
         }
     }
     std::string dir = plat::data_root() + "/spirv/";
-    std::string bytes;
-    if (!read_whole(dir + hash + ".spv", bytes) || bytes.size() % 4 || bytes.empty()) {
+    std::vector<uint32_t> words;
+    if (!read_shader_spv(dir, hash, words)) {
         std::lock_guard lk(k.lock);
         if (k.by_hash.emplace(hash, nullptr).second) {
             log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
@@ -417,8 +779,6 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
         }
         return nullptr;
     }
-    std::vector<uint32_t> words(bytes.size() / 4);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
     auto info = std::make_unique<ShaderInfo>();
     std::string error;
     const std::string* record = has_res ? &res_str : nullptr;

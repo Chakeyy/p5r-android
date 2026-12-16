@@ -122,6 +122,55 @@ void MemoryPoolInitialize(CPU& c) {
     p.flags = uint32_t(driver(c, "nvnMemoryPoolBuilderGetFlags", {builder}));
     p.gpu = gpu_alloc(p.size);
     pool_register(&p);
+    // Strict CPU_NO_ACCESS ((flags & 0x7) == 1) NVN pools hold GPU-only render targets and textures. Scan per
+    // 4 KiB page and call MADV_DONTNEED ONLY on contiguous runs of pages that are already 100% zero: lossless
+    // (0 bytes modified), preserves any pre-populated textures bit-for-bit, and reclaims untouched heap pages.
+    static const bool release_gpu_pools = [] {
+        if (const char* e = std::getenv("NX_RELEASE_GPU_POOLS")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    if (release_gpu_pools && (p.flags & 0x7u) == 1u && p.memory && p.size >= 0x10000ull) {
+        constexpr uint64_t kPage = 4096ull;
+        const uint64_t lo = (p.memory + kPage - 1ull) & ~(kPage - 1ull);
+        const uint64_t hi = (p.memory + p.size) & ~(kPage - 1ull);
+        uint64_t released = 0;
+        uint64_t run_start = 0;
+        for (uint64_t pg = lo; pg < hi; pg += kPage) {
+            const auto* w = reinterpret_cast<const uint64_t*>(pg);
+            uint64_t acc = 0;
+            for (size_t i = 0; i < kPage / sizeof(uint64_t); i += 4) {
+                acc |= w[i] | w[i + 1] | w[i + 2] | w[i + 3];
+                if (acc) break;
+            }
+            if (acc == 0) {
+                if (!run_start) run_start = pg;
+            } else if (run_start) {
+                const uint64_t len = pg - run_start;
+                plat::release_pages(run_start, len);
+                released += len;
+                run_start = 0;
+            }
+        }
+        if (run_start) {
+            const uint64_t len = hi - run_start;
+            plat::release_pages(run_start, len);
+            released += len;
+        }
+        if (released > 0) {
+            static std::atomic<uint64_t> s_rel_total{0};
+            static std::atomic<uint32_t> s_rel_logs{0};
+            const uint64_t tot = s_rel_total.fetch_add(released, std::memory_order_relaxed) + released;
+            if (s_rel_logs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                log("nvn/mem: MADV_DONTNEED zero pages in CPU_NO_ACCESS pool %llx (%.1f / %.1f MB, flags %#x, total %.1f MB)",
+                    (unsigned long long)guest, double(released) / (1024.0 * 1024.0),
+                    double(p.size) / (1024.0 * 1024.0), p.flags, double(tot) / (1024.0 * 1024.0));
+            }
+        }
+    }
     if (g_trace)
         log("nvn: pool %llx: memory %llx size %llx flags %x gpu %llx", (unsigned long long)guest,
             (unsigned long long)p.memory, (unsigned long long)p.size, p.flags, (unsigned long long)p.gpu);
@@ -132,8 +181,22 @@ void MemoryPoolFinalize(CPU& c) {
     wait_submits_so_far(kWaitInvalidate);  // a submit replayed on another thread may still read it
     worker_finish();                    // the replay thread may still read it
     gpu_wait(gpu_write_back_serial());  // NX_ASYNC_GPU: no compute result lands in freed memory
-    if (auto* p = get<MemoryPool>(c.x[0])) pool_unregister(p), command_memory_released(p->gpu, p->size);
+    static const bool release_gpu_pools = [] {
+        if (const char* e = std::getenv("NX_RELEASE_GPU_POOLS")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    uint64_t rel_mem = 0, rel_sz = 0;
+    if (auto* p = get<MemoryPool>(c.x[0])) {
+        if (release_gpu_pools && (p->flags & 0x7u) == 1u && p->memory && p->size >= (64ull << 20))
+            rel_mem = p->memory, rel_sz = p->size;
+        pool_unregister(p), command_memory_released(p->gpu, p->size);
+    }
     destroy(c.x[0]);
+    if (rel_mem && rel_sz) plat::release_pages(rel_mem, rel_sz);
 }
 
 void MemoryPoolMap(CPU& c) {  // void* (const NVNmemoryPool*)

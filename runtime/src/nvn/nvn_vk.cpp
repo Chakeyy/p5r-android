@@ -957,6 +957,7 @@ void present_headless(uint64_t texture) {
     }
     debug_dump_textures(presents);
     g_replay_frame.fetch_add(1, std::memory_order_relaxed);
+    trim_idle_images();
 }
 
 uint64_t picture_latency_ns() { return g_picture_latency.load(std::memory_order_relaxed); }
@@ -1062,6 +1063,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (due) debug_dump_textures(presents);
     debug_hud_dump(presents);  // dump_hud (nvn_debug.cpp): only when a frame was armed
     g_replay_frame.fetch_add(1, std::memory_order_relaxed);
+    trim_idle_images();
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;

@@ -43,6 +43,7 @@ bool commit(uint64_t addr, uint64_t size) {
 }
 
 void decommit(uint64_t addr, uint64_t size) { VirtualFree(reinterpret_cast<void*>(addr), size, MEM_DECOMMIT); }
+void release_pages(uint64_t, uint64_t) {}
 
 // ---- threads and time -----------------------------------------------------------------------------------------
 

@@ -668,6 +668,16 @@ void QueuePresentTexture(CPU& c) {
             int64_t dur = int64_t(plat::monotonic_ns() - work_from);
             const int64_t gpu_ns = gpu_busy_last_frame_ns();
             if (gpu_ns > dur) dur = gpu_ns;
+            // Hold a brief 60-frame post-menu/light-to-heavy ramp floor (24 ms > 22 ms light target) so
+            // stepping out of Pause Menu or dialogue into Shibuya/Palaces wakes MediaTek DVFS on frame 1.
+            static bool s_was_light_gpu = false;
+            static uint32_t s_post_menu_boost = 0;
+            if (s_was_light_gpu && gpu_ns >= 18'000'000LL) s_post_menu_boost = 60u;
+            s_was_light_gpu = (gpu_ns > 0 && gpu_ns < 13'000'000LL);
+            if (s_post_menu_boost > 0) {
+                s_post_menu_boost--;
+                if (dur < 24'000'000LL) dur = 24'000'000LL;
+            }
             plat::perf_hint_frame(dur);
         }
         pace_present(w->interval);

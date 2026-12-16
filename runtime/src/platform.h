@@ -22,6 +22,7 @@ constexpr bool kDiagnostics = true;
 bool reserve(uint64_t addr, uint64_t size);  // exactly at addr, no access
 bool commit(uint64_t addr, uint64_t size);   // read/write
 void decommit(uint64_t addr, uint64_t size);
+void release_pages(uint64_t addr, uint64_t size);  // drop physical/swap backing while keeping read/write access
 
 // ---- threads and time ----
 using ThreadFn = void (*)(void*);
@@ -109,6 +110,7 @@ size_t touch_overlay(OverlayShape* out, size_t max);
 // a frame's work took `ns`.
 void perf_hint_thread();
 void perf_hint_frame(int64_t ns);
+float thermal_headroom();  // async-polled Android Thermal HAL headroom (-1.0f if unavailable)
 void gpu_turbo();  // NX_GPU_TURBO=1: the Adreno GPU at its highest clock (perf_hint.cpp; Android)
 // Frame threads and present intervals (frame_stats.cpp): the cores they run on, their CPU time, NX_AFFINITY.
 // role 0: the thread that replays and presents (frame_presented ticks it); 1: the game's main thread.
@@ -159,8 +161,10 @@ struct AudioDiagnostics {
 };
 #if defined(__ANDROID__)
 AudioDiagnostics audio_diagnostics();
+void purge_heap();
 #else
 inline AudioDiagnostics audio_diagnostics() { return {}; }
+inline void purge_heap() {}
 #endif
 
 // Vulkan: the loader's vkGetInstanceProcAddr and the surface extension of this platform.

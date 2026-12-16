@@ -427,10 +427,20 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
 
 // vkCreateGraphicsPipelines on a prepared build. Thread-safe: the device functions are, and the VkPipelineCache is
 // internally synchronized (it is not created EXTERNALLY_SYNCHRONIZED).
+std::mutex g_mali_compile_mtx;
+bool serialize_mali_compile() {
+    static const bool on = [] {
+        const char* e = std::getenv("NX_MALI_SERIALIZE_COMPILE");
+        return e && e[0] == '1';
+    }();
+    return on && is_mali();
+}
 thread_local bool t_worker = false;
 VkPipeline compile(PipeBuild& b) {
     VkPipeline p = VK_NULL_HANDLE;
     const uint64_t t0 = plat::monotonic_ns();
+    std::unique_lock<std::mutex> mali_lk(g_mali_compile_mtx, std::defer_lock);
+    if (serialize_mali_compile()) mali_lk.lock();
     VkResult made;
     if (b.cache != VK_NULL_HANDLE) {
         std::shared_lock<std::shared_mutex> cache_lk(pipeline_cache_mutex());
@@ -492,14 +502,15 @@ Pool& pool() {
         auto* pl = new Pool;
         const char* e = std::getenv("NX_PIPE_THREADS");
         unsigned hw = std::thread::hardware_concurrency();
-        unsigned n = e ? unsigned(std::atoi(e)) : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u);
+        unsigned n = e ? unsigned(std::atoi(e))
+                       : (is_mali() ? 2u : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u));
         pl->threads = std::min(n, 8u);
         for (unsigned i = 0; i < pl->threads; i++)
             std::thread([pl] {
                 t_worker = true;
                 plat::set_thread_name("pipe-worker");
                 plat::pin_current_thread_to_little_cores("pipe-worker");
-                plat::set_thread_priority(0);
+                plat::set_thread_priority(is_mali() ? 4 : 0);
                 for (;;) {
                     std::shared_ptr<PipeTask> t;
                     {
@@ -787,11 +798,20 @@ void pipeline_warm_step() {
                     }
                     log("nvn/vk: prewarm: background preloaded %zu of %zu unique shaders from disk",
                         loaded_cnt, hashes.size());
+                    shader_pak_finish_prewarm();
                 }).detach();
             }
         }
     }
-    if (!remaining) return;
+    static bool prewarm_purged = false;
+    static size_t prewarm_queued_total = 0;
+    if (!remaining) {
+        if (!prewarm_purged && g_prewarm_inflight == 0 && prewarm_queued_total > 0) {
+            prewarm_purged = true;
+            plat::purge_heap();
+        }
+        return;
+    }
     static const bool canon_off = std::getenv("NX_PIPE_CANON") && std::getenv("NX_PIPE_CANON")[0] == '0';
     const uint64_t epoch = shader_epoch();
     if (epoch != last_shader_epoch) {
@@ -799,9 +819,11 @@ void pipeline_warm_step() {
         scan_budget = recs.size();
     }
     const bool fast_scan = scan_budget > 0;
-    const size_t limit = fast_scan ? std::min<size_t>(scan_budget, 256) : std::min<size_t>(recs.size(), 64);
-    const size_t max_inflight = fast_scan ? 16 : 8;
-    const uint64_t kBudgetNs = fast_scan ? 1'500'000 : 750'000;
+    const bool mali_pace = is_mali();
+    const size_t limit = mali_pace ? std::min<size_t>(recs.size(), 96)
+                                   : (fast_scan ? std::min<size_t>(scan_budget, 256) : std::min<size_t>(recs.size(), 64));
+    const size_t max_inflight = mali_pace ? 8 : (fast_scan ? 16 : 8);
+    const uint64_t kBudgetNs = mali_pace ? 800'000 : (fast_scan ? 1'500'000 : 750'000);
     const uint64_t t0 = plat::monotonic_ns();
     for (size_t scanned = 0; scanned < limit && g_prewarm_inflight < max_inflight && remaining > 0; scanned++) {
         if ((!done[cursor] || (scanned & 63) == 63) && plat::monotonic_ns() - t0 > kBudgetNs) break;
@@ -826,6 +848,7 @@ void pipeline_warm_step() {
         g_inflight.emplace(ck, t);
         enqueue(t);
         g_prewarm_inflight++;
+        if ((++prewarm_queued_total & 63u) == 0u) plat::purge_heap();
         note_pipeline_prewarmed();
     }
     // Count the ones that finished (adopt_finished erased them from g_inflight): recompute the in-flight count.
@@ -1434,6 +1457,8 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgramLayout& layout) {
         if (gpu_require_subgroup32()) ci.stage.pNext = &sg;
         ci.layout = layout.layout;
         VkPipelineCache pcache = pipeline_cache();
+        std::unique_lock<std::mutex> mali_lk(g_mali_compile_mtx, std::defer_lock);
+        if (serialize_mali_compile()) mali_lk.lock();
         VkResult res;
         if (pcache != VK_NULL_HANDLE) {
             std::shared_lock<std::shared_mutex> cache_lk(pipeline_cache_mutex());

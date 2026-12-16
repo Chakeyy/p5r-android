@@ -126,6 +126,13 @@ void decommit(uint64_t addr, uint64_t size) {
     mprotect(reinterpret_cast<void*>(lo), hi - lo, PROT_NONE);
 }
 
+void release_pages(uint64_t addr, uint64_t size) {
+    const uint64_t page = uint64_t(getpagesize());
+    const uint64_t lo = (addr + page - 1) & ~(page - 1);
+    const uint64_t hi = (addr + size) & ~(page - 1);
+    if (hi > lo) madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_FREE);
+}
+
 // ---- threads and time -----------------------------------------------------------------------------------------
 
 struct ThreadStart {
