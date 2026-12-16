@@ -495,6 +495,7 @@ bool janitor_on();
 void janitor_run(std::function<void()> job);
 void janitor_wait(const std::atomic<bool>& done);
 bool gpu_busy_on();
+void gpu_busy_set_hud_enabled(bool on);
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb);
 void gpu_busy_pass_begin(VkCommandBuffer cb, uint64_t pass_key);

@@ -237,6 +237,7 @@ void window_size(uint32_t& w, uint32_t& h) {
 }
 
 void screen_size(uint32_t& w, uint32_t& h) { window_size(w, h); }
+float screen_smallest_width_dp() { return 392.0f; }
 
 // ---- input: XInput pad 0 + keyboard ---------------------------------------------------------------------------
 

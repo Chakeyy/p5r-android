@@ -116,7 +116,7 @@ struct Pass {
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE, overlay = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE, overlay = VK_NULL_HANDLE, hud = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     std::vector<VkImageView> views;
     std::vector<VkFramebuffer> framebuffers;
@@ -132,7 +132,6 @@ struct Pass {
     bool cfg_fsr = false;
     bool cfg_cas = false;
     bool cfg_fxaa = false;
-    bool cfg_show_fps = false;
     int cfg_color = 0;
     float cfg_cas_strength = 0.72f;
     float cfg_fsr_sharp = 0.2f;
@@ -179,12 +178,545 @@ float read_fsr_sharpness_env() {  // stops of sharpening: 0 the most, 2 none (FS
     return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.2f;
 }
 
+// ---- Lightweight 1 Hz Performance Metrics HUD (single textured quad in present_pass) --------------------------------
+
+enum class HudMode : uint8_t { Off = 0, Simple = 1, Compact = 2, Full = 3 };
+enum class HudPos : uint8_t { TL = 0, TC = 1, TR = 2, BL = 3, BC = 4, BR = 5 };
+enum class HudSize : uint8_t { Small = 0, Medium = 1, Large = 2 };
+enum class HudBg : uint8_t { Dark = 0, Transparent = 1 };
+
+constexpr uint32_t kHudTexW = 640;
+constexpr uint32_t kHudTexH = 64;
+constexpr uint32_t kHudTexBytes = kHudTexW * kHudTexH * 4;
+
+struct HudState {
+    HudMode mode = HudMode::Off;
+    HudPos pos = HudPos::TL;
+    HudSize size = HudSize::Medium;
+    HudBg bg = HudBg::Dark;
+    bool cfg_loaded = false;
+
+    GpuImage img{};
+    bool img_failed = false;
+    bool has_texture = false;
+    uint32_t content_w = 0, content_h = 0;
+    std::vector<uint32_t> pixels;
+
+    // Frame timing (ring buffer of last 128 present intervals in microseconds, zero allocations).
+    uint64_t prev_ns = 0;
+    uint64_t win_t0_ns = 0;
+    uint32_t win_frames = 0;
+    uint32_t dt_us[128] = {};
+    uint32_t dt_count = 0;
+    uint32_t dt_head = 0;
+    double smooth_gpu_ms = 0.0;
+    bool force_redraw = true;
+} g_hud;
+
+void hud_reload_config() {
+    HudMode mode = HudMode::Off;
+    if (const char* m = std::getenv("NX_FPS_MODE"); m && *m) {
+        if (std::strcmp(m, "simple") == 0) mode = HudMode::Simple;
+        else if (std::strcmp(m, "compact") == 0) mode = HudMode::Compact;
+        else if (std::strcmp(m, "full") == 0) mode = HudMode::Full;
+        else mode = HudMode::Off;
+    } else if (const char* legacy = std::getenv("NX_SHOW_FPS"); legacy && legacy[0] == '1') {
+        mode = HudMode::Simple;
+    }
+
+    HudPos pos = HudPos::TL;
+    if (const char* p = std::getenv("NX_FPS_POS"); p && *p) {
+        if (std::strcmp(p, "tc") == 0) pos = HudPos::TC;
+        else if (std::strcmp(p, "tr") == 0) pos = HudPos::TR;
+        else if (std::strcmp(p, "bl") == 0) pos = HudPos::BL;
+        else if (std::strcmp(p, "bc") == 0) pos = HudPos::BC;
+        else if (std::strcmp(p, "br") == 0) pos = HudPos::BR;
+    }
+
+    HudSize sz = HudSize::Medium;
+    if (const char* s = std::getenv("NX_FPS_SIZE"); s && *s) {
+        if (std::strcmp(s, "small") == 0) sz = HudSize::Small;
+        else if (std::strcmp(s, "large") == 0) sz = HudSize::Large;
+    }
+
+    HudBg bg = HudBg::Dark;
+    if (const char* b = std::getenv("NX_FPS_BG"); b && *b) {
+        if (std::strcmp(b, "transparent") == 0) bg = HudBg::Transparent;
+    }
+
+    if (mode != g_hud.mode || pos != g_hud.pos || sz != g_hud.size || bg != g_hud.bg || !g_hud.cfg_loaded) {
+        g_hud.mode = mode;
+        g_hud.pos = pos;
+        g_hud.size = sz;
+        g_hud.bg = bg;
+        g_hud.cfg_loaded = true;
+        g_hud.force_redraw = true;
+    }
+    gpu_busy_set_hud_enabled(mode == HudMode::Full);
+}
+
+const uint8_t* hud_glyph(char c) {
+    static constexpr uint8_t kBlank[7] = {0, 0, 0, 0, 0, 0, 0};
+    static constexpr uint8_t kDigits[10][7] = {
+        {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},  // 0
+        {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},  // 1
+        {0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F},  // 2
+        {0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E},  // 3
+        {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},  // 4
+        {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},  // 5
+        {0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},  // 6
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},  // 7
+        {0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},  // 8
+        {0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},  // 9
+    };
+    static constexpr uint8_t kUpper[26][7] = {
+        {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // A
+        {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},  // B
+        {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},  // C
+        {0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C},  // D
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},  // E
+        {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},  // F
+        {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F},  // G
+        {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},  // H
+        {0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},  // I
+        {0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C},  // J
+        {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},  // K
+        {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},  // L
+        {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},  // M
+        {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},  // N
+        {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // O
+        {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},  // P
+        {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},  // Q
+        {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},  // R
+        {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},  // S
+        {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},  // T
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},  // U
+        {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},  // V
+        {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},  // W
+        {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},  // X
+        {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},  // Y
+        {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},  // Z
+    };
+    static constexpr uint8_t kLowerM[7] = {0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11};
+    static constexpr uint8_t kLowerS[7] = {0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E};
+    static constexpr uint8_t kDot[7]    = {0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C};
+    static constexpr uint8_t kPct[7]    = {0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13};
+    static constexpr uint8_t kPipe[7]   = {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04};
+    static constexpr uint8_t kPlus[7]   = {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00};
+    static constexpr uint8_t kMinus[7]  = {0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kColon[7]  = {0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00};
+    static constexpr uint8_t kSlash[7]  = {0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10};
+    static constexpr uint8_t kDeg[7]    = {0x0C, 0x12, 0x12, 0x0C, 0x00, 0x00, 0x00};
+
+    if (c >= '0' && c <= '9') return kDigits[c - '0'];
+    if (c >= 'A' && c <= 'Z') return kUpper[c - 'A'];
+    if (c == 'm') return kLowerM;
+    if (c == 's') return kLowerS;
+    if (c == '.') return kDot;
+    if (c == '%') return kPct;
+    if (c == '|') return kPipe;
+    if (c == '+') return kPlus;
+    if (c == '-') return kMinus;
+    if (c == ':') return kColon;
+    if (c == '/') return kSlash;
+    if (c == '^') return kDeg;
+    return kBlank;
+}
+
+uint32_t hud_char_advance(char c) {
+    if (c == ' ' || c == '.') return 7;
+    if (c == '|') return 8;
+    if (c == '^') return 10;
+    return 12;
+}
+
+struct HudLine {
+    char buf[96];
+    size_t len = 0;
+    struct Seg {
+        uint16_t off, cnt;
+        uint8_t r, g, b;
+    } segs[24];
+    uint32_t seg_n = 0;
+
+    void add(const char* s, uint8_t r, uint8_t g, uint8_t b) {
+        if (!s || !*s || seg_n >= 24) return;
+        const size_t n = std::strlen(s);
+        const size_t avail = sizeof(buf) - 1 - len;
+        const size_t take = std::min(n, avail);
+        if (!take) return;
+        segs[seg_n++] = {uint16_t(len), uint16_t(take), r, g, b};
+        std::memcpy(buf + len, s, take);
+        len += take;
+        buf[len] = '\0';
+    }
+    uint32_t width_px() const {
+        uint32_t w = 0;
+        for (size_t i = 0; i < len; i++) w += hud_char_advance(buf[i]);
+        return w;
+    }
+};
+
+inline uint32_t pack_premul(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const uint32_t pr = (uint32_t(r) * a + 127) / 255;
+    const uint32_t pg = (uint32_t(g) * a + 127) / 255;
+    const uint32_t pb = (uint32_t(b) * a + 127) / 255;
+    return (uint32_t(a) << 24) | (pb << 16) | (pg << 8) | pr;
+}
+
+inline uint32_t blend_premul(uint32_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa) {
+    const uint32_t dr = dst & 0xFFu;
+    const uint32_t dg = (dst >> 8) & 0xFFu;
+    const uint32_t db = (dst >> 16) & 0xFFu;
+    const uint32_t da = (dst >> 24) & 0xFFu;
+    const uint32_t inv = 255u - sa;
+    const uint32_t spr = (uint32_t(sr) * sa + 127u) / 255u;
+    const uint32_t spg = (uint32_t(sg) * sa + 127u) / 255u;
+    const uint32_t spb = (uint32_t(sb) * sa + 127u) / 255u;
+    const uint32_t or_ = std::min<uint32_t>(255u, spr + (dr * inv + 127u) / 255u);
+    const uint32_t og_ = std::min<uint32_t>(255u, spg + (dg * inv + 127u) / 255u);
+    const uint32_t ob_ = std::min<uint32_t>(255u, spb + (db * inv + 127u) / 255u);
+    const uint32_t oa_ = std::min<uint32_t>(255u, uint32_t(sa) + (da * inv + 127u) / 255u);
+    return (oa_ << 24) | (ob_ << 16) | (og_ << 8) | or_;
+}
+
+void hud_plot(uint32_t* px, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    if (x < kHudTexW && y < kHudTexH) px[y * kHudTexW + x] = blend_premul(px[y * kHudTexW + x], r, g, b, a);
+}
+
+void hud_draw_line(uint32_t* px, const HudLine& line, uint32_t x0, uint32_t y0, bool transparent_bg) {
+    uint32_t cx = x0;
+    for (uint32_t si = 0; si < line.seg_n; si++) {
+        const auto& seg = line.segs[si];
+        for (uint16_t k = 0; k < seg.cnt; k++) {
+            const char ch = line.buf[seg.off + k];
+            const uint8_t* bits = hud_glyph(ch);
+            const uint32_t adv = hud_char_advance(ch);
+            const int32_t xoff = (ch == '.' || ch == '|') ? -1 : 0;
+            for (int row = 0; row < 7; row++) {
+                const uint8_t row_bits = bits[row];
+                if (!row_bits) continue;
+                for (int col = 0; col < 5; col++) {
+                    if (!(row_bits & (0x10u >> col))) continue;
+                    const int32_t gx = int32_t(cx) + xoff + col * 2;
+                    const int32_t gy = int32_t(y0) + row * 2;
+                    if (transparent_bg) {
+                        for (int dy = -1; dy <= 3; dy++) {
+                            for (int dx = -1; dx <= 3; dx++) {
+                                if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) continue;
+                                if (dx == 3 && dy == -1) continue;
+                                if (dx == -1 && dy == 3) continue;
+                                const int32_t tx = gx + dx, ty = gy + dy;
+                                if (tx >= 0 && ty >= 0) {
+                                    const uint8_t sa = (dx == 2 && dy == 2) || (dx == 1 && dy == 2) || (dx == 2 && dy == 1) ? 180 : 120;
+                                    hud_plot(px, uint32_t(tx), uint32_t(ty), 0, 0, 0, sa);
+                                }
+                            }
+                        }
+                    } else {
+                        hud_plot(px, uint32_t(gx + 1), uint32_t(gy + 2), 0, 0, 0, 128);
+                        hud_plot(px, uint32_t(gx + 2), uint32_t(gy + 2), 0, 0, 0, 128);
+                        hud_plot(px, uint32_t(gx + 2), uint32_t(gy + 1), 0, 0, 0, 128);
+                    }
+                }
+            }
+            cx += adv;
+        }
+    }
+    cx = x0;
+    for (uint32_t si = 0; si < line.seg_n; si++) {
+        const auto& seg = line.segs[si];
+        for (uint16_t k = 0; k < seg.cnt; k++) {
+            const char ch = line.buf[seg.off + k];
+            const uint8_t* bits = hud_glyph(ch);
+            const uint32_t adv = hud_char_advance(ch);
+            const int32_t xoff = (ch == '.' || ch == '|') ? -1 : 0;
+            for (int row = 0; row < 7; row++) {
+                const uint8_t row_bits = bits[row];
+                if (!row_bits) continue;
+                for (int col = 0; col < 5; col++) {
+                    if (!(row_bits & (0x10u >> col))) continue;
+                    const int32_t gx = int32_t(cx) + xoff + col * 2;
+                    const int32_t gy = int32_t(y0) + row * 2;
+                    for (int dy = 0; dy < 2; dy++) {
+                        for (int dx = 0; dx < 2; dx++) {
+                            if (gx + dx >= 0 && gy + dy >= 0) {
+                                const uint32_t tx = uint32_t(gx + dx), ty = uint32_t(gy + dy);
+                                if (tx < kHudTexW && ty < kHudTexH)
+                                    px[ty * kHudTexW + tx] = pack_premul(seg.r, seg.g, seg.b, 255);
+                            }
+                        }
+                    }
+                }
+            }
+            cx += adv;
+        }
+    }
+}
+
+bool hud_ensure_image() {
+    if (g_hud.img.image) return true;
+    if (g_hud.img_failed) return false;
+    VkDevice d = vk_device();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {kHudTexW, kHudTexH, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (p_vkCreateImage(d, &ci, nullptr, &g_hud.img.image) != VK_SUCCESS) {
+        g_hud.img_failed = true;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(d, g_hud.img.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &g_hud.img.memory) != VK_SUCCESS ||
+        p_vkBindImageMemory(d, g_hud.img.image, g_hud.img.memory, 0) != VK_SUCCESS) {
+        p_vkDestroyImage(d, g_hud.img.image, nullptr);
+        if (g_hud.img.memory) p_vkFreeMemory(d, g_hud.img.memory, nullptr);
+        g_hud.img = {};
+        g_hud.img_failed = true;
+        return false;
+    }
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g_hud.img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (p_vkCreateImageView(d, &vi, nullptr, &g_hud.img.view) != VK_SUCCESS) {
+        p_vkDestroyImage(d, g_hud.img.image, nullptr);
+        p_vkFreeMemory(d, g_hud.img.memory, nullptr);
+        g_hud.img = {};
+        g_hud.img_failed = true;
+        return false;
+    }
+    g_hud.img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_hud.img.width = kHudTexW;
+    g_hud.img.height = kHudTexH;
+    g_hud.img.levels = 1;
+    g_hud.img.layers = 1;
+    g_hud.img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    g_hud.img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+void hud_tick_and_upload(VkCommandBuffer cb) {
+    if (!g_hud.cfg_loaded) hud_reload_config();
+    if (g_hud.mode == HudMode::Off || !g.hud) return;
+
+    const uint64_t now = plat::monotonic_ns();
+    if (g_hud.prev_ns != 0 && now > g_hud.prev_ns) {
+        const uint64_t dt_ns = now - g_hud.prev_ns;
+        if (dt_ns < 5'000'000'000ull) {
+            const uint32_t us = uint32_t(std::clamp<uint64_t>(dt_ns / 1000ull, 1000ull, 5'000'000ull));
+            g_hud.dt_us[g_hud.dt_head] = us;
+            g_hud.dt_head = (g_hud.dt_head + 1u) & 127u;
+            if (g_hud.dt_count < 128u) g_hud.dt_count++;
+        }
+    }
+    g_hud.prev_ns = now;
+    if (g_hud.win_t0_ns == 0) g_hud.win_t0_ns = now;
+    g_hud.win_frames++;
+
+    if (g_hud.mode == HudMode::Full) {
+        const int64_t gns = gpu_busy_last_frame_ns();
+        if (gns > 0) {
+            const double gms = double(gns) / 1e6;
+            if (gms < 200.0) {
+                g_hud.smooth_gpu_ms = (g_hud.smooth_gpu_ms <= 0.0) ? gms : (g_hud.smooth_gpu_ms * 0.85 + gms * 0.15);
+            }
+        }
+    }
+
+    const uint64_t elapsed = now - g_hud.win_t0_ns;
+    const bool first_paint = g_hud.force_redraw && (elapsed >= 250'000'000ull || g_hud.win_frames >= 8);
+    if (!first_paint && elapsed < 1'000'000'000ull) return;
+
+    if (!hud_ensure_image()) return;
+
+    const double fps = elapsed > 0 ? (double(g_hud.win_frames) * 1e9 / double(elapsed)) : 0.0;
+    const double frame_ms = fps > 0.1 ? (1000.0 / fps) : 0.0;
+    g_hud.win_frames = 0;
+    g_hud.win_t0_ns = now;
+    g_hud.force_redraw = false;
+
+    double low1_fps = fps;
+    if (g_hud.mode == HudMode::Full && g_hud.dt_count >= 4) {
+        uint32_t sorted[128];
+        const uint32_t n = g_hud.dt_count;
+        std::memcpy(sorted, g_hud.dt_us, n * sizeof(uint32_t));
+        std::sort(sorted, sorted + n);
+        const uint32_t worst_n = std::max<uint32_t>(1u, n / 50u);
+        uint64_t sum_us = 0;
+        for (uint32_t i = n - worst_n; i < n; i++) sum_us += sorted[i];
+        const double avg_worst_us = double(sum_us) / double(worst_n);
+        if (avg_worst_us > 100.0) low1_fps = std::min(fps, 1e6 / avg_worst_us);
+    }
+
+    plat::SystemMetrics sys{};
+    if (g_hud.mode == HudMode::Compact || g_hud.mode == HudMode::Full) {
+        sys = plat::read_system_metrics();
+    }
+
+    // Minimalist P5R monochrome + status palette
+    auto fps_color = [](double v, uint8_t& r, uint8_t& gc, uint8_t& b) {
+        if (v > 0.5 && v < 18.0) { r = 236; gc = 48; b = 56; }        // P5 crimson alert
+        else if (v > 0.5 && v < 25.0) { r = 248; gc = 200; b = 60; }  // P5 amber warn
+        else { r = 246; gc = 245; b = 240; }                          // P5 paper white
+    };
+    auto temp_color = [](float c, uint8_t& r, uint8_t& gc, uint8_t& b) {
+        if (c >= 45.0f) { r = 236; gc = 48; b = 56; }
+        else if (c >= 40.0f) { r = 248; gc = 200; b = 60; }
+        else { r = 246; gc = 245; b = 240; }
+    };
+    constexpr uint8_t kLblR = 176, kLblG = 176, kLblB = 184;
+    constexpr uint8_t kSepR = 128, kSepG = 128, kSepB = 138;
+    constexpr uint8_t kValR = 246, kValG = 245, kValB = 240;
+
+    HudLine l1{}, l2{};
+    char tmp[32];
+    uint8_t fr, fg, fb;
+    fps_color(fps, fr, fg, fb);
+
+    if (g_hud.mode == HudMode::Simple) {
+        std::snprintf(tmp, sizeof tmp, "%u", unsigned(std::clamp<long>(std::lround(fps), 0, 999)));
+        l1.add(tmp, fr, fg, fb);
+        l1.add(" FPS", kLblR, kLblG, kLblB);
+    } else if (g_hud.mode == HudMode::Compact) {
+        std::snprintf(tmp, sizeof tmp, "%u", unsigned(std::clamp<long>(std::lround(fps), 0, 999)));
+        l1.add(tmp, fr, fg, fb);
+        l1.add(" FPS", kLblR, kLblG, kLblB);
+        if (sys.temp_c > 0.0f) {
+            l1.add(" | ", kSepR, kSepG, kSepB);
+            l1.add("TEMP ", kLblR, kLblG, kLblB);
+            uint8_t tr, tg, tb;
+            temp_color(sys.temp_c, tr, tg, tb);
+            std::snprintf(tmp, sizeof tmp, "%.1f^C", sys.temp_c);
+            l1.add(tmp, tr, tg, tb);
+        }
+        if (sys.power_w > 0.0f) {
+            l1.add(" | ", kSepR, kSepG, kSepB);
+            l1.add("PWR ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%s%.1fW", sys.charging ? "+" : "", sys.power_w);
+            l1.add(tmp, kValR, kValG, kValB);
+        }
+    } else {
+        l1.add("FPS ", kLblR, kLblG, kLblB);
+        std::snprintf(tmp, sizeof tmp, "%.1f", std::clamp(fps, 0.0, 999.9));
+        l1.add(tmp, fr, fg, fb);
+
+        l1.add("  LOW ", kLblR, kLblG, kLblB);
+        uint8_t lr, lg, lb;
+        fps_color(low1_fps, lr, lg, lb);
+        std::snprintf(tmp, sizeof tmp, "%u", unsigned(std::clamp<long>(std::lround(low1_fps), 0, 999)));
+        l1.add(tmp, lr, lg, lb);
+
+        l1.add("  FRAME ", kLblR, kLblG, kLblB);
+        std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp(frame_ms, 0.0, 999.9));
+        l1.add(tmp, kValR, kValG, kValB);
+
+        if (g_hud.smooth_gpu_ms > 0.05) {
+            l1.add("  GPU ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%.1fms", std::clamp(g_hud.smooth_gpu_ms, 0.0, 999.9));
+            l1.add(tmp, kValR, kValG, kValB);
+        }
+
+        bool any2 = false;
+        if (sys.ram_mb > 0) {
+            l2.add("RAM ", kLblR, kLblG, kLblB);
+            if (sys.ram_mb >= 1024) std::snprintf(tmp, sizeof tmp, "%.1fG", double(sys.ram_mb) / 1024.0);
+            else std::snprintf(tmp, sizeof tmp, "%uM", sys.ram_mb);
+            l2.add(tmp, kValR, kValG, kValB);
+            any2 = true;
+        }
+        if (sys.temp_c > 0.0f) {
+            if (any2) l2.add("  ", kLblR, kLblG, kLblB);
+            l2.add("TEMP ", kLblR, kLblG, kLblB);
+            uint8_t tr, tg, tb;
+            temp_color(sys.temp_c, tr, tg, tb);
+            std::snprintf(tmp, sizeof tmp, "%.1f^C", sys.temp_c);
+            l2.add(tmp, tr, tg, tb);
+            any2 = true;
+        }
+        if (sys.power_w > 0.0f) {
+            if (any2) l2.add("  ", kLblR, kLblG, kLblB);
+            l2.add("PWR ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%s%.1fW", sys.charging ? "+" : "", sys.power_w);
+            l2.add(tmp, kValR, kValG, kValB);
+            any2 = true;
+        }
+        if (sys.battery_pct >= 0) {
+            if (any2) l2.add("  ", kLblR, kLblG, kLblB);
+            l2.add("BAT ", kLblR, kLblG, kLblB);
+            std::snprintf(tmp, sizeof tmp, "%d%%%s", sys.battery_pct, (sys.charging && sys.power_w <= 0.0f) ? "+" : "");
+            l2.add(tmp, kValR, kValG, kValB);
+        }
+    }
+
+    const bool two_lines = l2.len > 0;
+    const uint32_t pad_x = 12, pad_y = 8, line_h = 14, row_gap = 8;
+    const uint32_t max_text_w = std::max(l1.width_px(), l2.width_px());
+    const uint32_t hud_w = std::clamp<uint32_t>(max_text_w + pad_x * 2, 32u, kHudTexW);
+    const uint32_t hud_h = two_lines ? (pad_y * 2 + line_h * 2 + row_gap) : (pad_y * 2 + line_h);
+
+    if (g_hud.pixels.size() != kHudTexW * kHudTexH) g_hud.pixels.resize(kHudTexW * kHudTexH);
+    std::memset(g_hud.pixels.data(), 0, kHudTexBytes);
+    uint32_t* px = g_hud.pixels.data();
+
+    const bool transparent_bg = (g_hud.bg == HudBg::Transparent);
+    if (!transparent_bg) {
+        // Sharp rectangular ink-black card (#0A0A0E @ 74% opacity) + cool silver hairline + 2px P5 crimson left accent.
+        const uint32_t fill = pack_premul(10, 10, 14, 188);
+        for (uint32_t y = 0; y < hud_h; y++) {
+            uint32_t* row = px + y * kHudTexW;
+            for (uint32_t x = 0; x < hud_w; x++) row[x] = fill;
+        }
+        for (uint32_t x = 2; x < hud_w; x++) {
+            hud_plot(px, x, 0, 176, 176, 184, 145);
+            hud_plot(px, x, hud_h - 1, 176, 176, 184, 145);
+        }
+        for (uint32_t y = 1; y + 1 < hud_h; y++) {
+            hud_plot(px, hud_w - 1, y, 176, 176, 184, 145);
+        }
+        for (uint32_t y = 0; y < hud_h; y++) {
+            hud_plot(px, 0, y, 185, 42, 52, 165);
+            hud_plot(px, 1, y, 185, 42, 52, 165);
+        }
+    }
+
+    hud_draw_line(px, l1, pad_x, pad_y, transparent_bg);
+    if (two_lines) hud_draw_line(px, l2, pad_x, pad_y + line_h + row_gap, transparent_bg);
+
+    Upload st = upload_alloc(kHudTexBytes, 256);
+    if (!st.ptr) return;
+    std::memcpy(st.ptr, px, kHudTexBytes);
+
+    transition(cb, g_hud.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy reg{};
+    reg.bufferOffset = st.offset;
+    reg.bufferRowLength = kHudTexW;
+    reg.bufferImageHeight = kHudTexH;
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageExtent = {kHudTexW, kHudTexH, 1};
+    p_vkCmdCopyBufferToImage(cb, st.buffer, g_hud.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    transition(cb, g_hud.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    g_hud.content_w = hud_w;
+    g_hud.content_h = hud_h;
+    g_hud.has_texture = true;
+}
+
 void refresh_present_config() {
     g.cfg_fsr = read_fsr_env();
     g.cfg_cas = read_cas_env();
     g.cfg_fxaa = read_fxaa_env();
-    const char* fps_e = std::getenv("NX_SHOW_FPS");
-    g.cfg_show_fps = fps_e && fps_e[0] == '1';
+    hud_reload_config();
     g.cfg_color = read_color_profile_env();
     g.cfg_cas_strength = read_cas_strength_env();
     g.cfg_fsr_sharp = read_fsr_sharpness_env();
@@ -344,6 +876,11 @@ bool make_pipeline(VkFormat format) {
         log("nvn/vk: touch controls pipeline unavailable: they are not drawn");
         g.overlay = VK_NULL_HANDLE;
     }
+    if (ok == VK_SUCCESS && !build_pipeline(g.render_pass, kHudFragment, sizeof kHudFragment, &g.hud,
+                                            kHudVertex, sizeof kHudVertex)) {
+        log("nvn/vk: metrics HUD pipeline unavailable");
+        g.hud = VK_NULL_HANDLE;
+    }
     if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
     if (ok == VK_SUCCESS && cas_on() && !fxaa_on() && !build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas))
         log("nvn/vk: CAS unavailable: plain scaling");
@@ -378,8 +915,9 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
         VkDevice d = vk_device();
         p_vkDestroyPipeline(d, g.pipeline, nullptr);
         if (g.overlay) p_vkDestroyPipeline(d, g.overlay, nullptr);
+        if (g.hud) p_vkDestroyPipeline(d, g.hud, nullptr);
         p_vkDestroyRenderPass(d, g.render_pass, nullptr);
-        g.pipeline = g.overlay = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
+        g.pipeline = g.overlay = g.hud = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
         if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
         if (g.cas) p_vkDestroyPipeline(d, g.cas, nullptr);
         if (g.fxaa) p_vkDestroyPipeline(d, g.fxaa, nullptr);
@@ -421,6 +959,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    hud_tick_and_upload(cb);
 
     Push p{};
     // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp).
@@ -453,17 +992,6 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     // The touch controls (platform_android_input.cpp), in upright uv; none elsewhere.
     plat::OverlayShape shapes[kOverlayMax];
     size_t count = plat::touch_overlay(shapes, kOverlayMax);
-    // NX_SHOW_FPS=1 (the launcher's FPS counter, off by default): presents over the last second, top left.
-    if (g.cfg_show_fps && count < kOverlayMax) {
-        static uint64_t t0 = plat::monotonic_ns(), frames = 0;
-        static uint32_t fps = 0;
-        uint64_t now = plat::monotonic_ns();
-        frames++;
-        if (now - t0 >= 1'000'000'000ull) fps = uint32_t((frames * 1'000'000'000ull + (now - t0) / 2) / (now - t0)), frames = 0, t0 = now;
-        uint32_t v = std::min<uint32_t>(fps, 99);
-        uint32_t label = (plat::kGlyphDigit0 + v / 10) | (plat::kGlyphDigit0 + v % 10) << 5;
-        shapes[count++] = {0.20f, 0.05f, 0.035f, 0.0f, label};
-    }
     // The set is cached per (descriptor epoch, view, upload buffer) while dynamic UBO offsets change per frame.
     Upload ubo = upload_alloc(kOverlayBytes, 256);
     if (count) {
@@ -517,9 +1045,42 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 1, &dyn_off);
     p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
     p_vkCmdDraw(cb, 3, 1, 0, 0);
-    if (count && g.overlay) {  // the touch controls: a quad per circle, blended over the picture (overlay.frag)
+    if (count && g.overlay) {  // the touch controls: a quad per control, blended over the picture (overlay.frag)
         p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.overlay);
         p_vkCmdDraw(cb, 4, uint32_t(count), 0, 0);
+    }
+    if (g_hud.mode != HudMode::Off && g_hud.has_texture && g.hud && g_hud.img.view && g_hud.content_w > 1 && g_hud.content_h > 1) {
+        VkDescriptorSet hud_set = get_present_set(g_hud.img.view, ubo.buffer);
+        if (hud_set) {
+            const float ref_h = g_hud.size == HudSize::Small   ? 0.026f
+                                : g_hud.size == HudSize::Large ? 0.044f
+                                                               : 0.034f;
+            const float px_per_tex = (ref_h * th) / 30.0f;
+            float qw = (float(g_hud.content_w) * px_per_tex) / tw;
+            float qh = (float(g_hud.content_h) * px_per_tex) / th;
+            if (qw > 0.92f) {
+                const float s = 0.92f / qw;
+                qw *= s;
+                qh *= s;
+            }
+            const float mx = 0.035f, my = 0.028f;
+            float qx = mx, qy = my;
+            if (g_hud.pos == HudPos::TC || g_hud.pos == HudPos::BC) qx = 0.5f - qw * 0.5f;
+            else if (g_hud.pos == HudPos::TR || g_hud.pos == HudPos::BR) qx = 1.0f - mx - qw;
+            if (g_hud.pos == HudPos::BL || g_hud.pos == HudPos::BC || g_hud.pos == HudPos::BR) qy = 1.0f - my - qh;
+
+            Push hp = p;
+            hp.box[0] = qx, hp.box[1] = qy, hp.box[2] = qw, hp.box[3] = qh;
+            hp.crop[0] = 0.5f / float(kHudTexW);
+            hp.crop[1] = 0.5f / float(kHudTexH);
+            hp.crop[2] = float(g_hud.content_w - 1u) / float(kHudTexW);
+            hp.crop[3] = float(g_hud.content_h - 1u) / float(kHudTexH);
+
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.hud);
+            p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &hud_set, 1, &dyn_off);
+            p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof hp, &hp);
+            p_vkCmdDraw(cb, 4, 1, 0, 0);
+        }
     }
     p_vkCmdEndRenderPass(cb);
     return true;

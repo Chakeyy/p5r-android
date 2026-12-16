@@ -802,13 +802,36 @@ public class Launcher extends Activity {
                 new String[] {"1", "0"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
-        options.add(new Option(TAB_PERFORMANCE, "NX_SHOW_FPS",
-                "Contador de FPS", "FPS Counter",
-                "Muestra la tasa de fotogramas en pantalla durante el juego",
-                "Displays live frame rate overlay while playing",
-                new String[] {"0", "1"},
-                new String[] {"NO", "SÍ"},
-                new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_FPS_MODE",
+                "Superposición de rendimiento", "Performance Overlay",
+                "Muestra FPS, temperatura, consumo y más al jugar",
+                "Shows live FPS, battery temp, power draw, and stats while playing",
+                new String[] {"off", "simple", "compact", "full"},
+                new String[] {"NO", "SIMPLE", "COMP.", "TODO"},
+                new String[] {"OFF", "SIMPLE", "COMPACT", "FULL"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_FPS_POS",
+                "Posición de superposición", "Overlay Position",
+                "Dónde aparece la barra de rendimiento en pantalla",
+                "Where the performance overlay sits on screen",
+                new String[] {"tl", "tc", "tr", "bl", "bc", "br"},
+                new String[] {"Arriba izquierda", "Arriba centro", "Arriba derecha",
+                        "Abajo izquierda", "Abajo centro", "Abajo derecha"},
+                new String[] {"Top Left", "Top Center", "Top Right",
+                        "Bottom Left", "Bottom Center", "Bottom Right"}, 0, true));
+        options.add(new Option(TAB_PERFORMANCE, "NX_FPS_SIZE",
+                "Tamaño de superposición", "Overlay Size",
+                "Ajusta el tamaño del texto en pantalla",
+                "Adjusts the on-screen overlay size",
+                new String[] {"small", "medium", "large"},
+                new String[] {"PEQ", "MEDIO", "GRANDE"},
+                new String[] {"SMALL", "MED", "LARGE"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_FPS_BG",
+                "Fondo de superposición", "Overlay Background",
+                "Oscuro usa un recuadro translúcido; Transparente muestra solo texto",
+                "Dark uses a translucent box; Transparent shows outlined text only",
+                new String[] {"dark", "transparent"},
+                new String[] {"OSCURO", "TRANSP."},
+                new String[] {"DARK", "TRANSP."}, 0, false));
         options.add(new Option(TAB_FILES, "NX_ENABLE_LOG",
                 "Registro de depuración (nx.log)", "Debug Logging (nx.log)",
                 "Graba detalles del motor y GPU en nx.log (los cierres se guardan siempre)",
@@ -1177,7 +1200,7 @@ public class Launcher extends Activity {
 
         String[] subLabels = (tab == TAB_DISPLAY)
                 ? new String[] {t("ESCALADO", "SCALING"), t("MEJORA", "ENHANCE"), t("ENCUADRE", "FRAMING")}
-                : new String[] {t("MOTOR", "ENGINE"), t("CALIDAD", "QUALITY"), t("REGISTROS", "LOGS")};
+                : new String[] {t("MOTOR", "ENGINE"), t("CALIDAD", "QUALITY"), t("OVERLAY", "OVERLAY")};
         addHeaderWithSubTabs(col, tab, title, subLabels);
 
         ScrollView scroll = new ScrollView(this);
@@ -1198,7 +1221,7 @@ public class Launcher extends Activity {
             } else if (tab == TAB_PERFORMANCE) {
                 if ("NX_FPS_CAP".equals(o.key)) curSub = 0;
                 else if ("GRAPHICS".equals(o.key)) curSub = 1;
-                else if ("NX_SHOW_FPS".equals(o.key)) curSub = 2;
+                else if ("NX_FPS_MODE".equals(o.key)) curSub = 2;
             }
             int before = list.getChildCount();
             addOptionRow(list, o);
@@ -2308,6 +2331,9 @@ public class Launcher extends Activity {
             if ("NX_MAX_ANISO".equals(o.key) && v == null) {
                 v = "auto";
             }
+            if ("NX_FPS_MODE".equals(o.key) && v == null && "1".equals(config.get("NX_SHOW_FPS"))) {
+                v = "simple";
+            }
             for (int k = 0; v != null && k < o.values.length; k++) {
                 if (o.values[k].equals(v)) o.pick = k;
             }
@@ -2329,6 +2355,8 @@ public class Launcher extends Activity {
         boolean touchOn = touchShow == null || "1".equals(touchShow.values[touchShow.pick]);
         Option sharpModeOpt = findOption("SHARPEN_MODE");
         boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
+        Option fpsModeOpt = findOption("NX_FPS_MODE");
+        boolean fpsOverlayOn = fpsModeOpt != null && !"off".equals(fpsModeOpt.values[fpsModeOpt.pick]);
         Option gpLayoutOpt = findOption("NX_GAMEPAD_LAYOUT");
         P5Views.setXboxGamepadLayout(gpLayoutOpt != null && "1".equals(gpLayoutOpt.values[gpLayoutOpt.pick]));
 
@@ -2339,6 +2367,9 @@ public class Launcher extends Activity {
             boolean enabled = true;
             if ("NX_MALI_LOW_SHADOWS".equals(o.key)) enabled = shadowsOn;
             else if ("SHARPEN_STRENGTH".equals(o.key)) enabled = sharpenOn;
+            else if ("NX_FPS_POS".equals(o.key)
+                    || "NX_FPS_SIZE".equals(o.key)
+                    || "NX_FPS_BG".equals(o.key)) enabled = fpsOverlayOn;
             else if ("NX_UW_STRETCH_UI".equals(o.key)) enabled = uwOn;
             else if ("NX_STRETCH".equals(o.key)) enabled = !uwOn;
             else if ("NX_TOUCH_HIDE".equals(o.key)
@@ -2666,7 +2697,7 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS"}) config.remove(k);
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
         final String sharpMode = config.get("SHARPEN_MODE");
         config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");

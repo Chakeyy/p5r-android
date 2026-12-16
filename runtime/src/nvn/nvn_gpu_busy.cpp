@@ -32,6 +32,7 @@ int32_t g_open_compute = -1;
 double g_period_ns = 1.0;
 double g_busy_ns = 0, g_span_ns = 0, g_present_ns = 0;  // present: the parts of submits that replay nothing
 std::atomic<int64_t> g_last_gpu_frame_ns{0};
+std::atomic<bool> g_hud_gpu_busy{false};
 uint64_t g_parts = 0, g_not_ready = 0;
 
 struct PassGpuStat {
@@ -113,7 +114,7 @@ uint64_t read_sysfs(const char* path) {
 
 }  // namespace
 
-bool gpu_busy_on() {
+bool gpu_busy_profile_on() {
     static const bool on = [] {
         const char* e = std::getenv("NX_GPU_PROFILE");
         int v = e ? std::atoi(e) : 0;
@@ -121,6 +122,10 @@ bool gpu_busy_on() {
     }();
     return on;
 }
+
+bool gpu_busy_on() { return gpu_busy_profile_on() || g_hud_gpu_busy.load(std::memory_order_relaxed); }
+
+void gpu_busy_set_hud_enabled(bool on) { g_hud_gpu_busy.store(on, std::memory_order_relaxed); }
 
 bool gpu_busy_passes_on() {
     static const bool on = [] {
@@ -133,19 +138,21 @@ bool gpu_busy_passes_on() {
 void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb) {
     if (!gpu_busy_on() || slot >= kSlots || part >= kParts) return;
     if (!g_pools[slot]) {
-        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = 2 * kParts;
-        p_vkCreateQueryPool(vk_device(), &qi, nullptr, &g_pools[slot]);
         static bool once = false;
         if (!once) {
             once = true;
             VkPhysicalDeviceProperties props{};
             p_vkGetPhysicalDeviceProperties(vk_physical(), &props);
             g_period_ns = props.limits.timestampPeriod;
-            log("gpu busy: timestamps on (NX_GPU_PROFILE=%s), period %.2f ns",
-                gpu_busy_passes_on() ? "4" : "3", g_period_ns);
+            if (gpu_busy_profile_on())
+                log("gpu busy: timestamps on (NX_GPU_PROFILE=%s), period %.2f ns",
+                    gpu_busy_passes_on() ? "4" : "3", g_period_ns);
         }
+        if (g_period_ns <= 0.0) return;
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = 2 * kParts;
+        if (p_vkCreateQueryPool(vk_device(), &qi, nullptr, &g_pools[slot]) != VK_SUCCESS || !g_pools[slot]) return;
     }
     const bool want_passes = gpu_busy_passes_on() || replay::draw_trace_active();
     if (want_passes && !g_pass_pools[slot]) {
@@ -310,7 +317,10 @@ void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay) {
 }
 
 void gpu_busy_log(uint64_t frames) {
-    if (!gpu_busy_on() || !frames) return;
+    if (!gpu_busy_profile_on() || !frames) {
+        g_busy_ns = g_span_ns = g_present_ns = 0, g_parts = g_not_ready = 0;
+        return;
+    }
     uint64_t clk = read_sysfs("/sys/class/kgsl/kgsl-3d0/gpuclk");
     uint64_t busy_pct = read_sysfs("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
     log("gpu busy: %.2f ms/frame (%.1f parts/frame, presents %.2f ms), span %.2f ms/frame, %llu not ready; clock %llu "
