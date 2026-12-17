@@ -54,7 +54,9 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 ## Quick Start (No PC Needed)
 
 1. Copy your **Persona 5 Royal `1.0.0`** `.nsp` (or `.xci`) and `prod.keys` to your device (for example, `Download`).
-2. Download and install the latest APK from [Releases](../../releases).
+2. Download and install the APK from [Releases](../../releases):
+   - **`p5r-vX.Y.Z.apk` (Recommended)** - start here; includes all performance, graphics, and memory upgrades.
+   - **`p5r-vX.Y.Z.legacy.apk` (Fallback only)** - installs side by side as `P5R Legacy` (older engine + new launcher/controls). Only use this if the normal APK crashes or glitches on your GPU; it shares your saves, mods, and `shaders.pak`.
 3. Open **Persona 5 Royal** and allow **All files access** (used for `Internal storage/Persona 5 Royal/`).
 4. On the **PLAY** tab:
    - Pick your `.nsp` / `.xci` under **Game File**.
