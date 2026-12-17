@@ -385,17 +385,29 @@ bool init() {
     }
     log("nvn/vk: attachment storeOp NONE %s", g_load_store_op_none ? "enabled" : "disabled");
 
-    // Opt-in VK_KHR_push_descriptor fast path for volatile Set 0 UBOs (NX_PUSH_DESCRIPTORS=1; default 0 on Mali
-    // to preserve existing pipelines_*_v2.bin disk cache and zero-allocation DescBank + dynamic-offset reuse).
+    // VK_KHR_push_descriptor fast path for volatile Set 0 UBOs:
+    // Defaults ON on Android GPUs supporting VK_KHR_push_descriptor (maxPushDescriptors >= 16), excluding
+    // legacy Mali drivers (< r54p1) and PowerVR. Escape hatch: NX_PUSH_DESCRIPTORS=0.
     const char* pd_env = std::getenv("NX_PUSH_DESCRIPTORS");
-    const bool want_push_desc = (pd_env && pd_env[0] == '1') && has_extension(dext, "VK_KHR_push_descriptor");
+    const bool pd_forced_on = (pd_env && pd_env[0] != '\0' && pd_env[0] != '0');
+    bool want_push_desc = false;
+    if (has_extension(dext, "VK_KHR_push_descriptor")) {
+        if (pd_env && pd_env[0]) {
+            want_push_desc = (pd_env[0] != '0');
+        } else {
+#if defined(__ANDROID__)
+            want_push_desc = !is_mali_legacy_driver() && !is_powervr();
+#endif
+        }
+    }
     if (want_push_desc) {
         VkPhysicalDevicePushDescriptorPropertiesKHR pdp{
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &pdp;
         p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
-        if (pdp.maxPushDescriptors > 0) {
+        const uint32_t min_push = pd_forced_on ? 1u : 16u;
+        if (pdp.maxPushDescriptors >= min_push) {
             dexts.push_back("VK_KHR_push_descriptor");
             g_max_push_descriptors = pdp.maxPushDescriptors;
         }
@@ -507,7 +519,7 @@ bool init() {
         g_cmd_push_descriptor_set =
             reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(gdpa(g_device, "vkCmdPushDescriptorSetKHR"));
         g_push_descriptor_enabled = (g_cmd_push_descriptor_set != nullptr);
-        log("nvn/vk: VK_KHR_push_descriptor %s (maxPushDescriptors=%u, NX_PUSH_DESCRIPTORS=1)",
+        log("nvn/vk: VK_KHR_push_descriptor %s (maxPushDescriptors=%u, NX_PUSH_DESCRIPTORS=0 to disable)",
             g_push_descriptor_enabled ? "enabled" : "unavailable", g_max_push_descriptors);
     }
     pipeline_cache();

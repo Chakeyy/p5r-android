@@ -10,10 +10,15 @@ final class Importer {
     static native int run(int nspFd, String nspName, String keysPath, String titleKeysPath, String dataDir, String workDir,
                           int jobs);
 
-    /** {phase, done, total}: 1 opening the game, 2 extracting the shaders, 3 translating them, 4 finishing, 5 done. */
+    /** Blocking: optimizes, deduplicates, and packs existing loose dataDir/spirv/*.spv into shaders.pak. */
+    static native int pack(String dataDir, int jobs);
+
+    /** {phase, done, total}: 1 opening, 2 extracting, 3 translating, 4 optimizing/packing, 5 cleaning, 6 done. */
     static native int[] progress();
 
     static native String error();
+
+    static native String summary();
 
     private Importer() {}
 }

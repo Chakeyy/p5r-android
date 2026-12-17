@@ -4,6 +4,7 @@
 // read from the NSP at every start (runtime game_image.cpp): nothing else is copied.
 //   Importer.run(nspFd, nspName, keysPath, titleKeysPath, dataDir, workDir, jobs) -> 0, or an error (Importer.error())
 //   Importer.progress() -> {phase, done, total}: 1 opening, 2 extracting, 3 translating, 4 finishing, 5 done
+#include <android/log.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -11,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -18,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "nvn_shader_pak.h"
 #include "nxgame.h"
 #include "p5r_shaders.h"
 
@@ -53,6 +56,7 @@ bool is_supported_build(const char* id) {
 std::atomic<int> g_phase{0}, g_done{0}, g_total{0};
 std::mutex g_error_lock;
 std::string g_error;
+std::string g_summary;
 
 using HarnessMain = int (*)(int, const char**);
 using HarnessProgress = void (*)(int*, int*);
@@ -61,6 +65,11 @@ HarnessProgress g_harness_progress = nullptr;
 void set_error(const std::string& e) {
     std::lock_guard lk(g_error_lock);
     g_error = e;
+}
+
+void set_summary(const std::string& s) {
+    std::lock_guard lk(g_error_lock);
+    g_summary = s;
 }
 
 std::string jstr(JNIEnv* env, jstring s) {
@@ -142,8 +151,27 @@ int run(int nsp_fd, const std::string& nsp_name, const std::string& keys, const 
     int rc = harness(int(sizeof args / sizeof args[0]), args);
     if (rc != 0) return fail("the shader translation failed (code " + std::to_string(rc) + ")");
 
-    // 4. in place of the old set; a note of what it was made from
-    g_phase = 4;
+    // 4. optimize, deduplicate, and consolidate loose .spv into shaders.pak before moving into place
+    g_phase = 4, g_done = 0, g_total = 0;
+    set_summary("");
+    {
+        nx::nvn::PackShadersResult pres{};
+        std::string perr;
+        const int pack_jobs = std::clamp(jobs > 0 ? jobs : 4, 1, 6);
+        if (nx::nvn::pack_shaders_dir(
+                out_new, pack_jobs, true,
+                [](int d, int t) { g_phase = 4; g_done = d; g_total = t; },
+                [](int d, int t) { g_phase = 5; g_done = d; g_total = t; },
+                &pres, perr)) {
+            __android_log_print(ANDROID_LOG_INFO, "p5rimport",
+                                "packed %u shaders (%u unique, %u opt, %u res, %.1f MB -> %.1f MB)",
+                                pres.shader_count, pres.unique_blobs, pres.optimized_count, pres.res_count,
+                                double(pres.bytes_in) / 1048576.0, double(pres.pak_bytes) / 1048576.0);
+        } else {
+            // Keep loose .spv files as a working fallback rather than discarding a completed translation.
+            __android_log_print(ANDROID_LOG_WARN, "p5rimport", "shaders.pak skipped: %s", perr.c_str());
+        }
+    }
     const std::string out = data_dir + "/spirv", old = data_dir + "/spirv.old";
     remove_tree(old);
     rename(out.c_str(), old.c_str());
@@ -154,7 +182,36 @@ int run(int nsp_fd, const std::string& nsp_name, const std::string& keys, const 
         std::fprintf(f, "%s\n%s\n%ld shaders\n", nsp_name.c_str(), id, blocks);
         std::fclose(f);
     }
-    g_phase = 5;
+    g_phase = 6;
+    return 0;
+}
+
+int pack_existing(const std::string& data_dir, int jobs) {
+    g_phase = 4, g_done = 0, g_total = 0;
+    set_error("");
+    set_summary("");
+    const int num_jobs = std::clamp(jobs > 0 ? jobs : 4, 1, 6);
+    nx::nvn::PackShadersResult pres{};
+    std::string err;
+    if (!nx::nvn::pack_shaders_dir(
+            data_dir + "/spirv", num_jobs, true,
+            [](int d, int t) { g_phase = 4; g_done = d; g_total = t; },
+            [](int d, int t) { g_phase = 5; g_done = d; g_total = t; },
+            &pres, err)) {
+        return fail(err);
+    }
+    char buf[192];
+    if (pres.resumed_cleanup) {
+        std::snprintf(buf, sizeof buf, "%u shaders verified (%.1f MB) - cleanup completed",
+                      pres.shader_count, double(pres.pak_bytes) / 1048576.0);
+    } else {
+        std::snprintf(buf, sizeof buf, "%u shaders (%u unique, %.1f MB -> %.1f MB)",
+                      pres.shader_count, pres.unique_blobs,
+                      double(pres.bytes_in) / 1048576.0, double(pres.pak_bytes) / 1048576.0);
+    }
+    set_summary(buf);
+    __android_log_print(ANDROID_LOG_INFO, "p5rimport", "migrated: %s", buf);
+    g_phase = 6;
     return 0;
 }
 
@@ -169,6 +226,10 @@ JNIEXPORT jint JNICALL Java_io_github_p5rrecomp_Importer_run(JNIEnv* env, jclass
                jstr(env, work_dir), jobs);
 }
 
+JNIEXPORT jint JNICALL Java_io_github_p5rrecomp_Importer_pack(JNIEnv* env, jclass, jstring data_dir, jint jobs) {
+    return pack_existing(jstr(env, data_dir), jobs);
+}
+
 JNIEXPORT jintArray JNICALL Java_io_github_p5rrecomp_Importer_progress(JNIEnv* env, jclass) {
     int v[3] = {g_phase.load(), g_done.load(), g_total.load()};
     if (v[0] == 3 && g_harness_progress) g_harness_progress(&v[1], &v[2]);
@@ -180,6 +241,11 @@ JNIEXPORT jintArray JNICALL Java_io_github_p5rrecomp_Importer_progress(JNIEnv* e
 JNIEXPORT jstring JNICALL Java_io_github_p5rrecomp_Importer_error(JNIEnv* env, jclass) {
     std::lock_guard lk(g_error_lock);
     return env->NewStringUTF(g_error.c_str());
+}
+
+JNIEXPORT jstring JNICALL Java_io_github_p5rrecomp_Importer_summary(JNIEnv* env, jclass) {
+    std::lock_guard lk(g_error_lock);
+    return env->NewStringUTF(g_summary.c_str());
 }
 
 }  // extern "C"

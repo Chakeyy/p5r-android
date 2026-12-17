@@ -158,6 +158,7 @@ public class Launcher extends Activity {
     private TextView keysSub;
     private TextView driverSub;
     private TextView cacheSub;
+    private TextView pakSub;
     private TextView wpSub;
     private View wpDimRow;
     private P5Views.SegmentedControl wpDimSeg;
@@ -1394,6 +1395,15 @@ public class Launcher extends Activity {
                 new View.OnClickListener() {
                     @Override
                     public void onClick(View v) { askClearShaderCache(); }
+                }, null, null, false);
+
+        pakSub = addActionRow(list,
+                t("Paquete de shaders (shaders.pak)", "Shader Bundle (shaders.pak)"),
+                t("Sin revisar", "Not checked"),
+                t("EMPAQUETAR", "PACK"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { askPackShaders(); }
                 }, null, null, false);
 
         tagSubTabFrom(list, filesDataStart, 0);
@@ -2776,6 +2786,65 @@ public class Launcher extends Activity {
             driverSub.setText(a.isEmpty() ? t("Driver del sistema", "System driver") : a);
         }
         showShaderCache();
+        showShaderPakStatus();
+    }
+
+    void showShaderPakStatus() {
+        if (pakSub == null) return;
+        if (!hasAccess()) {
+            pakSub.setText(t("Requiere permiso de almacenamiento", "Storage permission required"));
+            return;
+        }
+        File sp = new File(dataDir(), "spirv");
+        File pak = new File(sp, "shaders.pak");
+        File tsv = new File(sp, "results.tsv");
+        if (pak.isFile() && !tsv.isFile()) {
+            double mb = pak.length() / (1024.0 * 1024.0);
+            pakSub.setText(String.format(java.util.Locale.US,
+                    t("Empaquetado (%.1f MB) - listo", "Packed (%.1f MB) - ready"), mb));
+        } else if (pak.isFile()) {
+            double mb = pak.length() / (1024.0 * 1024.0);
+            pakSub.setText(String.format(java.util.Locale.US,
+                    t("Empaquetado (%.1f MB) - pulsa EMPAQUETAR para limpiar restos",
+                      "Packed (%.1f MB) - tap PACK to finish cleanup"), mb));
+        } else if (tsv.isFile()) {
+            pakSub.setText(t("Archivos .spv sueltos - pulsa EMPAQUETAR para optimizar",
+                    "Loose .spv files - tap PACK to optimize & consolidate"));
+        } else {
+            pakSub.setText(t("Aún no hay shaders importados", "No shaders imported yet"));
+        }
+    }
+
+    void askPackShaders() {
+        if (!hasAccess()) { askAccess(); return; }
+        File sp = new File(dataDir(), "spirv");
+        File pak = new File(sp, "shaders.pak");
+        File tsv = new File(sp, "results.tsv");
+        if (pak.isFile() && !tsv.isFile()) {
+            Toast.makeText(this, t("Los shaders ya están empaquetados en shaders.pak",
+                    "Shaders are already packed into shaders.pak"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!tsv.isFile() && !new File(sp, "import.txt").isFile()) {
+            Toast.makeText(this, t("No hay archivos de shaders sueltos para empaquetar",
+                    "No loose shader files found to pack"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        P5Views.showMessageDialog(this,
+                t("Empaquetar y limpiar shaders", "Pack & Clean Shaders"),
+                t("Optimiza, deduplica y consolida todos los archivos .spv sueltos y results.tsv en un solo shaders.pak (aprox. 1-2 min). Conserva tus partidas, claves (.keys) e import.txt. Necesita ~350 MB libres temporalmente.",
+                  "Optimizes, deduplicates, and packs all loose .spv files and results.tsv into one shaders.pak (takes ~1-2 min). Keeps your saves, keys (.keys), and import.txt. Needs ~350 MB free temporarily."),
+                t("EMPAQUETAR", "PACK"),
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        Intent i = new Intent(Launcher.this, ImportActivity.class);
+                        i.putExtra(ImportActivity.EXTRA_PACK_ONLY, true);
+                        startActivityForResult(i, PREPARE);
+                    }
+                },
+                null, null,
+                t("CANCELAR", "CANCEL"));
     }
 
     long shaderCacheBytes() {
@@ -2816,8 +2885,8 @@ public class Launcher extends Activity {
         }
         double mb = bytes / (1024.0 * 1024.0);
         String msg = String.format(java.util.Locale.US,
-                t("Borrar %.1f MB de caché compilada de GPU (pipelines_*.bin y shaders_cache.pak). Conserva tus partidas, claves (.keys) y datos del juego.",
-                  "Delete %.1f MB of compiled GPU cache (pipelines_*.bin and shaders_cache.pak). Keeps your saves, prewarm keys (.keys), and game files."),
+                t("Borrar %.1f MB de caché compilada de GPU (pipelines_*.bin y shaders_cache.pak). Conserva tus partidas, claves (.keys), shaders.pak y datos del juego.",
+                  "Delete %.1f MB of compiled GPU cache (pipelines_*.bin and shaders_cache.pak). Keeps your saves, prewarm keys (.keys), shaders.pak, and game files."),
                 mb);
         new AlertDialog.Builder(this)
                 .setTitle(t("Borrar caché de shaders", "Clear Shader Cache"))

@@ -903,7 +903,11 @@ struct Descriptors {
     uint64_t dynamic_ssbo = 0;         // set 1 bindings given a dynamic offset (ProgramLayout::dynamic_ssbo)
     uint32_t dynamic_ssbo_offset[64] = {};
     bool push_set0 = false;
+    bool push0_writes_inited = false;
     uint32_t push0_count = 0;
+    uint64_t push0_seen_mask = 0;
+    uint8_t push0_slot[64] = {};
+    uint64_t push0_cache_seq = 0;
     VkDescriptorBufferInfo push0_bufs[32] = {};
     VkWriteDescriptorSet push0_writes[32] = {};
 };
@@ -1086,6 +1090,34 @@ static SlotBufferCache s_addr_ubo_cache[kAddrUboCacheSlots];
 static uint64_t s_addr_ubo_valid_words[kAddrUboCacheSlots / 64] = {};
 static uint64_t s_addr_ubo_group_mask = 0;
 static uint64_t s_addr_ubo_page_bloom = 0;
+
+constexpr size_t kAddrSsboCacheSlots = 256;
+static SlotBufferCache s_addr_ssbo_cache[kAddrSsboCacheSlots];
+static uint64_t s_addr_ssbo_valid_words[kAddrSsboCacheSlots / 64] = {};
+static uint64_t s_addr_ssbo_group_mask = 0;
+static uint64_t s_addr_ssbo_page_bloom = 0;
+
+struct Push0CacheSlot {
+    const ShaderInfo* sh0 = nullptr;
+    const ShaderInfo* sh1 = nullptr;
+    size_t n_sh = 0;
+    VkDescriptorSetLayout layout0 = VK_NULL_HANDLE;
+    uint64_t cur_gen = 0;
+    uint64_t inval_epoch = 0;
+    uint64_t sh_epoch = 0;
+    uint32_t uver0 = 0, uver1 = 0;
+    uint32_t sver0 = 0, sver1 = 0;
+    float vw = 0.0f, vh = 0.0f, scale = 0.0f;
+    uint64_t seq = 0;
+    uint32_t count = 0;
+    uint32_t bindings[24] = {};
+    VkDescriptorType types[24] = {};
+    VkDescriptorBufferInfo bufs[24] = {};
+};
+constexpr size_t kPush0CacheSlots = 16;
+static Push0CacheSlot s_push0_cache[kPush0CacheSlots];
+static uint64_t s_push0_seq = 1;
+static size_t s_push0_next = 0;
 
 inline uint64_t ubo_bloom_bit(const uint8_t* p) {
     const uintptr_t pg = reinterpret_cast<uintptr_t>(p) >> 16;
@@ -1387,6 +1419,17 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     d.dynamic_ssbo = 0;
     d.push_set0 = layout.push_set0;
     d.push0_count = 0;
+    d.push0_seen_mask = 0;
+    d.push0_cache_seq = 0;
+    if (d.push_set0 && __builtin_expect(!d.push0_writes_inited, 0)) {
+        for (uint32_t i = 0; i < 32u; i++) {
+            d.push0_writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            d.push0_writes[i].dstSet = VK_NULL_HANDLE;
+            d.push0_writes[i].descriptorCount = 1;
+            d.push0_writes[i].pBufferInfo = &d.push0_bufs[i];
+        }
+        d.push0_writes_inited = true;
+    }
     const bool every_set = draw_slow(kSlowEmptySets), shared = !draw_slow(kSlowUploads), cached = set_cache_on();
     d.direct_keys = cached && !every_set;
     auto alloc_set_k = [&](uint32_t k) {
@@ -1445,6 +1488,45 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     }
     const float scale = g_hud_target ? hud_scale() : g_low_3d_target ? low_scale : 1.0f;  // NX_HUD_1080 / NX_LOW_3D: the shaders' render scale (gl_FragCoord)
     const uint64_t cur_gen = dedup_generation();
+    const uint64_t cur_inval = dedup_inval_epoch();
+    const uint64_t cur_sh_epoch = shader_epoch();
+    static const bool s_set0_fast_skip_on = [] {
+        const char* e = std::getenv("NX_SET0_FAST_SKIP");
+        return !(e && e[0] == '0');
+    }();
+    static const bool s_trace_c8_on = (std::getenv("NX_TRACE_C8") != nullptr);
+    const bool push0_ver_eligible =
+        d.push_set0 && s_set0_fast_skip_on && shared && !s_trace_c8_on && !shaders.empty() &&
+        shaders.size() <= 2 && shaders[0]->stage != ShaderStage::Compute && !g_state.rasterizer_discard;
+    bool set0_fast_skip = false;
+    bool set0_cacheable = push0_ver_eligible;
+    if (push0_ver_eligible) {
+        const ShaderInfo* psh0 = shaders[0];
+        const ShaderInfo* psh1 = shaders.size() == 2 ? shaders[1] : nullptr;
+        const size_t pn = shaders.size();
+        const uint32_t uv0 = g_uniform_state_version[0];
+        const uint32_t uv1 = g_uniform_state_version[1];
+        const uint32_t sv0 = g_storage_state_version[0];
+        const uint32_t sv1 = g_storage_state_version[1];
+        for (size_t pi = 0; pi < kPush0CacheSlots; pi++) {
+            const Push0CacheSlot& ps = s_push0_cache[pi];
+            if (ps.count > 0 && ps.cur_gen == cur_gen && ps.inval_epoch == cur_inval &&
+                ps.sh_epoch == cur_sh_epoch && ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 &&
+                ps.layout0 == layout.sets[0] && ps.uver0 == uv0 && ps.uver1 == uv1 &&
+                ps.sver0 == sv0 && ps.sver1 == sv1 &&
+                ps.vw == vw && ps.vh == vh && ps.scale == scale) {
+                d.push0_count = ps.count;
+                d.push0_cache_seq = ps.seq;
+                for (uint32_t k = 0; k < ps.count; k++) {
+                    d.push0_bufs[k] = ps.bufs[k];
+                    d.push0_writes[k].dstBinding = ps.bindings[k];
+                    d.push0_writes[k].descriptorType = ps.types[k];
+                }
+                set0_fast_skip = true;
+                break;
+            }
+        }
+    }
     static const bool s_set1_fast_skip_on = [] {
         const char* e = std::getenv("NX_SET1_FAST_SKIP");
         return !(e && e[0] == '0');
@@ -1525,8 +1607,14 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set >= 2) break;  // bindings are sorted by (set, binding)
+            if (set0_fast_skip && b.set == 0) continue;
             if (set1_fast_skip && b.set == 1 && b.nvn.source == NvnSource::StorageBuffer) continue;
             if (b.set == 1 && b.nvn.source != NvnSource::StorageBuffer) set1_has_non_ssbo = true;
+            if (d.push_set0 && b.set == 0) {
+                if (b.binding == 0 && b.nvn.source == NvnSource::SupportBuffer && (d.push0_seen_mask & 1ull)) continue;
+                if (b.nvn.source == NvnSource::StorageBuffer || b.nvn.source == NvnSource::Unknown)
+                    set0_cacheable = false;
+            }
             VkDescriptorBufferInfo info{};
             switch (b.nvn.source) {
                 case NvnSource::SupportBuffer: info = support(); break;
@@ -1625,6 +1713,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 case NvnSource::StorageBuffer: {
                     const Range& r = b.nvn.index >= 0 && b.nvn.index < 16 ? g_state.storage[st][b.nvn.index] : Range{};
                     const uint64_t want_min = pad_min(0x10000);
+                    const size_t sc_base = ((r.address >> 4) ^ (r.address >> 12)) & (kAddrSsboCacheSlots - 1);
                     if (shared && s->stage != ShaderStage::Compute && st < 2 && b.nvn.index >= 0 && b.nvn.index < 16 && r.address) {
                         SlotBufferCache& slot = s_ssbo_cache[st][b.nvn.index];
                         if (slot.address == r.address && slot.size == r.size && slot.min_size == want_min &&
@@ -1636,6 +1725,23 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                             info = slot.info;
                             break;
                         }
+                        bool addr_hit = false;
+                        for (size_t step = 0; step < 4; step++) {
+                            const SlotBufferCache& ac = s_addr_ssbo_cache[(sc_base + step) & (kAddrSsboCacheSlots - 1)];
+                            if (ac.address == r.address && ac.size == r.size && ac.min_size == want_min &&
+                                ac.gen == cur_gen) {
+                                if (ac.overlaps) {
+                                    written_count_bind();
+                                    if (set1_overlaps_seen < 255) set1_overlaps_seen++;
+                                }
+                                info = ac.info;
+                                slot = ac;
+                                if (ac.host_p) s_ssbo_valid_mask[st] |= (1u << b.nvn.index);
+                                addr_hit = true;
+                                break;
+                            }
+                        }
+                        if (addr_hit) break;
                     }
                     const uint8_t* p;
                     uint64_t size;
@@ -1653,6 +1759,22 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                         s_ssbo_valid_mask[st] |= (1u << b.nvn.index);
                         if (p < s_ssbo_lo) s_ssbo_lo = p;
                         if (p + size > s_ssbo_hi) s_ssbo_hi = p + size;
+                        size_t put_idx = sc_base;
+                        for (size_t step = 0; step < 4; step++) {
+                            size_t cand = (sc_base + step) & (kAddrSsboCacheSlots - 1);
+                            if (s_addr_ssbo_cache[cand].gen != cur_gen || s_addr_ssbo_cache[cand].address == 0) {
+                                put_idx = cand;
+                                break;
+                            }
+                        }
+                        s_addr_ssbo_cache[put_idx] = s_ssbo_cache[st][b.nvn.index];
+                        const size_t w = put_idx >> 6;
+                        s_addr_ssbo_valid_words[w] |= 1ull << (put_idx & 63);
+                        s_addr_ssbo_group_mask |= 1ull << w;
+                        if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p + size) - 1) >> 16))
+                            s_addr_ssbo_page_bloom |= ubo_bloom_bit(p);
+                        else
+                            s_addr_ssbo_page_bloom = ~0ull;
                     }
                     break;
                 }
@@ -1674,23 +1796,30 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             }
             VkDescriptorType type = VkDescriptorType(b.type);
             if (d.push_set0 && b.set == 0) {
-                uint32_t idx = d.push0_count;
-                for (uint32_t pi = 0; pi < d.push0_count; pi++) {
-                    if (d.push0_writes[pi].dstBinding == b.binding) {
-                        idx = pi;
-                        break;
+                uint32_t idx = 32u;
+                if (__builtin_expect(b.binding < 64u, 1)) {
+                    const uint64_t bit = 1ull << b.binding;
+                    if (d.push0_seen_mask & bit) {
+                        idx = d.push0_slot[b.binding];
+                    } else if (d.push0_count < 32u) {
+                        idx = d.push0_count++;
+                        d.push0_seen_mask |= bit;
+                        d.push0_slot[b.binding] = uint8_t(idx);
                     }
+                } else {
+                    idx = d.push0_count;
+                    for (uint32_t pi = 0; pi < d.push0_count; pi++) {
+                        if (d.push0_writes[pi].dstBinding == b.binding) {
+                            idx = pi;
+                            break;
+                        }
+                    }
+                    if (idx == d.push0_count && d.push0_count < 32u) d.push0_count++;
                 }
                 if (idx < 32u) {
-                    if (idx == d.push0_count) d.push0_count++;
                     d.push0_bufs[idx] = info;
-                    VkWriteDescriptorSet& pw = d.push0_writes[idx];
-                    pw = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-                    pw.dstSet = VK_NULL_HANDLE;
-                    pw.dstBinding = b.binding;
-                    pw.descriptorCount = 1;
-                    pw.descriptorType = type;
-                    pw.pBufferInfo = &d.push0_bufs[idx];
+                    d.push0_writes[idx].dstBinding = b.binding;
+                    d.push0_writes[idx].descriptorType = type;
                 }
                 continue;
             }
@@ -1736,6 +1865,46 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 writes.push_back(w);
             }
         }
+    }
+    if (set0_cacheable && !set0_fast_skip && d.push0_count > 0 && d.push0_count <= 24u) {
+        const ShaderInfo* psh0 = shaders[0];
+        const ShaderInfo* psh1 = shaders.size() == 2 ? shaders[1] : nullptr;
+        const size_t pn = shaders.size();
+        size_t put_idx = kPush0CacheSlots;
+        for (size_t pi = 0; pi < kPush0CacheSlots; pi++) {
+            const Push0CacheSlot& ps = s_push0_cache[pi];
+            if (ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 && ps.layout0 == layout.sets[0]) {
+                put_idx = pi;
+                break;
+            }
+        }
+        if (put_idx == kPush0CacheSlots) {
+            put_idx = s_push0_next;
+            s_push0_next = (s_push0_next + 1) & (kPush0CacheSlots - 1);
+        }
+        Push0CacheSlot& dst = s_push0_cache[put_idx];
+        dst.sh0 = psh0;
+        dst.sh1 = psh1;
+        dst.n_sh = pn;
+        dst.layout0 = layout.sets[0];
+        dst.cur_gen = cur_gen;
+        dst.inval_epoch = cur_inval;
+        dst.sh_epoch = cur_sh_epoch;
+        dst.uver0 = g_uniform_state_version[0];
+        dst.uver1 = g_uniform_state_version[1];
+        dst.sver0 = g_storage_state_version[0];
+        dst.sver1 = g_storage_state_version[1];
+        dst.vw = vw;
+        dst.vh = vh;
+        dst.scale = scale;
+        dst.seq = ++s_push0_seq;
+        dst.count = d.push0_count;
+        for (uint32_t k = 0; k < d.push0_count; k++) {
+            dst.bindings[k] = d.push0_writes[k].dstBinding;
+            dst.types[k] = d.push0_writes[k].descriptorType;
+            dst.bufs[k] = d.push0_bufs[k];
+        }
+        d.push0_cache_seq = dst.seq;
     }
     if (set0_slot_match && d.set_counts[0] == cs_slot->last_set0_count) {
         d.sets[0] = cs_slot->last_set0;
@@ -1889,6 +2058,7 @@ struct BoundSets {
     uint32_t dynamic_ssbo_offsets[64] = {};
     uint32_t dynamic_ssbo_count = 0;
     uint32_t push0_count = 0;
+    uint64_t push0_cache_seq = 0;
     uint32_t push0_bindings[32] = {};
     VkDescriptorBufferInfo push0_bufs[32] = {};
 };
@@ -1946,27 +2116,36 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
         b.dynamic_count = 0;
         b.dynamic_ssbo_count = 0;
         b.push0_count = 0;
+        b.push0_cache_seq = 0;
     }
 
     if (d.push_set0 && d.push0_count > 0) {
-        bool push_same = (b.push0_count == d.push0_count);
-        for (uint32_t i = 0; push_same && i < d.push0_count; i++) {
-            if (b.push0_bindings[i] != d.push0_writes[i].dstBinding ||
-                b.push0_bufs[i].buffer != d.push0_bufs[i].buffer ||
-                b.push0_bufs[i].offset != d.push0_bufs[i].offset ||
-                b.push0_bufs[i].range != d.push0_bufs[i].range)
-                push_same = false;
+        bool push_same = (d.push0_cache_seq != 0 && b.push0_cache_seq == d.push0_cache_seq &&
+                          b.push0_count == d.push0_count);
+        if (!push_same && b.push0_count == d.push0_count) {
+            push_same = true;
+            for (uint32_t i = 0; i < d.push0_count; i++) {
+                if (b.push0_bindings[i] != d.push0_writes[i].dstBinding ||
+                    b.push0_bufs[i].buffer != d.push0_bufs[i].buffer ||
+                    b.push0_bufs[i].offset != d.push0_bufs[i].offset ||
+                    b.push0_bufs[i].range != d.push0_bufs[i].range) {
+                    push_same = false;
+                    break;
+                }
+            }
         }
         if (!push_same) {
             vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, d.push0_count, d.push0_writes);
             if (gpu_profile_on()) gpu_profile_count(2);
             b.push0_count = d.push0_count;
+            b.push0_cache_seq = d.push0_cache_seq;
             for (uint32_t i = 0; i < d.push0_count; i++) {
                 b.push0_bindings[i] = d.push0_writes[i].dstBinding;
                 b.push0_bufs[i] = d.push0_bufs[i];
             }
             g_sets_bound++;
         } else {
+            if (d.push0_cache_seq != 0) b.push0_cache_seq = d.push0_cache_seq;
             g_sets_bind_skipped++;
         }
     }
@@ -2500,8 +2679,9 @@ struct LastIndexEntry {
     bool is_cached = false;
     Upload upload{};
 };
-constexpr size_t kIndexCacheSlots = 1024;
+constexpr size_t kIndexCacheSlots = 2048;
 static LastIndexEntry s_index_cache[kIndexCacheSlots];
+static LastIndexEntry s_last_index{};
 static uint64_t s_index_valid_words[kIndexCacheSlots / 64] = {};
 static uint64_t s_index_group_mask = 0;
 static uint64_t s_index_frame_id = 0;
@@ -2518,6 +2698,10 @@ inline uint64_t index_bloom_bit(const uint8_t* p) {
 void index_cache_invalidate(const uint8_t* p, uint64_t size) {
     if (!p || !size || !s_index_group_mask || p >= s_index_hi || p + size <= s_index_lo) return;
     const uint8_t* p_end = p + size;
+    if (s_last_index.host_p && p < s_last_index.host_p + s_last_index.bytes && s_last_index.host_p < p_end) {
+        s_last_index.addr = 0;
+        s_last_index.host_p = nullptr;
+    }
     if ((reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16) &&
         !(s_index_page_bloom & index_bloom_bit(p)))
         return;
@@ -2547,7 +2731,8 @@ void sets_invalidate_range(const uint8_t* p, uint64_t size) {
     const uint8_t* p_end = p + size;
     const bool check_ubo = ((s_ubo_valid_mask[0] | s_ubo_valid_mask[1]) || s_addr_ubo_group_mask) &&
                            p < s_ubo_hi && p_end > s_ubo_lo;
-    const bool check_ssbo = (s_ssbo_valid_mask[0] | s_ssbo_valid_mask[1]) && p < s_ssbo_hi && p_end > s_ssbo_lo;
+    const bool check_ssbo = ((s_ssbo_valid_mask[0] | s_ssbo_valid_mask[1]) || s_addr_ssbo_group_mask) &&
+                            p < s_ssbo_hi && p_end > s_ssbo_lo;
     if (!check_ubo && !check_ssbo) return;
     if (check_ubo) {
         for (int st = 0; st < 2; st++) {
@@ -2603,6 +2788,35 @@ void sets_invalidate_range(const uint8_t* p, uint64_t size) {
                 }
             }
         }
+        if (s_addr_ssbo_group_mask) {
+            const bool same_page = (reinterpret_cast<uintptr_t>(p) >> 16) == ((reinterpret_cast<uintptr_t>(p_end) - 1) >> 16);
+            if (!same_page || (s_addr_ssbo_page_bloom & ubo_bloom_bit(p))) {
+                bool ssbo_addr_hit = false;
+                uint64_t gm = s_addr_ssbo_group_mask;
+                while (gm) {
+                    const size_t w = uint32_t(__builtin_ctzll(gm));
+                    gm &= gm - 1;
+                    uint64_t m = s_addr_ssbo_valid_words[w];
+                    while (m) {
+                        const uint32_t bit = uint32_t(__builtin_ctzll(m));
+                        m &= m - 1;
+                        const size_t k = (w << 6) | bit;
+                        SlotBufferCache& ac = s_addr_ssbo_cache[k];
+                        if (ac.host_p && p < ac.host_p + ac.copy_size && ac.host_p < p_end) {
+                            ac.address = 0;
+                            ac.host_p = nullptr;
+                            s_addr_ssbo_valid_words[w] &= ~(1ull << bit);
+                            ssbo_addr_hit = true;
+                        }
+                    }
+                    if (!s_addr_ssbo_valid_words[w]) s_addr_ssbo_group_mask &= ~(1ull << w);
+                }
+                if (ssbo_addr_hit) {
+                    g_storage_state_version[0]++;
+                    g_storage_state_version[1]++;
+                }
+            }
+        }
     }
 }
 
@@ -2623,12 +2837,19 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
                (e.is_cached && e.frame_id == cur_frame_id && e.evict_epoch == cur_evict_epoch);
     };
 
+    if (c.a[0] && s_last_index.addr == c.a[0] && s_last_index.bytes == bytes &&
+        s_last_index.mask == c.mask && idx_entry_valid(s_last_index)) {
+        in.index = s_last_index.upload;
+        return true;
+    }
+
     const size_t idx_base = ((c.a[0] >> 4) ^ (c.a[0] >> 12)) & (kIndexCacheSlots - 1);
     if (c.a[0]) {
         for (size_t step = 0; step < 4; step++) {
             const LastIndexEntry& e = s_index_cache[(idx_base + step) & (kIndexCacheSlots - 1)];
             if (e.addr == c.a[0] && e.bytes == bytes && e.mask == c.mask && idx_entry_valid(e)) {
                 in.index = e.upload;
+                s_last_index = e;
                 return true;
             }
         }
@@ -2649,6 +2870,7 @@ bool draw_inputs_shared(VkCommandBuffer cb, const ShaderInfo* vs, bool indexed, 
     }
     const bool cached_buf = is_buffer_cache_buffer(in.index.buffer);
     s_index_cache[put_idx] = {p, c.a[0], bytes, c.mask, cur_gen, cur_frame_id, cur_evict_epoch, cached_buf, in.index};
+    s_last_index = s_index_cache[put_idx];
     const size_t w = put_idx >> 6;
     s_index_valid_words[w] |= 1ull << (put_idx & 63);
     s_index_group_mask |= 1ull << w;
@@ -2665,6 +2887,8 @@ void sets_abort_draw() {
     Descriptors& d = g_sets;
     d.writes.clear(), d.set_index.clear(), d.buffers.clear(), d.images.clear();
     d.set_counts[0] = d.set_counts[1] = d.set_counts[2] = d.set_counts[3] = 0;
+    d.push0_count = 0;
+    d.push0_cache_seq = 0;
     for (int k = 0; k < 4; k++) d.sets[k] = VK_NULL_HANDLE;
     s_cached_sh_count = 0;
     s_cached_sh0 = nullptr;
@@ -2707,11 +2931,18 @@ void sets_begin_submit() {
         s_addr_ubo_group_mask = 0;
         s_addr_ubo_page_bloom = 0;
     }
+    if (s_addr_ssbo_group_mask) {
+        std::memset(s_addr_ssbo_valid_words, 0, sizeof s_addr_ssbo_valid_words);
+        s_addr_ssbo_group_mask = 0;
+        s_addr_ssbo_page_bloom = 0;
+    }
     const uint64_t cur_frame_id = g_frame.load(std::memory_order_relaxed) + 1;
     const uint64_t cur_evict_epoch = cache_evict_epoch();
     if (s_index_frame_id != cur_frame_id || s_index_evict_epoch != cur_evict_epoch) {
         s_index_frame_id = cur_frame_id;
         s_index_evict_epoch = cur_evict_epoch;
+        s_last_index.addr = 0;
+        s_last_index.host_p = nullptr;
         if (s_index_group_mask) {
             std::memset(s_index_valid_words, 0, sizeof s_index_valid_words);
             s_index_group_mask = 0;

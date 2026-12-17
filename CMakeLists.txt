@@ -178,6 +178,7 @@ set(NX_RUNTIME_SOURCES
     runtime/src/nvn/nvn_upload.cpp
     runtime/src/nvn/nvn_astc.cpp
     runtime/src/nvn/nvn_spirv_patch.cpp
+    runtime/src/nvn/nvn_spirv_opt.cpp
     runtime/src/nvn/nvn_spirv_clip.cpp
     runtime/src/nvn/nvn_ultrawide.cpp
     runtime/src/nvn/nvn_present.cpp
@@ -282,8 +283,10 @@ endif()
 # the translation itself is libspirvharness.so (games/p5r/tools/build_harness_android.sh).
 if(ANDROID AND NX_GAME STREQUAL "p5r")
     add_library(p5rimport SHARED games/p5r/import/p5r_import_jni.cpp games/p5r/import/p5r_shaders.cpp
+        runtime/src/nvn/nvn_spirv_opt.cpp runtime/src/nvn/nvn_shader_pak.cpp
+        runtime/src/nvn/nvn_spirv_reflect.cpp
         "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")
-    target_include_directories(p5rimport PRIVATE "${NX_IMPORTER_DIR}" games/p5r/import)
+    target_include_directories(p5rimport PRIVATE "${NX_IMPORTER_DIR}" games/p5r/import runtime/src/nvn)
     target_compile_options(p5rimport PRIVATE -O2 -fvisibility=hidden -march=armv8-a+crypto)
     target_link_libraries(p5rimport PRIVATE log dl)
     target_link_options(p5rimport PRIVATE -Wl,-z,max-page-size=16384)

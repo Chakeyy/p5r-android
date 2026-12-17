@@ -182,18 +182,52 @@ void bind_vertex(VkCommandBuffer cb, uint32_t binding, const Upload& u) {
 void bind_vertex_streams(VkCommandBuffer cb, uint32_t used_mask, const Upload* streams) {
     const DynamicStateCaps& dc = vk_dynamic_caps();
     const bool dyn_stride = dc.vertex_stride;
-    if (__builtin_expect(used_mask == 1u && !dyn_stride && (g_bound.vertex_set & (1u << 15)), 1)) {
-        const Upload& u = streams[0];
-        const Upload& now = g_bound.vertex[0];
-        if ((g_bound.vertex_set & 1u) && now.buffer == u.buffer && now.offset == u.offset) {
-            g_state_kept += 2;
+    if (__builtin_expect(!dyn_stride && (g_bound.vertex_set & (1u << 15)), 1)) {
+        const uint32_t active = used_mask & 0x7FFFu;
+        if (active == 1u) {
+            const Upload& u = streams[0];
+            const Upload& now = g_bound.vertex[0];
+            if ((g_bound.vertex_set & 1u) && now.buffer == u.buffer && now.offset == u.offset) {
+                g_state_kept += 2;
+                return;
+            }
+            p_vkCmdBindVertexBuffers(cb, 0, 1, &u.buffer, &u.offset);
+            g_bound.vertex[0] = u;
+            g_bound.vertex_set |= 1u;
+            g_state_set++;
+            g_state_kept++;
             return;
         }
-        p_vkCmdBindVertexBuffers(cb, 0, 1, &u.buffer, &u.offset);
-        g_bound.vertex[0] = u;
-        g_bound.vertex_set |= 1u;
-        g_state_set++;
-        g_state_kept++;
+        uint32_t need_mask = 0;
+        g_state_kept++;  // binding 15 zero_stream already in place
+        for (uint32_t m = active; m; m &= m - 1) {
+            const uint32_t s = uint32_t(__builtin_ctz(m));
+            const Upload& u = streams[s];
+            const Upload& now = g_bound.vertex[s];
+            if ((g_bound.vertex_set >> s & 1) && now.buffer == u.buffer && now.offset == u.offset) {
+                g_state_kept++;
+            } else {
+                need_mask |= 1u << s;
+            }
+        }
+        if (!need_mask) return;
+        while (need_mask) {
+            const uint32_t s = uint32_t(__builtin_ctz(need_mask));
+            uint32_t n = 1;
+            while (s + n < 15 && (need_mask >> (s + n) & 1)) n++;
+            VkBuffer bufs[15];
+            VkDeviceSize offs[15];
+            for (uint32_t i = 0; i < n; i++) {
+                const Upload& u = streams[s + i];
+                bufs[i] = u.buffer;
+                offs[i] = u.offset;
+                g_bound.vertex[s + i] = u;
+                g_bound.vertex_set |= 1u << (s + i);
+                g_state_set++;
+            }
+            p_vkCmdBindVertexBuffers(cb, s, n, bufs, offs);
+            need_mask &= ~(((1u << n) - 1u) << s);
+        }
         return;
     }
     uint32_t active_mask = (used_mask & 0xFFFFu) | (1u << 15);

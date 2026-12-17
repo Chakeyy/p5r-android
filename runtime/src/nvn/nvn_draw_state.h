@@ -61,6 +61,7 @@ extern Stats g_stats;
 extern uint32_t g_pipeline_state_version;
 extern uint32_t g_dynamic_state_version;
 extern uint32_t g_attrib_state_version;
+extern uint32_t g_vertex_buf_version;
 extern uint32_t g_tex_state_version;
 extern uint32_t g_targets_version;
 extern uint32_t g_uniform_state_version[kStages];

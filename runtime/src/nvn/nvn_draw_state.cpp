@@ -15,6 +15,7 @@ namespace replay {
 uint32_t g_pipeline_state_version = 1;
 uint32_t g_dynamic_state_version = 1;
 uint32_t g_attrib_state_version = 1;
+uint32_t g_vertex_buf_version = 1;
 uint32_t g_tex_state_version = 1;
 uint32_t g_targets_version = 1;
 uint32_t g_uniform_state_version[kStages] = {1, 1, 1, 1, 1, 1};
@@ -166,7 +167,11 @@ void draw_command(VkCommandBuffer cb, const Cmd& c, const CmdList& list, const T
             break;
         case Cmd::BindVertexBuffer:
             if (c.i[0] >= 0 && c.i[0] < 16) {
-                s.vertex_buffers[c.i[0]] = {c.a[0], c.a[1]};
+                Range& dst = s.vertex_buffers[c.i[0]];
+                if (dst.address != c.a[0] || dst.size != c.a[1]) {
+                    dst = {c.a[0], c.a[1]};
+                    g_vertex_buf_version++;
+                }
             }
             break;
         case Cmd::SetTexturePool:

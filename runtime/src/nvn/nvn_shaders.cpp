@@ -33,6 +33,8 @@
 
 #include <nx/runtime.h>
 
+#include "nvn_shader_pak.h"
+#include "nvn_spirv_opt.h"
 #include "platform.h"
 #include "vk_bridge.h"
 #endif
@@ -314,7 +316,6 @@ static_assert(uint32_t(DescriptorType::Sampler) == VK_DESCRIPTOR_TYPE_SAMPLER &&
 
 uint64_t dynamic_uniform_bindings(const ShaderInfo* s);  // nvn_spirv_patch.cpp
 uint64_t written_storage_bindings(const ShaderInfo* s);
-bool optimize_spirv_dce(std::vector<uint32_t>& words);
 
 namespace {
 
@@ -344,9 +345,130 @@ bool read_whole(const std::string& path, std::string& out) {
 // Format: 16-byte header {magic="SPK1", version=1, reserved=0} followed by sequential records:
 //   PakRecHeader {rec_magic="PSHR", size, hash[16]} + `size` bytes of SPIR-V words (starting with 0x07230203).
 // NX_SHADER_PAK=0 disables and reads loose .spv files directly.
+// Consolidated mmap-backed full shader bundle (<data_root>/spirv/shaders.pak, format SPK3).
+// Lock-free O(log N) lookup straight in mmap, zero heap hash map, zero results.tsv parsing.
+struct FullShaderPak {
+    static constexpr uint32_t kSpirvMagic = 0x07230203u;
+    std::once_flag init_flag;
+    const uint8_t* mapped = nullptr;
+    size_t mapped_size = 0;
+    int mapped_fd = -1;
+    const FullPakEntry* entries = nullptr;
+    uint32_t count = 0;
+    uint32_t unique_blobs = 0;
+    const uint8_t* res_base = nullptr;
+    uint64_t res_size = 0;
+    std::atomic<uint64_t> hits{0}, misses{0};
+
+    void ensure_init(const std::string& dir) {
+        std::call_once(init_flag, [&] {
+#if !defined(_WIN32)
+            // Only honor NX_SHADER_PAK=0 for shaders.pak if loose files (results.tsv) are still present;
+            // otherwise a packed install must still mount shaders.pak so shaders remain loadable.
+            if (const char* e = std::getenv("NX_SHADER_PAK"); e && e[0] == '0') {
+                struct stat loose_st{};
+                if (stat((dir + "results.tsv").c_str(), &loose_st) == 0) return;
+            }
+            const std::string path = dir + "shaders.pak";
+            int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return;
+            struct stat st{};
+            if (fstat(fd, &st) != 0 || st.st_size < int64_t(sizeof(FullPakHeader))) {
+                close(fd);
+                return;
+            }
+            const size_t fsz = size_t(st.st_size);
+            void* p = mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (p == MAP_FAILED) {
+                close(fd);
+                return;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(p);
+            FullPakHeader hdr{};
+            std::memcpy(&hdr, bytes, sizeof hdr);
+            if (hdr.magic != kFullPakMagic || hdr.version != kFullPakVersion || hdr.shader_count == 0 ||
+                hdr.total_size != fsz || hdr.blobs_off != sizeof(FullPakHeader) || hdr.res_off < hdr.blobs_off ||
+                hdr.index_off < hdr.res_off + hdr.res_size || (hdr.index_off & 7u) != 0 ||
+                hdr.index_off + uint64_t(hdr.shader_count) * sizeof(FullPakEntry) != fsz) {
+                munmap(p, fsz);
+                close(fd);
+                log("nvn: shader pak (full): ignored invalid %s", path.c_str());
+                return;
+            }
+            mapped = bytes;
+            mapped_size = fsz;
+            mapped_fd = fd;
+            entries = reinterpret_cast<const FullPakEntry*>(bytes + hdr.index_off);
+            count = hdr.shader_count;
+            unique_blobs = hdr.unique_blobs;
+            res_base = bytes + hdr.res_off;
+            res_size = hdr.res_size;
+            log("nvn: shader pak (full): mapped %u shaders (%u unique, %.1f MB, res %llu B) from %s",
+                count, unique_blobs, double(fsz) / (1024.0 * 1024.0), (unsigned long long)res_size, path.c_str());
+#else
+            (void)dir;
+#endif
+        });
+    }
+
+    bool is_mapped() const { return mapped != nullptr; }
+
+    bool lookup(const std::string& dir, const std::string& hash, std::vector<uint32_t>& words,
+                bool& has_res, std::string& res_out) {
+        ensure_init(dir);
+        if (!mapped || !entries || count == 0) return false;
+        uint64_t key = 0;
+        if (!parse_shader_hash64(hash.data(), hash.size(), key)) return false;
+        const FullPakEntry* end = entries + count;
+        const FullPakEntry* it = std::lower_bound(
+            entries, end, key, [](const FullPakEntry& e, uint64_t k) { return e.hash_key < k; });
+        if (it == end || it->hash_key != key) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (it->blob_off < sizeof(FullPakHeader) || it->blob_size < 20 || (it->blob_size & 3u) != 0 ||
+            it->blob_off + it->blob_size > mapped_size || uint64_t(it->res_off) + it->res_len > res_size) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        uint32_t magic = 0;
+        std::memcpy(&magic, mapped + it->blob_off, 4);
+        if (magic != kSpirvMagic) {
+            misses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        words.resize(it->blob_size / 4);
+        std::memcpy(words.data(), mapped + it->blob_off, it->blob_size);
+        has_res = (it->res_len > 0);
+        if (has_res)
+            res_out.assign(reinterpret_cast<const char*>(res_base + it->res_off), it->res_len);
+        else
+            res_out.clear();
+        hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    void finish_prewarm() {
+#if !defined(_WIN32)
+        if (!mapped) return;
+        const uint64_t h = hits.load(std::memory_order_relaxed);
+        const uint64_t m = misses.load(std::memory_order_relaxed);
+        if (h || m)
+            log("nvn: shader pak (full): prewarm %llu pak hits, %llu misses",
+                (unsigned long long)h, (unsigned long long)m);
+        if (mapped_size) madvise(const_cast<uint8_t*>(mapped), mapped_size, MADV_DONTNEED);
+#endif
+    }
+};
+
+FullShaderPak& full_shader_pak() {
+    static FullShaderPak p;
+    return p;
+}
+
 struct ShaderPak {
     static constexpr uint32_t kFileMagic = 0x314B5053u;   // "SPK1"
-    static constexpr uint32_t kPakVersion = 2u;           // v2: includes in-tree SPIR-V mem2reg + DCE
+    static constexpr uint32_t kPakVersion = 3u;           // v3: dominator mem2reg + GVN/CSE + DCE
     static constexpr uint32_t kRecMagic = 0x52485350u;    // "PSHR"
     static constexpr uint32_t kSpirvMagic = 0x07230203u;
     struct FileHeader {
@@ -632,27 +754,44 @@ ShaderPak& shader_pak() {
     return p;
 }
 
-bool read_shader_spv(const std::string& dir, const std::string& hash, std::vector<uint32_t>& words) {
-    if (shader_pak().lookup(dir, hash, words)) return true;
-    std::string bytes;
-    if (!read_whole(dir + hash + ".spv", bytes) || (bytes.size() & 3u) != 0 || bytes.size() < 20) return false;
-    words.resize(bytes.size() / 4);
-    std::memcpy(words.data(), bytes.data(), bytes.size());
-    if (spirv_dce_enabled()) {
-        const uint64_t before_w = words.size();
-        std::vector<uint32_t> opt = words;
-        if (optimize_spirv_dce(opt)) {
-            ShaderReflection check_refl;
-            if (reflect_spirv(opt.data(), opt.size(), check_refl, nullptr)) {
-                g_dce_shaders.fetch_add(1, std::memory_order_relaxed);
-                g_dce_words_in.fetch_add(before_w, std::memory_order_relaxed);
-                g_dce_words_out.fetch_add(opt.size(), std::memory_order_relaxed);
-                words.swap(opt);
-            }
-        }
+bool read_shader_spv(const std::string& dir, const std::string& hash, std::vector<uint32_t>& words,
+                     bool& pak_has_res, std::string& pak_res, bool& from_full_pak) {
+    pak_has_res = false;
+    pak_res.clear();
+    from_full_pak = false;
+    const bool dce_on = spirv_dce_enabled();
+    full_shader_pak().ensure_init(dir);
+    if (dce_on && full_shader_pak().lookup(dir, hash, words, pak_has_res, pak_res)) {
+        from_full_pak = true;
+        return true;
     }
-    shader_pak().queue_append(hash, words);
-    return true;
+    if (dce_on && shader_pak().lookup(dir, hash, words)) return true;
+    std::string bytes;
+    if (read_whole(dir + hash + ".spv", bytes) && (bytes.size() & 3u) == 0 && bytes.size() >= 20) {
+        words.resize(bytes.size() / 4);
+        std::memcpy(words.data(), bytes.data(), bytes.size());
+        if (dce_on) {
+            const uint64_t before_w = words.size();
+            std::vector<uint32_t> opt = words;
+            if (optimize_spirv_dce(opt)) {
+                ShaderReflection check_refl;
+                if (reflect_spirv(opt.data(), opt.size(), check_refl, nullptr)) {
+                    g_dce_shaders.fetch_add(1, std::memory_order_relaxed);
+                    g_dce_words_in.fetch_add(before_w, std::memory_order_relaxed);
+                    g_dce_words_out.fetch_add(opt.size(), std::memory_order_relaxed);
+                    words.swap(opt);
+                }
+            }
+            if (!full_shader_pak().is_mapped()) shader_pak().queue_append(hash, words);
+        }
+        return true;
+    }
+    // If NX_SPIRV_DCE=0 was set after loose .spv files were cleaned, still load from shaders.pak.
+    if (!dce_on && full_shader_pak().lookup(dir, hash, words, pak_has_res, pak_res)) {
+        from_full_pak = true;
+        return true;
+    }
+    return false;
 }
 
 struct Cache {
@@ -669,10 +808,9 @@ Cache& cache() {
 
 std::atomic<uint64_t> g_shader_epoch{0};
 
-void ensure_resources_loaded(Cache& k) {
+void ensure_resources_loaded(Cache& k, const std::string& dir) {
     if (k.resources_loaded) return;
     k.resources_loaded = true;
-    std::string dir = plat::data_root() + "/spirv/";
     std::string text;
     if (read_whole(dir + "results.tsv", text))
         log("nvn: %zu shader records from %sresults.tsv", parse_results_tsv(text, k.resources), dir.c_str());
@@ -697,7 +835,10 @@ void populate_control(ShaderInfo& info, const uint8_t* code, const ShaderControl
 
 uint64_t shader_epoch() { return g_shader_epoch.load(std::memory_order_acquire); }
 
-void shader_pak_finish_prewarm() { shader_pak().finish_prewarm(); }
+void shader_pak_finish_prewarm() {
+    full_shader_pak().finish_prewarm();
+    shader_pak().finish_prewarm();
+}
 
 const ShaderInfo* shader_by_hash(const std::string& hash) {
     Cache& k = cache();
@@ -709,24 +850,28 @@ const ShaderInfo* shader_by_hash(const std::string& hash) {
 const ShaderInfo* shader_for_prewarm(const std::string& hash) {
     if (hash.empty()) return nullptr;
     Cache& k = cache();
-    bool has_res = false;
-    std::string res_str;
     {
         std::lock_guard lk(k.lock);
-        ensure_resources_loaded(k);
         if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) return it->second.get();
+    }
+    std::string dir = plat::data_root() + "/spirv/";
+    std::vector<uint32_t> words;
+    bool has_res = false;
+    bool from_full_pak = false;
+    std::string res_str;
+    if (!read_shader_spv(dir, hash, words, has_res, res_str, from_full_pak)) {
+        std::lock_guard lk(k.lock);
+        k.by_hash.emplace(hash, nullptr);
+        return nullptr;
+    }
+    if (!from_full_pak) {
+        std::lock_guard lk(k.lock);
+        ensure_resources_loaded(k, dir);
         auto res = k.resources.find(hash);
         if (res != k.resources.end()) {
             has_res = true;
             res_str = res->second;
         }
-    }
-    std::string dir = plat::data_root() + "/spirv/";
-    std::vector<uint32_t> words;
-    if (!read_shader_spv(dir, hash, words)) {
-        std::lock_guard lk(k.lock);
-        k.by_hash.emplace(hash, nullptr);
-        return nullptr;
     }
     auto info = std::make_unique<ShaderInfo>();
     info->hash = hash;
@@ -776,24 +921,19 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
     std::string hash = shader_hash(code, c.code_size);
 
     Cache& k = cache();
-    bool has_res = false;
-    std::string res_str;
     {
         std::lock_guard lk(k.lock);
-        ensure_resources_loaded(k);
         if (auto it = k.by_hash.find(hash); it != k.by_hash.end()) {
             if (it->second) populate_control(*it->second, code, c);
             return it->second.get();
         }
-        auto res = k.resources.find(hash);
-        if (res != k.resources.end()) {
-            has_res = true;
-            res_str = res->second;
-        }
     }
     std::string dir = plat::data_root() + "/spirv/";
     std::vector<uint32_t> words;
-    if (!read_shader_spv(dir, hash, words)) {
+    bool has_res = false;
+    bool from_full_pak = false;
+    std::string res_str;
+    if (!read_shader_spv(dir, hash, words, has_res, res_str, from_full_pak)) {
         std::lock_guard lk(k.lock);
         if (k.by_hash.emplace(hash, nullptr).second) {
             log("nvn: shader %s (code %#x bytes, control %llx): no %s%s.spv", hash.c_str(), c.code_size,
@@ -812,6 +952,15 @@ const ShaderInfo* shader_for(uint64_t code_host, uint64_t control) {
             }
         }
         return nullptr;
+    }
+    if (!from_full_pak) {
+        std::lock_guard lk(k.lock);
+        ensure_resources_loaded(k, dir);
+        auto res = k.resources.find(hash);
+        if (res != k.resources.end()) {
+            has_res = true;
+            res_str = res->second;
+        }
     }
     auto info = std::make_unique<ShaderInfo>();
     std::string error;

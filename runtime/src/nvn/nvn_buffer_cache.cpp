@@ -45,7 +45,8 @@ struct Block {
     VkBuffer buffer = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     uint8_t* ptr = nullptr;
-    uint64_t used = 0;  // carved so far (bump), in size-class slots
+    uint64_t used = 0;        // carved so far (bump), in size-class slots
+    uint64_t live_bytes = 0;  // bytes currently in g_entries or g_retired; 0 => whole block is reclaimable
 };
 std::vector<Block> g_blocks;
 struct Slot {
@@ -310,7 +311,29 @@ void evict_stale() {
     }
 }
 
-// A slot of class c: a freed one, else carved from the last block (a new block when it is full).
+// Reclaims a 16 MB block whose live_bytes == 0 (all carved slots sit idle in g_free[]) back to bump offset 0.
+bool reclaim_empty_block(uint32_t& block_out) {
+    for (size_t i = 0; i < g_blocks.size(); i++) {
+        if (g_blocks[i].live_bytes == 0 && g_blocks[i].used > 0) {
+            const uint32_t bi = uint32_t(i);
+            for (uint32_t cl = 0; cl < kClasses; cl++) {
+                auto& fv = g_free[cl];
+                size_t keep = 0;
+                for (size_t j = 0; j < fv.size(); j++) {
+                    if (fv[j].block != bi) fv[keep++] = fv[j];
+                }
+                fv.resize(keep);
+            }
+            g_blocks[i].used = 0;
+            block_out = bi;
+            return true;
+        }
+    }
+    return false;
+}
+
+// A slot of class c: exact free list, else bump-carve across blocks, else reclaim an empty 16 MB block,
+// else allocate a new block, else downward buddy-split a larger free slot.
 bool alloc(uint32_t c, Slot& out) {
     if (!g_free[c].empty()) {
         out = g_free[c].back();
@@ -318,12 +341,39 @@ bool alloc(uint32_t c, Slot& out) {
         return true;
     }
     const uint64_t bytes = class_bytes(c);
-    if (g_blocks.empty() || g_blocks.back().used + bytes > kBlock)
-        if (!add_block()) return false;
-    Block& b = g_blocks.back();
-    out = {uint32_t(g_blocks.size() - 1), b.used};
-    b.used += bytes;
-    return true;
+    for (size_t i = 0; i < g_blocks.size(); i++) {
+        Block& b = g_blocks[i];
+        if (b.used + bytes <= kBlock) {
+            out = {uint32_t(i), b.used};
+            b.used += bytes;
+            return true;
+        }
+    }
+    uint32_t empty_bi = 0;
+    if (reclaim_empty_block(empty_bi)) {
+        out = {empty_bi, 0};
+        g_blocks[empty_bi].used = bytes;
+        return true;
+    }
+    if (add_block()) {
+        Block& b = g_blocks.back();
+        out = {uint32_t(g_blocks.size() - 1), b.used};
+        b.used += bytes;
+        return true;
+    }
+    for (uint32_t k = c + 1; k < kClasses; k++) {
+        if (!g_free[k].empty()) {
+            Slot s = g_free[k].back();
+            g_free[k].pop_back();
+            while (k > c) {
+                --k;
+                g_free[k].push_back({s.block, s.offset + class_bytes(k)});
+            }
+            out = s;
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -365,8 +415,11 @@ void cache_begin_submit() {
     size_t kept = 0;
     for (const Retired& r : g_retired)
         if (r.serial <= done) {
+            const uint64_t sz = class_bytes(r.size_class);
             g_free[r.size_class].push_back(r.slot);
-            g_used -= class_bytes(r.size_class);
+            g_used -= sz;
+            if (r.slot.block < g_blocks.size() && g_blocks[r.slot.block].live_bytes >= sz)
+                g_blocks[r.slot.block].live_bytes -= sz;
         } else {
             g_retired[kept++] = r;
         }
@@ -429,7 +482,7 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     if (found_entry) {
         Entry& e = *found_entry;
         const bool is_3d_geom = g_is_3d_scene_draw && (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
-        const uint64_t trust_span = (e.verified_streak >= 32) ? 32ull : 8ull;
+        const uint64_t trust_span = (e.verified_streak >= 24) ? 32ull : 8ull;
         const uint64_t trust_mask = trust_span - 1ull;
         const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & trust_mask;
         const bool frame_verified =
@@ -558,7 +611,9 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     const uint64_t h = use_sample_cand ? full_hash_memory(p, size) : sh;
     if (use_sample_cand) g_stats_cache.hash_ns += fast_ticks() - t1;
     const uint64_t sample_h = use_sample_cand ? sh : ((size > 512) ? fast_sample_hash(p, size) : h);
-    g_used += class_bytes(c);
+    const uint64_t cbytes = class_bytes(c);
+    g_used += cbytes;
+    g_blocks[slot.block].live_bytes += cbytes;
     uint8_t* dst = g_blocks[slot.block].ptr + slot.offset;
     frame_guest_read(p, size);
     plat::fast_memcpy(dst, p, size);
