@@ -882,7 +882,8 @@ bool make_pipeline(VkFormat format) {
         g.hud = VK_NULL_HANDLE;
     }
     if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
-    if (ok == VK_SUCCESS && cas_on() && !fxaa_on() && !build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas))
+    if (ok == VK_SUCCESS && (cas_on() || drs_enabled()) && !fxaa_on() &&
+        !build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas))
         log("nvn/vk: CAS unavailable: plain scaling");
     if (ok == VK_SUCCESS && fxaa_on() && !build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa))
         log("nvn/vk: FXAA unavailable: plain scaling");
@@ -932,7 +933,7 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     // Lazily build newly toggled enhancement pipelines when relaunching in the same process.
     if (g.render_pass) {
         if (fsr_on() && !g.rcas) make_fsr();
-        if (cas_on() && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
+        if ((cas_on() || drs_enabled()) && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
         if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
     }
     VkDevice d = vk_device();
@@ -1008,13 +1009,18 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     p.off[3] = tw / th;
 
     // Single-pass Mobile FSR 1.0, fast 5-tap CAS, Mobile FXAA, and 0-cost Color Profile grading.
+    static const bool drs_auto_cas = [] {
+        const char* e = std::getenv("NX_DRS_CAS");
+        return e && e[0] == '1';
+    }();
+    const bool auto_cas_active = drs_auto_cas && drs_enabled() && low_3d_scale() < 0.99f;
     uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
     const bool use_fsr = fsr_on() && g.rcas != VK_NULL_HANDLE && out_w > cw * 1.01f && out_h > ch * 1.01f;
     const bool use_fxaa = !use_fsr && fxaa_on() && g.fxaa != VK_NULL_HANDLE;
-    const bool use_cas = !use_fsr && !use_fxaa && cas_on() && g.cas != VK_NULL_HANDLE;
+    const bool use_cas = !use_fsr && !use_fxaa && (cas_on() || auto_cas_active) && g.cas != VK_NULL_HANDLE;
     const int cprof = color_profile();
     p.off[2] = std::exp2(-fsr_sharpness());
-    p.post[0] = cas_on() ? cas_strength() : 0.0f;
+    p.post[0] = cas_on() ? cas_strength() : (auto_cas_active ? 0.45f : 0.0f);
     p.post[1] = (cprof == 2) ? 0.55f : (cprof == 1 ? 0.40f : 0.0f);
     p.post[2] = (cprof == 2) ? 0.42f : (cprof == 1 ? 0.20f : 0.0f);
     p.post[3] = (cprof == 2) ? 1.0f : 0.0f;

@@ -13,6 +13,7 @@
 #include <unistd.h>
 #endif
 
+#include "nvn_draw_state.h"
 #include "nvn_vk.h"
 #include "platform.h"
 
@@ -134,45 +135,146 @@ int32_t hud_quarters() {
 }
 
 namespace {
-int low_3d_mode() {
-    static const int m = [] {
-        if (const char* e = std::getenv("NX_LOW_3D"); e && e[0] != '\0') {
-            if (e[0] == '0') return 0;
-            if (e[0] == '2' || std::strstr(e, "360")) return 2;  // 2/3 (640x360)
-            if (e[0] == '3' || std::strstr(e, "540")) return 3;  // 5/6 (800x450)
-            return 1;                                            // 3/4 (720x405)
+struct DrsTier {
+    int32_t num;
+    int32_t den;
+    uint32_t pct;
+};
+constexpr uint32_t kDrsTiers = 4;
+constexpr DrsTier kDrsScaleTiers[kDrsTiers] = {
+    {1, 1, 100},   // 960x540 (native handheld 3D)
+    {9, 10, 90},   // 864x486 (-19% pixels)
+    {5, 6, 83},    // 800x450 (-31% pixels, exact 540p)
+    {3, 4, 75},    // 720x405 (-44% pixels, exact 480p)
+};
+
+struct DrsGroup {
+    std::shared_ptr<GpuImage> tiers[kDrsTiers];
+    uint32_t active_tier = 0;
+};
+std::map<StorageKey, DrsGroup> g_drs_groups;
+std::atomic<int32_t> g_low_3d_num{1};
+std::atomic<int32_t> g_low_3d_den{1};
+std::atomic<uint32_t> g_drs_tier{0};
+
+struct Low3dConfig {
+    bool enabled = false;
+    bool drs = false;
+    int target_fps = 30;
+};
+
+const Low3dConfig& low_3d_cfg() {
+    static const Low3dConfig cfg = [] {
+        Low3dConfig out{};
+        int fps = 30;
+        if (const char* fe = std::getenv("NX_FPS_CAP"); fe && fe[0]) {
+            const int v = std::atoi(fe);
+            if (v >= 55) fps = 60;
+        } else {
+            const std::string fcfg = plat::setting("NX_FPS_CAP");
+            if (!fcfg.empty() && std::atoi(fcfg.c_str()) >= 55) fps = 60;
         }
-        for (const char* k : {"NX_RES", "NX_RENDER_RES", "RESOLUTION", "resolution"}) {
-            if (const char* r = std::getenv(k); r && r[0]) {
-                if (std::strncmp(r, "360", 3) == 0) return 2;
-                if (std::strncmp(r, "480", 3) == 0) return 1;
-                if (std::strncmp(r, "540", 3) == 0) return 3;
+        out.target_fps = fps;
+
+        // 1. Explicit manual fractional 3D scale override (NX_RES_SCALE=60..100).
+        if (const char* se = std::getenv("NX_RES_SCALE"); se && se[0]) {
+            const int pct = std::atoi(se);
+            if (pct >= 100) {
+                g_low_3d_num.store(1, std::memory_order_relaxed);
+                g_low_3d_den.store(1, std::memory_order_relaxed);
+                return out;
+            }
+            if (pct >= 60 && pct < 100) {
+                g_low_3d_num.store(pct, std::memory_order_relaxed);
+                g_low_3d_den.store(100, std::memory_order_relaxed);
+                out.enabled = true;
+                log("nvn: 3D manual fractional scale: %d%% (HUD native)", pct);
+                return out;
             }
         }
-        std::string cfg = plat::setting("NX_RES");
-        if (cfg.empty()) cfg = plat::setting("RESOLUTION");
-        if (cfg.empty()) cfg = plat::setting("resolution");
-        if (cfg == "360p" || cfg == "360") return 2;
-        if (cfg == "480p" || cfg == "480") return 1;
-        if (cfg == "540p" || cfg == "540") return 3;
-        return 0;
+
+        // 2. Static resolution preset (360p / 480p / 540p via NX_LOW_3D or RESOLUTION).
+        int static_mode = 0;
+        if (const char* e = std::getenv("NX_LOW_3D"); e && e[0] != '\0') {
+            if (e[0] == '0') static_mode = 0;
+            else if (e[0] == '2' || std::strstr(e, "360")) static_mode = 2;  // 2/3 (640x360)
+            else if (e[0] == '3' || std::strstr(e, "540")) static_mode = 3;  // 5/6 (800x450)
+            else static_mode = 1;                                            // 3/4 (720x405)
+        } else {
+            for (const char* k : {"NX_RES", "NX_RENDER_RES", "RESOLUTION", "resolution"}) {
+                if (const char* r = std::getenv(k); r && r[0]) {
+                    if (std::strncmp(r, "360", 3) == 0) { static_mode = 2; break; }
+                    if (std::strncmp(r, "480", 3) == 0) { static_mode = 1; break; }
+                    if (std::strncmp(r, "540", 3) == 0) { static_mode = 3; break; }
+                }
+            }
+            if (!static_mode) {
+                std::string rcfg = plat::setting("NX_RES");
+                if (rcfg.empty()) rcfg = plat::setting("RESOLUTION");
+                if (rcfg.empty()) rcfg = plat::setting("resolution");
+                if (rcfg == "360p" || rcfg == "360") static_mode = 2;
+                else if (rcfg == "480p" || rcfg == "480") static_mode = 1;
+                else if (rcfg == "540p" || rcfg == "540") static_mode = 3;
+            }
+        }
+        if (static_mode > 0) {
+            g_low_3d_num.store(static_mode == 2 ? 2 : static_mode == 3 ? 5 : 3, std::memory_order_relaxed);
+            g_low_3d_den.store(static_mode == 2 ? 3 : static_mode == 3 ? 6 : 4, std::memory_order_relaxed);
+            out.enabled = true;
+            return out;
+        }
+
+        // 3. Opt-in 3D-only Dynamic Resolution Scaling (NX_DRS=1 in handheld 720p mode).
+        bool handheld = true;
+        if (const char* he = std::getenv("NX_HANDHELD"); he && he[0] == '0') handheld = false;
+        else if (plat::setting("NX_HANDHELD") == "0") handheld = false;
+
+        bool want_drs = false;
+        if (const char* de = std::getenv("NX_DRS"); de && de[0]) {
+            want_drs = (de[0] != '0');
+        } else {
+            want_drs = (plat::setting("NX_DRS") == "1");
+        }
+        if (handheld && want_drs) {
+            g_low_3d_num.store(kDrsScaleTiers[0].num, std::memory_order_relaxed);
+            g_low_3d_den.store(kDrsScaleTiers[0].den, std::memory_order_relaxed);
+            out.enabled = true;
+            out.drs = true;
+            log("nvn: 3D DRS enabled (tiers: 100%%/90%%/83%%/75%%, target %d fps, HUD native)", out.target_fps);
+        }
+        return out;
     }();
-    return m;
+    return cfg;
 }
+
+StorageKey storage_key_for(const Texture& t) {
+    uint32_t swizzle = uint32_t(t.swizzle[0]) | uint32_t(t.swizzle[1]) << 8 | uint32_t(t.swizzle[2]) << 16 |
+                       uint32_t(t.swizzle[3]) << 24;
+    // Swizzles apply when sampling (sampled_view, #44): neither the key's nor a pool view's keeps textures from sharing.
+    // With them, the shadow map and the UI's text strips were sampled as stale uploads (#46). Env: bisecting.
+    static const bool key_swizzle = std::getenv("NX_KEY_SWIZZLE") != nullptr;
+    if (!key_swizzle) swizzle = 0;
+    return {t.memory, t.format, t.width, t.height, t.depth, t.levels, t.target, t.samples, swizzle};
+}
+
+std::shared_ptr<GpuImage> create_gpu_image_for_texture(const Texture& t, uint64_t guest, const StorageKey& key,
+                                                       bool allow_pool);
 }  // namespace
 
-bool low_3d_on() { return low_3d_mode() > 0; }
+bool low_3d_on() { return low_3d_cfg().enabled; }
+bool drs_enabled() { return low_3d_cfg().drs; }
 int32_t low_3d_num() {
-    const int m = low_3d_mode();
-    return m == 2 ? 2 : m == 3 ? 5 : 3;
+    (void)low_3d_cfg();
+    return g_low_3d_num.load(std::memory_order_relaxed);
 }
 int32_t low_3d_den() {
-    const int m = low_3d_mode();
-    return m == 2 ? 3 : m == 3 ? 6 : 4;
+    (void)low_3d_cfg();
+    return g_low_3d_den.load(std::memory_order_relaxed);
 }
 
 bool low_3d_texture(const Texture& t) {
     if (!low_3d_on() || t.stride) return false;
+    if ((t.flags & 4) && !(t.flags & 9)) return false;  // exclude plain packaged CPU assets
     // P5R 3D scene render targets (960x540) and post-process chain targets (480x270, 240x135) in handheld mode,
     // including widened ultrawide targets (t.uw == true, e.g. 1200x540 -> 1000x450 at 540p / 900x405 at 480p).
     if (t.target == 1 && t.levels <= 1 && t.samples <= 1) {
@@ -187,74 +289,31 @@ bool low_3d_texture(const Texture& t) {
     return false;
 }
 
-GpuImage* image_of(uint64_t guest) {
-    Texture* t = get<Texture>(guest);
-    if (!t) return nullptr;
-    if (t->image) return t->image.get();
-    uint32_t swizzle = uint32_t(t->swizzle[0]) | uint32_t(t->swizzle[1]) << 8 | uint32_t(t->swizzle[2]) << 16 |
-                  uint32_t(t->swizzle[3]) << 24;
-    // Swizzles apply when sampling (sampled_view, #44): neither the key's nor a pool view's keeps textures from sharing.
-    // With them, the shadow map and the UI's text strips were sampled as stale uploads (#46). Env: bisecting.
-    static const bool key_swizzle = std::getenv("NX_KEY_SWIZZLE") != nullptr;
-    if (!key_swizzle) swizzle = 0;
-    StorageKey key{t->memory, t->format, t->width, t->height, t->depth, t->levels, t->target, t->samples, swizzle};
-    static const bool share = std::getenv("NX_NO_IMAGE_SHARE") == nullptr;  // bisecting
-    // An R8 image widened for alpha-from-red keeps its own.
-    static const bool old_rule = std::getenv("NX_SHARE_NO_POOL_SWIZZLE") != nullptr;  // bisecting
-    bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
-    if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
-        if (auto it = g_live_images.find(key); it != g_live_images.end()) {
-            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r && !shared->evicted &&
-                                                 (shared->last_memory == 0 || shared->last_memory == t->memory) &&
-                                                 !(shared->retired && (shared->rendered || shared->texels))) {
-                if (shared->in_free_pool) claim_free_image(shared);
-                static uint64_t shares = 0;
-                if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
-                shared->retired = false;
-                shared->last_memory = t->memory;
-                t->image = shared;
-                // A texture made again over memory another live object still covers (or whose finalized owner was kept
-                // in defer_object / g_grave / g_free_images): compare a content hash of guest pool memory against what
-                // the image uploaded. If the bytes match (e.g. Quick Travel / Pause menu UI textures re-initialized at
-                // the same pool address), reuse the uploaded GpuImage with zero untiling and zero pass breaks; if the
-                // bytes differ (e.g. Shibuya streaming new foliage over a destroyed normal map, Issue #269), mark dirty
-                // so ensure_contents() re-uploads the new texels.
-                static const bool keep = std::getenv("NX_SHARE_KEEP") != nullptr;
-                if (!keep && !shared->rendered) {
-                    const bool unchanged = !t->stride && !shared->texels && t->memory && t->storage_size && shared->uploaded &&
-                                           shared->upload_storage_size == t->storage_size &&
-                                           shared->upload_sample_hash != 0 &&
-                                           shared->upload_sample_hash ==
-                                               tex_sample_hash(reinterpret_cast<const uint8_t*>(t->memory), t->storage_size);
-                    if (!unchanged) t->mark_dirty(0, UINT64_MAX);
-                }
-                return shared.get();
-            }
-            if (it->second.expired()) g_live_images.erase(it);
-        }
-    if ((t->image = reuse_image(*t))) return t->image.get();
+namespace {
+std::shared_ptr<GpuImage> create_gpu_image_for_texture(const Texture& t, uint64_t guest, const StorageKey& key,
+                                                       bool allow_pool) {
     auto img = std::make_shared<GpuImage>();
-    img->format = bc_host_decode(t->format) ? bc_decoded_format(t->format) : vk_format(t->format);  // nvn_bc.cpp
-    img->nvn_format = t->format;
-    img->uw = t->uw;
-    if (t->format == 0x1 && t->pool_swizzle == 0x02010101u) {
+    img->format = bc_host_decode(t.format) ? bc_decoded_format(t.format) : vk_format(t.format);  // nvn_bc.cpp
+    img->nvn_format = t.format;
+    img->uw = t.uw;
+    if (t.format == 0x1 && t.pool_swizzle == 0x02010101u) {
         img->format = VK_FORMAT_R8G8B8A8_UNORM;
         img->alpha_from_r = true;
     }
-    uint32_t aspect = format_aspect(t->format);
+    uint32_t aspect = format_aspect(t.format);
     img->aspect = aspect == 0 ? VK_IMAGE_ASPECT_COLOR_BIT
                   : aspect == 1 ? VK_IMAGE_ASPECT_DEPTH_BIT
                   : aspect == 2 ? VK_IMAGE_ASPECT_STENCIL_BIT
                                 : VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-    bool one_d = vk_1d_images() && (t->target == 0 || t->target == 3);  // else 2D images of height 1 (G8)
-    img->width = std::max(1u, t->width);
-    img->height = (t->target == 0 || t->target == 3) && !one_d ? 1u : std::max(1u, t->height);
-    img->levels = std::max(1u, t->levels);
-    if (hud_1080_texture(*t)) img->hud = true, img->width = uint32_t(hud_up(int32_t(t->width))), img->height = uint32_t(hud_up(720));
-    if (low_3d_texture(*t)) {
+    bool one_d = vk_1d_images() && (t.target == 0 || t.target == 3);  // else 2D images of height 1 (G8)
+    img->width = std::max(1u, t.width);
+    img->height = (t.target == 0 || t.target == 3) && !one_d ? 1u : std::max(1u, t.height);
+    img->levels = std::max(1u, t.levels);
+    if (hud_1080_texture(t)) img->hud = true, img->width = uint32_t(hud_up(int32_t(t.width))), img->height = uint32_t(hud_up(720));
+    if (low_3d_texture(t)) {
         img->low_3d = true;
-        img->width = std::max(1u, uint32_t(low_3d_down(int32_t(t->width))));
-        img->height = std::max(1u, uint32_t(low_3d_down(int32_t(t->height))));
+        img->width = std::max(1u, uint32_t(low_3d_down(int32_t(t.width))));
+        img->height = std::max(1u, uint32_t(low_3d_down(int32_t(t.height))));
     }
     static const bool low_shadows = [] {
         const char* e = std::getenv("NX_MALI_LOW_SHADOWS");
@@ -265,14 +324,14 @@ GpuImage* image_of(uint64_t guest) {
         return false;
 #endif
     }();
-    if (low_shadows && aspect == 1 && t->width == t->height && t->width >= 1024 && (t->target == 1 || t->target == 4)) {
+    if (low_shadows && aspect == 1 && t.width == t.height && t.width >= 1024 && (t.target == 1 || t.target == 4)) {
         img->shadow = true;
-        img->width = std::max(1u, t->width / 2);
-        img->height = std::max(1u, t->height / 2);
+        img->width = std::max(1u, t.width / 2);
+        img->height = std::max(1u, t.height / 2);
     }
-    uint32_t depth = std::max(1u, t->target == 3 && !one_d && t->depth <= 1 ? t->height : t->depth);  // GL-style layers
-    bool is3d = t->target == 2, cube = t->target == 8 || t->target == 9;
-    bool array = t->target == 3 || t->target == 4 || t->target == 6 || t->target == 9;
+    uint32_t depth = std::max(1u, t.target == 3 && !one_d && t.depth <= 1 ? t.height : t.depth);  // GL-style layers
+    bool is3d = t.target == 2, cube = t.target == 8 || t.target == 9;
+    bool array = t.target == 3 || t.target == 4 || t.target == 6 || t.target == 9;
     img->layers = is3d ? 1 : (array || cube) ? depth : 1;
     img->depth = is3d ? depth : 1;
     if (cube && img->layers < 6) img->layers = 6;
@@ -281,13 +340,13 @@ GpuImage* image_of(uint64_t guest) {
     while (largest >>= 1) fit++;
     img->levels = std::min(img->levels, fit);
     img->view_type = is3d             ? VK_IMAGE_VIEW_TYPE_3D
-                     : t->target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
+                     : t.target == 9 ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                      : cube           ? VK_IMAGE_VIEW_TYPE_CUBE
-                     : one_d          ? (t->target == 0 ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+                     : one_d          ? (t.target == 0 ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_1D_ARRAY)
                      : array          ? VK_IMAGE_VIEW_TYPE_2D_ARRAY  // 1D array (G8), 2D array, 2D MS array
                                       : VK_IMAGE_VIEW_TYPE_2D;
     if (img->format == VK_FORMAT_UNDEFINED) {
-        log("nvn/vk: texture %llx has format %#x with no Vulkan equivalent", (unsigned long long)guest, t->format);
+        log("nvn/vk: texture %llx has format %#x with no Vulkan equivalent", (unsigned long long)guest, t.format);
         img->format = VK_FORMAT_R8G8B8A8_UNORM;
         img->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         aspect = 0;
@@ -295,14 +354,10 @@ GpuImage* image_of(uint64_t guest) {
     bool compressed = false;
     {
         uint32_t bw = 1, bh = 1, bytes = 4;
-        format_block(t->format, bw, bh, bytes);
+        format_block(t.format, bw, bh, bytes);
         compressed = bw > 1 || bh > 1;
     }
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-    // 3D textures are rendered one slice at a time (a colour-grading LUT): 2D views of a slice need this flag
-    // (Metal otherwise refuses a 2D view of a 3D texture).
-    // A square 2D array of 6n layers is often a cube the shader samples as samplerCube (reflection probes): made
-    // cube-compatible so that view is not replaced by the dummy (black reflections). Not on Metal, which aborts on it.
 #if defined(__ANDROID__)
     if (!cube && !is3d && array && img->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY && img->width == img->height &&
         img->layers >= 6 && img->layers % 6 == 0 && !std::getenv("NX_NO_CUBE_COMPAT"))
@@ -311,10 +366,6 @@ GpuImage* image_of(uint64_t guest) {
     ci.flags = cube || img->cube_compat ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT
                : is3d                   ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
                                         : 0;
-    // Colour images may be viewed in another format of the same size (an sRGB view of RGBA8, docs/nvn/DEBUG.md #29).
-    // With ubwc_flags (Android): only where a view can differ, and with the list of those formats, as Adreno keeps
-    // its framebuffer compression (UBWC) on an image whose views are listed; MUTABLE_FORMAT alone turns it off
-    // (docs/nvn/android-perf/PHASE4.md G1a). In every run the only reinterpretation was RGBA8 viewed as sRGB.
     VkFormat listed[2] = {};
     VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
     img->mutable_format = aspect == 0 && !img->alpha_from_r;
@@ -330,7 +381,7 @@ GpuImage* image_of(uint64_t guest) {
             list.viewFormatCount = 2, list.pViewFormats = listed;
             ci.pNext = &list;
         } else {
-            img->mutable_format = compressed;  // block formats: no UBWC to keep, views of the sRGB variant as before
+            img->mutable_format = compressed;
         }
     }
     if (img->mutable_format) ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
@@ -346,9 +397,6 @@ GpuImage* image_of(uint64_t guest) {
     {
         VkFormatProperties fp{};
         p_vkGetPhysicalDeviceFormatProperties(vk_physical(), ci.format, &fp);
-        // NX_IMAGE_STORAGE=0: no colour image can be a storage image. STORAGE usage turns Adreno's framebuffer
-        // compression (UBWC) off for the image, and some games never bind one (P5R: "storage image 0" in the pool
-        // peaks; games/p5r/game.cpp makes it its default). A storage view of such an image gets the dummy (logged).
         static const bool no_storage = [] {
             const char* e = std::getenv("NX_IMAGE_STORAGE");
             return e && e[0] == '0';
@@ -356,22 +404,23 @@ GpuImage* image_of(uint64_t guest) {
         img->storage = !no_storage && !compressed && !aspect && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
         if (img->storage) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
-    if (auto pooled = take_free_image(*img)) {
-        pooled->nvn_format = img->nvn_format;
-        pooled->uw = img->uw;
-        pooled->hud = img->hud;
-        pooled->low_3d = img->low_3d;
-        pooled->shadow = img->shadow;
-        constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
-                                                   VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
-        pooled->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
-        pooled->last_memory = t->memory;
-        t->image = pooled;
-        if (t->memory) g_live_images[key] = pooled;
-        return pooled.get();
+    if (allow_pool) {
+        if (auto pooled = take_free_image(*img)) {
+            pooled->nvn_format = img->nvn_format;
+            pooled->uw = img->uw;
+            pooled->hud = img->hud;
+            pooled->low_3d = img->low_3d;
+            pooled->shadow = img->shadow;
+            constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
+                                                       VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
+            pooled->swizzle = {kSwizzle[t.swizzle[0]], kSwizzle[t.swizzle[1]], kSwizzle[t.swizzle[2]], kSwizzle[t.swizzle[3]]};
+            pooled->last_memory = t.memory;
+            if (t.memory) g_live_images[key] = pooled;
+            return pooled;
+        }
     }
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    if (!image_supported(ci, t->format)) return nullptr;
+    if (!image_supported(ci, t.format)) return nullptr;
     if (!check(p_vkCreateImage(vk_device(), &ci, nullptr, &img->image), "vkCreateImage")) return nullptr;
     VkMemoryRequirements req{};
     p_vkGetImageMemoryRequirements(vk_device(), img->image, &req);
@@ -385,7 +434,7 @@ GpuImage* image_of(uint64_t guest) {
     image_vram_account(int64_t(req.size), 1);
     constexpr VkComponentSwizzle kSwizzle[] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_R,
                                                VK_COMPONENT_SWIZZLE_G,    VK_COMPONENT_SWIZZLE_B,   VK_COMPONENT_SWIZZLE_A};
-    img->swizzle = {kSwizzle[t->swizzle[0]], kSwizzle[t->swizzle[1]], kSwizzle[t->swizzle[2]], kSwizzle[t->swizzle[3]]};
+    img->swizzle = {kSwizzle[t.swizzle[0]], kSwizzle[t.swizzle[1]], kSwizzle[t.swizzle[2]], kSwizzle[t.swizzle[3]]};
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img->image;
     vi.viewType = img->view_type;
@@ -397,12 +446,229 @@ GpuImage* image_of(uint64_t guest) {
     static uint64_t created = 0;
     if (g_trace || ++created % 1000 == 0)  // a sample of what keeps being created
         log("nvn/vk: image %llu for texture %llx (memory %llx): %ux%u x%u layers, %u levels, target %u format %#x -> %d",
-            (unsigned long long)created, (unsigned long long)guest, (unsigned long long)t->memory,
-            img->width, img->height, img->layers, img->levels, t->target, t->format, int(img->format));
-    img->last_memory = t->memory;
+            (unsigned long long)created, (unsigned long long)guest, (unsigned long long)t.memory,
+            img->width, img->height, img->layers, img->levels, t.target, t.format, int(img->format));
+    img->last_memory = t.memory;
+    if (t.memory) g_live_images[key] = img;
+    return img;
+}
+}  // namespace
+
+GpuImage* image_of(uint64_t guest) {
+    Texture* t = get<Texture>(guest);
+    if (!t) return nullptr;
+    if (t->image) return t->image.get();
+    const StorageKey key = storage_key_for(*t);
+    const bool drs_tgt = drs_enabled() && low_3d_texture(*t);
+    if (drs_tgt) {
+        const uint32_t tier = g_drs_tier.load(std::memory_order_relaxed);
+        auto git = g_drs_groups.find(key);
+        if (git != g_drs_groups.end() && git->second.tiers[tier] && git->second.tiers[tier]->image &&
+            !git->second.tiers[tier]->evicted) {
+            auto& cached = git->second.tiers[tier];
+            cached->retired = false;
+            cached->last_memory = t->memory;
+            t->image = cached;
+            if (t->memory) g_live_images[key] = cached;
+            return cached.get();
+        }
+    }
+    static const bool share = std::getenv("NX_NO_IMAGE_SHARE") == nullptr;  // bisecting
+    // An R8 image widened for alpha-from-red keeps its own.
+    static const bool old_rule = std::getenv("NX_SHARE_NO_POOL_SWIZZLE") != nullptr;  // bisecting
+    bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
+    if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
+        if (auto it = g_live_images.find(key); it != g_live_images.end()) {
+            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r && !shared->evicted &&
+                                                 (shared->last_memory == 0 || shared->last_memory == t->memory) &&
+                                                 !(shared->retired && (shared->rendered || shared->texels))) {
+                if (shared->in_free_pool) claim_free_image(shared);
+                static uint64_t shares = 0;
+                if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
+                shared->retired = false;
+                shared->last_memory = t->memory;
+                t->image = shared;
+                if (drs_tgt && shared->low_3d) {
+                    const uint32_t tier = g_drs_tier.load(std::memory_order_relaxed);
+                    auto& grp = g_drs_groups[key];
+                    if (!grp.tiers[tier]) grp.tiers[tier] = shared;
+                    grp.active_tier = tier;
+                }
+                static const bool keep = std::getenv("NX_SHARE_KEEP") != nullptr;
+                if (!keep && !shared->rendered) {
+                    const bool unchanged = !t->stride && !shared->texels && t->memory && t->storage_size && shared->uploaded &&
+                                           shared->upload_storage_size == t->storage_size &&
+                                           shared->upload_sample_hash != 0 &&
+                                           shared->upload_sample_hash ==
+                                               tex_sample_hash(reinterpret_cast<const uint8_t*>(t->memory), t->storage_size);
+                    if (!unchanged) t->mark_dirty(0, UINT64_MAX);
+                }
+                return shared.get();
+            }
+            if (it->second.expired()) g_live_images.erase(it);
+        }
+    if (!drs_tgt) {
+        if ((t->image = reuse_image(*t))) return t->image.get();
+    }
+    auto img = create_gpu_image_for_texture(*t, guest, key, /*allow_pool=*/true);
+    if (!img) return nullptr;
     t->image = img;
-    if (t->memory) g_live_images[key] = img;
+    if (drs_tgt && img->low_3d) {
+        const uint32_t tier = g_drs_tier.load(std::memory_order_relaxed);
+        auto& grp = g_drs_groups[key];
+        grp.tiers[tier] = img;
+        grp.active_tier = tier;
+    }
     return img.get();
+}
+
+void drs_step_frame() {
+    if (!drs_enabled()) return;
+    static uint64_t frames = 0;
+    frames++;
+    // Periodically retire DRS tier caches whose owning Texture objects were all finalized.
+    if (frames % 120 == 0 && !g_drs_groups.empty()) {
+        for (auto it = g_drs_groups.begin(); it != g_drs_groups.end();) {
+            bool any_live_owner = false;
+            for (uint32_t k = 0; k < kDrsTiers; k++) {
+                if (it->second.tiers[k] && it->second.tiers[k].use_count() > 1) {
+                    any_live_owner = true;
+                    break;
+                }
+            }
+            if (!any_live_owner) {
+                for (uint32_t k = 0; k < kDrsTiers; k++) {
+                    if (it->second.tiers[k]) {
+                        it->second.tiers[k]->retired = true;
+                        retire_evicted_image(std::move(it->second.tiers[k]));
+                    }
+                }
+                it = g_drs_groups.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    const int64_t gpu_ns = gpu_busy_last_frame_ns();
+    if (gpu_ns <= 0) return;
+    const double gpu_ms = double(gpu_ns) / 1e6;
+    if (gpu_ms > 120.0) return;  // ignore trace/loading stall outliers
+
+    static double ema_ms = 0.0;
+    static uint32_t over_streak = 0;
+    static uint32_t under_streak = 0;
+    static uint32_t cooldown = 30;  // wait 1s after boot before scaling
+    ema_ms = (ema_ms <= 0.0) ? gpu_ms : (ema_ms * 0.80 + gpu_ms * 0.20);
+    if (cooldown > 0) {
+        cooldown--;
+        return;
+    }
+
+    const bool cap60 = low_3d_cfg().target_fps >= 60;
+    const double step_down_ms = cap60 ? 15.8 : 32.8;
+    const double step_up_ms = cap60 ? 12.2 : 27.5;
+    const uint32_t old_tier = g_drs_tier.load(std::memory_order_relaxed);
+    uint32_t new_tier = old_tier;
+
+    if (gpu_ms > step_down_ms + 1.5 || ema_ms > step_down_ms) {
+        over_streak++;
+        under_streak = 0;
+        if (old_tier + 1 < kDrsTiers && (ema_ms > step_down_ms + 1.0 ? over_streak >= 10 : over_streak >= 20)) {
+            new_tier = old_tier + 1;
+            over_streak = 0;
+            cooldown = 30;
+        }
+    } else if (ema_ms < step_up_ms && gpu_ms < step_up_ms + 1.5) {
+        under_streak++;
+        over_streak = 0;
+        if (old_tier > 0 && under_streak >= 60) {
+            new_tier = old_tier - 1;
+            under_streak = 0;
+            cooldown = 45;
+        }
+    } else {
+        over_streak = 0;
+        under_streak = 0;
+    }
+    if (new_tier == old_tier) return;
+
+    // Phase 1: snapshot live 3D render-target textures under shared_lock.
+    struct DrsOwner {
+        uint64_t guest = 0;
+        StorageKey key{};
+        std::unique_ptr<Texture> proto;
+        std::shared_ptr<GpuImage> cur;
+    };
+    std::vector<DrsOwner> owners;
+    owners.reserve(32);
+    {
+        std::shared_lock lk(objects_lock());
+        for (auto& [guest, up] : objects()) {
+            Texture* t = dynamic_cast<Texture*>(up.get());
+            if (!t || !t->image || !t->image->low_3d || t->stride) continue;
+            if (t->image->uploaded && !t->image->rendered) continue;  // never swap CPU-uploaded textures
+            DrsOwner ow{};
+            ow.guest = guest;
+            ow.key = storage_key_for(*t);
+            ow.proto = std::make_unique<Texture>();
+            ow.proto->target = t->target;
+            ow.proto->format = t->format;
+            ow.proto->flags = t->flags;
+            ow.proto->levels = t->levels;
+            ow.proto->samples = t->samples;
+            ow.proto->width = t->width;
+            ow.proto->height = t->height;
+            ow.proto->depth = t->depth;
+            ow.proto->stride = t->stride;
+            ow.proto->memory = t->memory;
+            ow.proto->uw = t->uw;
+            ow.proto->pool_swizzle.store(t->pool_swizzle.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            std::memcpy(ow.proto->swizzle, t->swizzle, sizeof(ow.proto->swizzle));
+            ow.cur = t->image;
+            owners.push_back(std::move(ow));
+        }
+    }
+
+    // Update active tier & scale fractions BEFORE creating any missing tier VkImages.
+    g_drs_tier.store(new_tier, std::memory_order_release);
+    g_low_3d_num.store(kDrsScaleTiers[new_tier].num, std::memory_order_release);
+    g_low_3d_den.store(kDrsScaleTiers[new_tier].den, std::memory_order_release);
+
+    // Phase 2: lazily create missing tier VkImages outside objects_lock().
+    for (const DrsOwner& ow : owners) {
+        auto& grp = g_drs_groups[ow.key];
+        if (!grp.tiers[old_tier] && ow.cur) grp.tiers[old_tier] = ow.cur;
+        if (!grp.tiers[new_tier] || !grp.tiers[new_tier]->image || grp.tiers[new_tier]->evicted) {
+            auto created = create_gpu_image_for_texture(*ow.proto, ow.guest, ow.key, /*allow_pool=*/false);
+            if (created) {
+                created->rendered = ow.cur ? ow.cur->rendered : true;
+                grp.tiers[new_tier] = std::move(created);
+            }
+        }
+        grp.active_tier = new_tier;
+    }
+
+    // Phase 3: atomically swap t->image across all live owners under unique_lock.
+    uint32_t swapped = 0;
+    {
+        std::unique_lock lk(objects_lock());
+        for (const DrsOwner& ow : owners) {
+            auto git = g_drs_groups.find(ow.key);
+            if (git == g_drs_groups.end() || !git->second.tiers[new_tier]) continue;
+            auto o = objects().find(ow.guest);
+            auto* t = o == objects().end() ? nullptr : dynamic_cast<Texture*>(o->second.get());
+            if (!t || !t->image || !t->image->low_3d) continue;
+            t->image = git->second.tiers[new_tier];
+            t->image->retired = false;
+            if (t->memory) g_live_images[ow.key] = git->second.tiers[new_tier];
+            swapped++;
+        }
+    }
+    replay::g_targets_version++;
+    replay::g_tex_state_version++;
+    log("nvn: drs: tier %u -> %u (%u%% 3D, gpu_ema=%.2f ms, last=%.2f ms, targets=%u)",
+        old_tier, new_tier, kDrsScaleTiers[new_tier].pct, ema_ms, gpu_ms, swapped);
 }
 
 void transition(VkCommandBuffer cb, GpuImage& img, VkImageLayout to) {

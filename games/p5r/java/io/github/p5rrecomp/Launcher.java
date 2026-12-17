@@ -675,6 +675,13 @@ public class Launcher extends Activity {
                 new String[] {"360p", "480p", "540p", "720p", "1080p"},
                 new String[] {"360P", "480P", "540P", "720P", "1080P"},
                 new String[] {"360P", "480P", "540P", "720P", "1080P"}, 3, false));
+        options.add(new Option(TAB_DISPLAY, "NX_DRS",
+                "Resolución dinámica 3D", "Dynamic Resolution (3D)",
+                "Escala solo el 3D (75%-100%) bajo carga para 30 FPS estables (UI nítida)",
+                "Adapts 3D scale (75%-100%) under heavy GPU load for steady FPS (UI stays crisp)",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_HUD_1080",
                 "Resolución de interfaz", "Interface Resolution",
                 "720p es más rápido; 1080p hace el texto más fino",
@@ -2364,6 +2371,8 @@ public class Launcher extends Activity {
     }
 
     private void syncOptionViews() {
+        Option resCheckOpt = findOption("RESOLUTION");
+        boolean res720 = resCheckOpt == null || "720p".equals(resCheckOpt.values[resCheckOpt.pick]);
         Option shadows = findOption("NX_SHADOWS");
         boolean shadowsOn = shadows != null && "1".equals(shadows.values[shadows.pick]);
         Option uw = findOption("NX_ULTRAWIDE");
@@ -2384,7 +2393,8 @@ public class Launcher extends Activity {
             if (o.modalBtn != null) o.modalBtn.setText(label(o) + " ▾");
 
             boolean enabled = true;
-            if ("NX_MALI_LOW_SHADOWS".equals(o.key)) enabled = shadowsOn;
+            if ("NX_DRS".equals(o.key)) enabled = res720;
+            else if ("NX_MALI_LOW_SHADOWS".equals(o.key)) enabled = shadowsOn;
             else if ("SHARPEN_STRENGTH".equals(o.key)) enabled = sharpenOn;
             else if ("NX_FPS_POS".equals(o.key)
                     || "NX_FPS_SIZE".equals(o.key)

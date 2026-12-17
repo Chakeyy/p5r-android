@@ -57,6 +57,8 @@ struct GpuImage {
 // NX_LOW_3D (nvn_image.cpp): 3D scene render targets (960x540) are created at 720x405 (0.75x, 480p) or 640x360 (0.667x, 360p)
 // to dramatically cut GPU fillrate on low-end GPUs, while HUD/menus and swapchain stay at crisp 720p/1080p.
 bool low_3d_on();
+bool drs_enabled();
+void drs_step_frame();
 int32_t low_3d_num();
 int32_t low_3d_den();
 inline int32_t low_3d_down(int64_t v) {
@@ -435,6 +437,7 @@ bool pass_attaches(const GpuImage* img);
 bool pass_open_for_hint(const Targets& t);
 void pass_set_ds_store_hint(bool reads_depth, bool writes_depth, bool uses_stencil, bool writes_stencil = true);
 void pass_clear_ds_store_hint();
+bool dead_copy_target_skippable(uint64_t guest);
 VkExtent2D pass_extent();
 void pass_begin(VkCommandBuffer cb, const Targets& t);
 void pass_mark_written(uint32_t bits);

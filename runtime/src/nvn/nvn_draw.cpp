@@ -150,6 +150,7 @@ struct Bound {
     bool last_indexed = false;
     bool last_tex_empty = false;
     bool last_ui_draw = false;
+    bool last_keep_alpha_depthless = false;
     bool last_uw_wide = false;
     bool last_hud_target = false;
     bool last_shadow_target = false;
@@ -1191,12 +1192,18 @@ static MruEntry s_mru_cache[kMruSize]{};
 static uint8_t s_mru_order[kMruSize] = {0, 1, 2, 3, 4, 5, 6, 7};
 static size_t s_mru_count = 0;
 
-bool live_ui_draw(const Targets& t) {
-    if (t.color_count && t.colors[0] == s_cached_target_c0) {
-        return s_cached_c0_is_1280_bgra8 && t.depth && g_state.depth.depth_test;
-    }
+inline bool is_1280_bgra8_target(const Targets& t) {
+    if (t.color_count && t.colors[0] == s_cached_target_c0) return s_cached_c0_is_1280_bgra8;
     const Texture* t0 = t.color_count && t.colors[0] ? get<Texture>(t.colors[0]) : nullptr;
-    return t0 && t0->width >= 1280 && t0->format == 0x25 && t.depth && g_state.depth.depth_test;
+    return t0 && t0->width >= 1280 && t0->format == 0x25;
+}
+
+bool live_ui_draw(const Targets& t) {
+    return is_1280_bgra8_target(t) && t.depth && g_state.depth.depth_test;
+}
+
+inline bool keep_hud_alpha_depthless_untex(const Targets& t, bool tex_empty) {
+    return s_keep_hud_alpha && tex_empty && !t.depth && !g_state.depth.depth_test && is_1280_bgra8_target(t);
 }
 
 inline bool effective_primitive_restart(uint32_t mode, bool indexed) {
@@ -1211,9 +1218,10 @@ inline void effective_draw_state_overrides(const Targets& t, bool tex_empty, Ble
     for (uint32_t k = 0; k < 8; k++) out_mask.mask[k] &= 0xF;
     out_depth = g_state.depth;
     const bool ui = live_ui_draw(t);
+    const bool depthless_untex = keep_hud_alpha_depthless_untex(t, tex_empty);
     if (ui && out_depth.depth_func == 3 && !out_depth.depth_write) out_depth.depth_func = 0x83;
-    if (s_keep_hud_alpha && g_state.color.blend_enable[0] && (out_mask.mask[0] & 0xF) == 0xF && ui &&
-        (s_keep_hud_alpha == 2 || !tex_empty)) {
+    if (s_keep_hud_alpha && g_state.color.blend_enable[0] && (out_mask.mask[0] & 0xF) == 0xF &&
+        ((ui && (s_keep_hud_alpha == 2 || !tex_empty)) || depthless_untex)) {
         const BlendTarget& b = out_blend[0];
         if (b.src_rgb == 5 && b.dst_rgb == 6 && b.src_a == 5 && b.dst_a == 6 && b.eq_rgb <= 1 && b.eq_a <= 1)
             out_mask.mask[0] &= 7;
@@ -1237,11 +1245,13 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     const DynamicStateCaps& dc = vk_dynamic_caps();
     const uint32_t cnt = std::min<uint32_t>(t.color_count, 8);
     const bool ui_draw = live_ui_draw(t);
+    const bool keep_alpha_depthless = keep_hud_alpha_depthless_untex(t, tex_empty);
     bool all = !b.has_dynamic;
     if (!all && !live_flags() && !s_exp3d &&
         b.dynamic_version == replay::g_dynamic_state_version &&
         b.last_mode == mode && b.last_indexed == indexed && b.last_tex_empty == tex_empty &&
         b.last_ui_draw == ui_draw &&
+        b.last_keep_alpha_depthless == keep_alpha_depthless &&
         b.last_depth_format == s_cached_depth_format && b.last_color_count == cnt &&
         b.last_ufloat_colors == s_cached_ufloat_colors &&
         same_bytes(b.viewport, vp) && same_bytes(b.scissor, sc)) {
@@ -1253,6 +1263,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     b.last_indexed = indexed;
     b.last_tex_empty = tex_empty;
     b.last_ui_draw = ui_draw;
+    b.last_keep_alpha_depthless = keep_alpha_depthless;
     b.last_uw_wide = g_uw_wide;
     b.last_hud_target = g_hud_target;
     b.last_shadow_target = g_shadow_target;
@@ -1734,58 +1745,41 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             }
         }
     }
-    // NX_SKIP_DEAD_1080_PASS: skip unsampled offscreen 1920x1080 a9abaff78b92b1b4 rescale copy draws
-    // (saves ~0.60-0.65 ms GPU + 8.3 MB/f writeback on Mali-G57). Auto-recovers immediately if any pass
-    // or CopyTextureToTexture consumes the target; NX_SKIP_DEAD_1080_PASS=0 disables.
-    static const bool skip_dead_1080 = [] {
-        if (const char* e = std::getenv("NX_SKIP_DEAD_1080_PASS")) return e[0] != '0';
-#if defined(__ANDROID__)
-        return is_mali() && !is_mali_legacy_driver();
-#else
-        return false;
-#endif
-    }();
-    if (skip_dead_1080 && fs && fs->is_copy_fs && t.color_count >= 1 && !t.depth && t.colors[0] &&
-        g_frame.load(std::memory_order_relaxed) >= 12) {
+    // NX_SKIP_DEAD_COPY_PASS (or legacy NX_SKIP_DEAD_1080_PASS): skip unsampled offscreen 1920x1080 or 640x360
+    // a9abaff78b92b1b4 rescale copy draws (eliminates dead passes + prevents breaking the 1280x720 upscale->HUD pass
+    // on Mali-G57). Auto-recovers immediately if any draw or CopyTextureToTexture consumes the target.
+    if (fs && fs->is_copy_fs && t.color_count >= 1 && !t.depth && t.colors[0] &&
+        dead_copy_target_skippable(t.colors[0])) {
         const Texture* c0tx = get<Texture>(t.colors[0]);
         GpuImage* c0img = c0tx ? c0tx->image.get() : nullptr;
-        if (c0img && !c0img->is_window_target && !c0img->hud && !c0tx->stride && c0img->rendered &&
-            c0img->width == 1920 && c0img->height == 1080) {
-            const uint64_t now_ns = submit_start_ns();
-            const uint64_t last_ns = c0tx->last_sampled.load(std::memory_order_relaxed);
-            bool all_unsampled = (!last_ns || (now_ns > last_ns && now_ns - last_ns > 2'000'000'000ull));
-            for (uint32_t k = 1; all_unsampled && k < t.color_count && k < 8; k++) {
-                if (!t.colors[k]) continue;
-                const Texture* etx = get<Texture>(t.colors[k]);
-                GpuImage* eimg = etx ? etx->image.get() : nullptr;
-                if (!etx || etx->stride || (eimg && eimg->is_window_target)) {
-                    all_unsampled = false;
-                    break;
-                }
-                const uint64_t elns = etx->last_sampled.load(std::memory_order_relaxed);
-                if (elns && !(now_ns > elns && now_ns - elns > 2'000'000'000ull)) {
-                    all_unsampled = false;
-                    break;
+        const uint64_t now_ns = submit_start_ns();
+        bool all_unsampled = (c0img != nullptr);
+        for (uint32_t k = 1; all_unsampled && k < t.color_count && k < 8; k++) {
+            if (!t.colors[k]) continue;
+            const Texture* etx = get<Texture>(t.colors[k]);
+            GpuImage* eimg = etx ? etx->image.get() : nullptr;
+            if (!etx || etx->stride || (eimg && eimg->is_window_target)) {
+                all_unsampled = false;
+                break;
+            }
+            const uint64_t elns = etx->last_sampled.load(std::memory_order_relaxed);
+            if (elns && !(now_ns > elns && now_ns - elns > 2'000'000'000ull)) {
+                all_unsampled = false;
+                break;
+            }
+        }
+        static uint64_t s_dead_copy_skipped = 0;
+        if (all_unsampled) {
+            clears_discard_color_image(c0img);
+            for (uint32_t k = 1; k < t.color_count && k < 8; k++) {
+                if (t.colors[k]) {
+                    if (GpuImage* eimg = image_of(t.colors[k])) clears_discard_color_image(eimg);
                 }
             }
-            static uint64_t s_dead_1080_skipped = 0;
-            static bool s_dead_1080_recovered_logged = false;
-            if (all_unsampled) {
-                clears_discard_color_image(c0img);
-                for (uint32_t k = 1; k < t.color_count && k < 8; k++) {
-                    if (t.colors[k]) {
-                        if (GpuImage* eimg = image_of(t.colors[k])) clears_discard_color_image(eimg);
-                    }
-                }
-                if (s_dead_1080_skipped++ < 4)
-                    log("nvn: skipped unsampled 1920x1080 copy draw (c0=%llx fs=%s; NX_SKIP_DEAD_1080_PASS=0 to disable)",
-                        (unsigned long long)t.colors[0], fs->hash.c_str());
-                return skip_draw();
-            } else if (s_dead_1080_skipped > 0 && !s_dead_1080_recovered_logged) {
-                s_dead_1080_recovered_logged = true;
-                log("nvn: 1920x1080 copy draw auto-recovered (c0=%llx sampled again after %llu skips)",
-                    (unsigned long long)t.colors[0], (unsigned long long)s_dead_1080_skipped);
-            }
+            if (s_dead_copy_skipped++ < 6)
+                log("nvn: skipped unsampled %ux%u copy draw (c0=%llx fs=%s; NX_SKIP_DEAD_COPY_PASS=0 to disable)",
+                    c0img->width, c0img->height, (unsigned long long)t.colors[0], fs->hash.c_str());
+            return skip_draw();
         }
     }
     // NX_VS_ONLY_SHADOW: omit fragment shader on opaque depth-only passes (shadow maps when NX_SHADOWS=1)
@@ -2140,6 +2134,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         bool indexed = false;
         bool textures_empty = false;
         bool ui_draw = false;
+        bool keep_alpha_depthless = false;
         bool uw_scaled = false;
         bool uw_frag_wide = false;
     };
@@ -2210,6 +2205,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
 
     const bool tex_empty = g_textures.active_bindings().empty();
     const bool ui_draw = live_ui_draw(tt);
+    const bool keep_alpha_depthless = keep_hud_alpha_depthless_untex(tt, tex_empty);
     if (uw_on() && s_uw_cam_patch && !g_uw_wide && s_cached_c0_is_bgra8_rt) {
         uw_ui_vertex_shader(vs);
     }
@@ -2296,6 +2292,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 e.layout == layout.layout &&
                 e.textures_empty == tex_empty &&
                 e.ui_draw == ui_draw &&
+                e.keep_alpha_depthless == keep_alpha_depthless &&
                 e.uw_scaled == uw_scaled &&
                 e.uw_frag_wide == uw_frag_wide) {
                 pipeline = e.pipeline;
@@ -2392,7 +2389,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 // multi-quad HUD widgets (e.g. P5R date/weather calendar, walking-people transition) never flicker
                 // on first appearance; 3D world, characters, and depth-tested VFX stay async.
                 if (!s_async_allow_ui) {
-                    if (!g_state.depth.depth_test && !g_state.depth.depth_write) return false;
+                    if (!g_state.depth.depth_test) return false;
                     if (ui_draw) return false;
                 }
                 if (tt.views.level[0] > 0) return false;
@@ -2423,7 +2420,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             PipeMru* ways = s_pipe_mru[pf_bucket];
             for (int j = kPipeFastWays - 1; j > 0; j--) ways[j] = ways[j - 1];
             ways[0] = {vs, fs, s_cached_formats_hash, s_cached_pipe_hash_lo, s_cached_pipe_hash_hi,
-                       layout.layout, pipeline, eff_mode, indexed, tex_empty, ui_draw, uw_scaled, uw_frag_wide};
+                       layout.layout, pipeline, eff_mode, indexed, tex_empty, ui_draw, keep_alpha_depthless,
+                       uw_scaled, uw_frag_wide};
         }
     }
     const uint64_t t_after_pipe = draw_fast_ticks();
@@ -2454,6 +2452,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_bound.dynamic_version == replay::g_dynamic_state_version &&
         g_bound.last_mode == mode && g_bound.last_indexed == indexed &&
         g_bound.last_tex_empty == tex_empty && g_bound.last_ui_draw == ui_draw &&
+        g_bound.last_keep_alpha_depthless == keep_alpha_depthless &&
         g_bound.last_depth_format == s_cached_depth_format &&
         g_bound.last_color_count == std::min<uint32_t>(tt.color_count, 8) &&
         g_bound.last_ufloat_colors == s_cached_ufloat_colors &&
@@ -2902,6 +2901,27 @@ void pass_set_ds_store_hint(bool reads_depth, bool writes_depth, bool uses_stenc
     g_pass_hint_writes_stencil = writes_stencil;
 }
 void pass_clear_ds_store_hint() { g_pass_hint_valid = false; }
+bool dead_copy_target_skippable(uint64_t guest) {
+    static const bool enabled = [] {
+        if (const char* e = std::getenv("NX_SKIP_DEAD_COPY_PASS")) return e[0] != '0';
+        if (const char* e = std::getenv("NX_SKIP_DEAD_1080_PASS")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return is_mali() && !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    if (!enabled || !guest || g_frame.load(std::memory_order_relaxed) < 12) return false;
+    const Texture* tx = get<Texture>(guest);
+    GpuImage* img = tx ? tx->image.get() : nullptr;
+    if (!img || img->is_window_target || img->hud || tx->stride || !img->rendered) return false;
+    const bool match_size = (img->width == 1920 && img->height == 1080) ||
+                            (img->width == 640 && img->height == 360);
+    if (!match_size) return false;
+    const uint64_t now_ns = submit_start_ns();
+    const uint64_t last_ns = tx->last_sampled.load(std::memory_order_relaxed);
+    return !last_ns || (now_ns > last_ns && now_ns - last_ns > 2'000'000'000ull);
+}
 VkExtent2D pass_extent() { return g_pass_extent; }
 void pass_begin(VkCommandBuffer cb, const Targets& t) {
     s_pass_targets_ver = 0;

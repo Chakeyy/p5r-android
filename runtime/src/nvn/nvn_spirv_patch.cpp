@@ -7,11 +7,13 @@
 // patch_int_inputs() rewrites a module so the chosen locations are declared as ivec4/uvec4 and every load is bitcast
 // back to the float the rest of the code expects: the Maxwell semantics exactly.
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1478,35 +1480,173 @@ std::vector<uint32_t> patched_spirv(const ShaderInfo* s, const uint8_t* kinds, u
         return false;
 #endif
     }();
+    // Sorted taint-audited P5R Mali FP16 allowlists (O(log N) binary_search; excludes FXAA dfe4e3fd/ddd65478,
+    // R32F depth/exposure shaders, packed-bitfield shaders, and self-feedback refraction d3e70fa8).
+    static constexpr std::array<std::string_view, 351> kP5rSafeFp16 = {{
+        "00ba6c7084435602", "00ba830730de9117", "00c9a5a4195e160d", "00d1b7c9ef0bfb84",
+        "00fd0132d75adade", "01758c50a483ce84", "022838b6688d8103", "04453da023d6fb27",
+        "04a441212fb72d4e", "04d5bb9f0f4ec028", "050b9d6a8c441d15", "059c61559cb38acb",
+        "05bac27356876b8d", "0630932166c25524", "0654de01c6f23531", "06e3d6a819521af6",
+        "080e7d1291eba530", "085247e53270c367", "087c7e18d2827d06", "089da3846f6a3b46",
+        "0953762e8f531c5a", "09cf196fd4954709", "0c3474542ace1cd7", "0e1e3ef3ecb4a3e0",
+        "0e4f23115a0d2f8f", "0fc26f227b405909", "10c77cc52e6d1e62", "121a04677f550add",
+        "13266c0fd292461e", "142eb2880f0a6d03", "143bf181bc9ada47", "15c9aee92bf03669",
+        "1622b8c9747b1cd8", "173987c46fcdf1f4", "17568721261622f9", "17b0f13bc4d11dc7",
+        "196c55bb151d0d4d", "1998ab4c1217029f", "1a7a5c3e3f228220", "1b955fda1f655b7c",
+        "1bb2d6743f63b705", "1bbc406f0ac06a9f", "1c62eea589d94325", "1d635f774adc23bb",
+        "1e0455ccc9923f2e", "20ad01e01c546e78", "217081275c4ccef1", "21948fb86ee51c72",
+        "2205365d04479a65", "23de482b86f7567d", "247f32f994461a45", "24961ad83cbcf45e",
+        "2542ca905bf8be67", "25662835aff9dab3", "26ba9fe8131fe68d", "2732582df660eeed",
+        "27451aa43c66d6f0", "292221e7fcea8c48", "29bb7e521967a3fa", "2a5d831400f68bab",
+        "2a8bd64a393886a6", "2bff54aa2245da47", "2cdc81f9ac23155f", "2d57cf7c26159eda",
+        "2d97d74f9d99727f", "2dc4bae260e95207", "2fa6a81ce37ca802", "304d4348b6a0d452",
+        "31da0c7722a991cb", "31f1e7bb580fe831", "325b4442578fd1d6", "32e7cbfcc5c4bec1",
+        "32ed7d88c70e522a", "3431e2c1b4dd3a4f", "343e791d00d94c05", "34779330134e358d",
+        "351ae53191f8d8c4", "36453b7900617a32", "36a7ca45557070c5", "36aa7e1dc5bfbab1",
+        "379da9a75a76687b", "39adb41146dce477", "39faa94c61158cb2", "3b26f0b0be648560",
+        "3d003b2a689dca0f", "3e420eb09a817f50", "3ffece148d442ffc", "405b19fe101d8afa",
+        "40869c9ceff9e22a", "40d4218aa161131d", "419e182aeddd72f9", "41e742977ddb9dd9",
+        "41e9dde2cf7806ec", "42b7df6c294d56f7", "4311f88b76dc8265", "460c92c68f49441a",
+        "472ac08c8009fc13", "47a4f1a3f2fa9083", "47b893e68afeaf40", "4a391296f58925a6",
+        "4c71cb02c24838f3", "4cfeff10f4f6522f", "5001e4fbe2cfad6b", "501330a43627acfc",
+        "505c10d336fb30a8", "50f9e703e1208c25", "516830bf09f02443", "52f603e5540a6c3f",
+        "53cb6235ce27af51", "549255bdc3d78362", "566b2d86b1bf796f", "56cd706f746f77b3",
+        "57ebc0498b042cb4", "587cd6e45a0e29db", "5ae489fb64bbf8d8", "5b94dab5741d30a2",
+        "5c5cb4e89e72b58c", "5d1a13754d451b3c", "5dd9cac507577bec", "6004e7f35030c986",
+        "608c8d3818e4b8ea", "60d9b4ceeb72761b", "6103f5f6cb2c2247", "6177e5f3a8512b5d",
+        "61a27fed465427bf", "61cca918a81ab5e3", "628b26fb77a26fef", "628cbd0c7191fcef",
+        "6290c7e12739d8af", "63cca46452f28d00", "655b99c74508b4ba", "6645e48d51e206cc",
+        "67081171c984a1c5", "67574a4d21ee3e8e", "686b521d2ff8aa4b", "68d69b57ce932bb6",
+        "691869417eef85c4", "692cc4e242b0e97c", "69c320a69b77ff68", "6a3bd13a0f263d08",
+        "6c095dd65e6506de", "6d08c5004744e0e8", "6d2294d7ba03d188", "6d605e4c1c80471a",
+        "6dce0409a428c3b7", "6ee818ce86114cab", "701ec115e60faabf", "705c7a0e492573e3",
+        "7162039867010b63", "725e26637951156b", "74447f45cf9fbf60", "75097a472812eccf",
+        "752f1897e5527f42", "7567fd47c37f5064", "76c965a6e35fedfa", "770615bc8f49dbd7",
+        "7864e5cda31dcf6c", "78c72d9a9914f730", "79373fadf02a579b", "7d047c3e49d593fc",
+        "7d050027522dd421", "7fb0d53cbde2ee52", "81bc864e852429ac", "821195991d61e5f9",
+        "821285f6a3cea5dd", "82507916b67e86ac", "83000df0e472722a", "83c251ae6fe9e535",
+        "8539ac120183b7d8", "85d5c94fe37dd985", "867c8d319739f36c", "86a1988ae55e53b7",
+        "86b59d12b5721ce4", "87e250374b769dd8", "87f4b5b53fd31b6e", "8870fbde1343b44f",
+        "895aa990a561bb6e", "8a330653feaa44b8", "8b33eac2b0db91df", "8c2d59bc4cbf4845",
+        "8d07f0b80ccf45d6", "8d9884885627d3ba", "8e7e2d2751abce1d", "8f8b22123c9f7207",
+        "8fb910bfbf6dfad3", "9016d81d14270515", "91dda12c495cbb26", "928fffee0737924f",
+        "94328034e2225cea", "94980f376d0046b1", "969a412cc29ff34d", "96bc2890e9d4d2f8",
+        "974f73171cf05d85", "98013984b3dd6065", "9874f20f803c0b6e", "991d12b54d446865",
+        "996e7e63c639381c", "9a02e3dddc16cab0", "9a60dc641b60bcff", "9b4c52ee50fd65dc",
+        "9b68879cd3c6a6e5", "9b86b3a2816a7382", "9c4bf41fa0c72a2c", "9cacc5b93df36263",
+        "9d439d88f8fd316b", "9dcec6a730abc440", "9ea06884158f3e9b", "9ee314600d1833b4",
+        "9f22cdf7bb2c920d", "9fde23aaab5b23bd", "a01dc0e5bbd14326", "a210a002b55595ae",
+        "a23291e2c7e9223c", "a3b5e6c8130a737e", "a428e9a2232c876b", "a5d82f4b47085b04",
+        "a6a55591d2509060", "a7f38a9a4614c45e", "a80038319b081e11", "a8caf4e786ee5407",
+        "a9abaff78b92b1b4", "aa0946831240013c", "ab72fc5f8d7354cd", "abc87c3c392772bb",
+        "ad2d19b6b4ad8afd", "ad4493b480cdc529", "ae9b7c02ba0d5fb5", "af20939b0825b206",
+        "af48a047345f2fc8", "afc18d0a8dc16f60", "b05514fe1afc46ea", "b14de09a7f9cc99e",
+        "b163caabcb289553", "b18497e7f61c9ea9", "b184d9b503b84e89", "b1c84dc8e2634975",
+        "b1fb6f6a80e346eb", "b315a24bcebcab17", "b3641b62f6de309f", "b38324d22f60c7de",
+        "b3be95e957917659", "b48d4b8ec7ebd320", "b4fd6e7eea224c27", "b51acc4f5b731388",
+        "b670f51317832410", "b82193e4d7196f5f", "b97abfd993600083", "bb5a6a21d9ecf3be",
+        "bbc67fa46155adf0", "bbdc3064c549893c", "bc72dbe180ce69f0", "bc931cb8f4f3350b",
+        "bcbfbca47ee578ea", "bd4ca2a1718527e8", "bd648ac1087935ff", "be454f4f1fb1a307",
+        "c0840307c80f7036", "c0977c8b6cd7e768", "c177ede25115e7fd", "c1c1f1999438c5f5",
+        "c1d2e0ea90e11932", "c2bbfb8dac5d5773", "c35534f8ee029e27", "c35aa717006cb95b",
+        "c3837400f711b385", "c436b6fddb085a29", "c4b48ca44071644b", "c4cbc9e107d58c8b",
+        "c5a7d72c0c3493de", "c5cf443f8ee85e6e", "c6683d82c609a3ed", "c736d6eae4faaeae",
+        "c8ce86f6d0967d85", "c96c2e142caea2cc", "c9daa3379bee8450", "cb0845012b7a13b8",
+        "cb5128e0d96035ee", "cba2d945f72753ad", "ccbc60bbcd78ec1d", "cd790d544aed7815",
+        "cdf46bfeca5b418b", "ce92ef4be58f6b8f", "cef8c17ab77a0c01", "d18ab515df9a0941",
+        "d1ba8eeb7c82c69e", "d32830af799692d2", "d38aad6faa5c1a90", "d3aab0d9f3902e28",
+        "d3b710c5179c2064", "d40280a103c6bfdf", "d5647d9d864472d7", "d586c22f9c5bc8cd",
+        "d59800304aea4d1a", "d5fad600d6211e36", "d5fc020c11402c0a", "d685db5c2f0a6a8b",
+        "d6a9804eb7ba457b", "d72d34e3024641c3", "d91c3e65a0abf0e7", "da45dbb91bb41810",
+        "dc3df068bed4804f", "dc57540a57c71626", "dca5370899684042", "dcb394989a7cadcd",
+        "df28dc18af0149f9", "dfdda918f0554580", "e064768d0d334061", "e211cb47441bbda0",
+        "e24e3cba2b20ec74", "e262d3d1464b8a6f", "e2e62c7e4c49a537", "e3dfaca3648ce569",
+        "e550bf35bf6f5623", "e6d116b9849156e5", "e74b57829c62757b", "e9239158aa25fc6e",
+        "e98a902e639ee6bf", "e9957139692172df", "e9961a6331f5277b", "ea936e7df85816cc",
+        "eaec6eb55198d763", "ec9cc20829302946", "ecca4155262ba80c", "edb1d4ea49f0346f",
+        "eeaea3496696c175", "eeb52529b49f7d4e", "f00a74654b8973df", "f02b9ce3f6c63107",
+        "f04ccf2b9e681f0e", "f096aa0808a61bb5", "f24e72611f94cdb9", "f2c6c3a45bfadb77",
+        "f3a789b2b5dd782b", "f6c3358594875a8b", "f7b07fd2049e4e53", "f7b1c032dd091cdb",
+        "f7da485efd9c8f46", "f8469af77a46e6b2", "f89fc63bfc678a77", "f8e321f554b46633",
+        "f9310714c1d47f15", "f952ebbb00cdaed1", "fa3e06c23bdeec48", "fb123982f1df878e",
+        "fbbde3d3bca11472", "fc35dde63b915fee", "fc767ab8168680c5", "fcfbbc606c3e6757",
+        "fed22c18f911b0b3", "ff3d0f1850db7343", "ffc66ede8802e2d4"
+    }};
+    static constexpr std::array<std::string_view, 265> kP5rSafeFp16Dref = {{
+        "0118b9293acdb83d", "01c38512e4c208d0", "03043323811aa8ab", "0335ba177c150d93",
+        "073441753bbcbc25", "0740c26c0ff58820", "079e15bf47aa284d", "0867498838e0ec5b",
+        "088ed42f780e9ce5", "094bf33ab9a5f8fa", "0c84c590ef9e039e", "0d1c3f008bfc7301",
+        "0d355c1b6aa0f014", "1088547e2f817cbe", "12ccf4b20a7ace30", "13296829facc756b",
+        "13c166b528c4c4fb", "13f371e519726d0e", "14bbb8bc9f4fe957", "15cd96e6f47e42c0",
+        "181c102e96817931", "18a3c23c5637c0e2", "194d6869038cbd10", "19646b16c7218f50",
+        "19d6a6a3eacd24b0", "1ad03094e5cb014a", "1af5e4109ad901be", "1af7dd00853a18da",
+        "1d3ea391a1362061", "1e79d77f29f576cc", "1f95a77f087c4f84", "1fb6923f9cb54713",
+        "2524253ee0a72e3c", "261d1085c883c5a5", "27d914f0aa596d10", "27e3e2221fcfaf26",
+        "2a4e8d7e50eb3b40", "2a99e08910e7605b", "2b1ddf51b8e3d76d", "2b86af3fdb9d6630",
+        "2c40ce8634a067d9", "2c55c0b63984bea3", "2c9d6cf1be6cded3", "2d7a696919fa7907",
+        "2d7e5d6e70dd40bb", "2f3c76357143fa04", "318b43e0381fb8a0", "3392cf6f3fe8ff0c",
+        "33e0105dfc38299a", "34881cecf63f2276", "34e5f277249d7563", "35b362e0f1df75fa",
+        "3829fff20ab167e4", "39dc34af32f36408", "3afd31195ad8bca9", "3c78ab161322f596",
+        "3dab4fc5fc977b1b", "3e6d57a5f1d949ef", "3eabb1d0db10a159", "41b3448302810030",
+        "425932338277acc9", "43637995d83f0697", "4629d9c41850766a", "46446e263b5d9466",
+        "46c7dc62297b938b", "47112f5436f59243", "478a699863710575", "47cb9ae0c95d1d44",
+        "47dbc58091d8a44b", "4837ac97e99f5a53", "49160860e2d28315", "4a416588480c1ff6",
+        "4ba219dcb9aa1879", "4ca7c209bcfb4463", "4fc7155af80e4ebf", "504686f10e84d4e8",
+        "508281607b3a4ab6", "517bfb1a03c21c08", "51ce7866d20a64ca", "5292b15c4f65fb03",
+        "5315856ab2a46e5d", "544598533897e9e7", "54fcc3d116042148", "574f2c3238c645d9",
+        "5a88ae4b848bc206", "5bb4208e2d2000f8", "5bbdb96d78056ce0", "5bcd6de605c5ed90",
+        "5be4fbda1cd342d3", "5bf551b0d4ee9aca", "5c961a8dd77178aa", "5db3885ec40c3279",
+        "5e9daed738547b32", "5f295ea9ac0ed65c", "5f58907fa2303abc", "5f89fd98d8734cbe",
+        "60d1b9596d763981", "60f7603d303d77d1", "6185de72ed71187a", "62e93bc100a1c9b8",
+        "67ced462d1d40330", "6890d1c8409f8c0d", "698b07bd5e063517", "69d3356b11e7a5b9",
+        "6ad48b8616e07516", "6b5558c8d580f749", "6cac8094aabef3dd", "6d9904c51fb4338c",
+        "6e07770876196fa2", "6fb7fe7d1f28be64", "72354669e873cde4", "740d776fd758207e",
+        "765128cca58c1987", "772d093e45c05d4a", "77830216077e5532", "77a12c80fe155aab",
+        "77eea9294246dded", "784c105e75dcf4b1", "7953bee62acb1625", "7a8f4d5c341f6ba1",
+        "7af6e1bfdc144062", "7d994643ccab83fd", "7ed46e9fee9383c7", "7f5a1c0b4be7dab3",
+        "7f782ad6a5fcdaea", "7fd3fa3a4e60f897", "8183be2bc3e26b96", "82196e0276199226",
+        "83b1a312ad0241aa", "863ee068171980f3", "88c31928f862731b", "890ac654f3c46566",
+        "894d27bde88608f1", "89df879ec79fc7f6", "8c70d521b60e77f2", "8c9ff8d2f2f2f8c9",
+        "8d267c85c9106d25", "8e59af2a77b8876f", "8f0a93c02ccc4ffb", "91615d4df6255602",
+        "93dbf535b80fe752", "944e84159a5566b8", "94e60213d7a90a34", "94ebea417bd1064d",
+        "961643182ec61ab1", "9670c63c370e469d", "9800cddb60a72209", "9862e4fb4e26567e",
+        "98ee63a399cb6521", "99c8e193c8ab17f3", "9ac780d8f03bb94b", "9b2fcd68fe36fd66",
+        "9c445774af8739ea", "9c7d5de0caf8c245", "9d86447d177d47d1", "9dc148acca5aa63c",
+        "9dfddf294d6dd57e", "9e3df5734efc12b1", "9e68528adf88439b", "9efca3c3cd51459c",
+        "a00e36659781c6f8", "a0f1539035e4b4b1", "a12c53fbd98015c6", "a179edf4a41f6f21",
+        "a1ba249356f91097", "a1e9ed940ea541b8", "a5b8c9b61855e6eb", "a61673ca085e8e54",
+        "a7612d6a1817ea4c", "a7b9a1ecd9214f21", "a98660770087d368", "a99ed958a55f61f7",
+        "aa48c02f27ff1681", "aae9987abed16b5e", "ab72b8152bd389a6", "ae7ff1e14d69c48a",
+        "ae994a936bcaa111", "af792b5129bec71c", "afa0177277a92db5", "afc4ca982ca32b84",
+        "b162ce9434ca1e11", "b16d06446f1b43a8", "b21e978257903c69", "b33d72e6c20ae7ca",
+        "b4c650cf178bac40", "b70d67c40c5029b7", "b76f55a755157663", "b774df7da3aebf6e",
+        "b84722ca95a3a6dc", "b8f80175cff1e8ff", "bb1f61420380241a", "bd11dcd3c8294859",
+        "bdd550f664400de3", "bfad4fb3e9466b15", "c0946e0bc3bee0e9", "c2c3b2f13da38573",
+        "c3dcd5d047e0bd60", "c3dfca061455d36a", "c43cd681bb6bc393", "c4a2c13f302fc488",
+        "c5598f9259fcec89", "c5a48183c6585798", "c5ad257da6ebc5e2", "c7b48835fc9f25a7",
+        "ca1ff0992cbdc8be", "caaad3336a82c504", "cc7977df16818720", "cc946470a5ea0d35",
+        "cd8be988a58ffba2", "d20a0fcc368314c5", "d2e2aad5f475230d", "d2f7a8f92c6137c3",
+        "d4d8d43cfaad2f25", "d4e73192d222766a", "d510d5a39e50bcd3", "d5434828ce0008b5",
+        "d7412fe813e04282", "d7b5fce3dda962cd", "d991c76fcda99086", "db094ca29d4c1972",
+        "dd6b5e53d6c86aab", "dd8abed6d24e467e", "ddc75bd67c2cc870", "ded0d2499a2aa319",
+        "dff87742b8f9134a", "e08a9953345c3b7a", "e12fb04eb0aab387", "e2d06d1877a3b82c",
+        "e3fe837a1bedb1ae", "e4976cb0f7d2228f", "e4c7236e4c65c809", "e4e51740e0b80be7",
+        "e506164fb0647dbc", "e5a59371f0de9b8f", "e62bd4775d3a213b", "e6a4fb302fab1e80",
+        "e7aa35b0cc539ef4", "e98290e3c5e2ea37", "e9f8b0c6b72d90df", "ea3d420cde43bc1e",
+        "eb0f7136932144e5", "eb9502c836aa6d95", "ec07f6438ce82b0d", "ecf3d56314e438b3",
+        "ee082fe4b97611db", "ef5a0da2dd618b18", "f151b476b00c9bd6", "f197e78183788535",
+        "f20bd333057e0ce2", "f2c51adfdfacc0eb", "f2deebf10a258323", "f2e3d50122e9b0bf",
+        "f4ece2aa68d398c3", "f52ad9368996710f", "f55ef0c6b3f7196a", "f5dc639391ec2de9",
+        "f641cc8caa6720ec", "f6f03648f105c2c7", "f75d024ac1d74b0d", "f76f69906b75edfc",
+        "f93380d2e809512d", "fa11c88e2d5134f8", "fb262f0d406b1fd8", "fd1a28b2d6ceef8a",
+        "fef2cf95ece8b8a2"
+    }};
     const std::string_view sh_h = s->hash;
     const bool is_p5r_safe_fp16 =
         mali_p5r_fp16 && s->stage == ShaderStage::Fragment &&
-        (sh_h == "20ad01e01c546e78" || sh_h == "752f1897e5527f42" ||  // P00 normal-buffer Z-prepass (B10G11R11F)
-         sh_h == "24961ad83cbcf45e" ||                                // P00 textured normal-buffer Z-prepass
-         sh_h == "40869c9ceff9e22a" || sh_h == "608c8d3818e4b8ea" ||  // P01 deferred light volumes
-         sh_h == "343e791d00d94c05" || sh_h == "17b0f13bc4d11dc7" ||  // P03 fog/AO composite, 15-tap DOF blur
-         sh_h == "57ebc0498b042cb4" || sh_h == "516830bf09f02443" ||  // DOF/bloom combine
-         sh_h == "36a7ca45557070c5" || sh_h == "292221e7fcea8c48" ||  // 13-tap wide blur, half-res downsample
-         sh_h == "b82193e4d7196f5f" || sh_h == "5d1a13754d451b3c" ||  // quarter-res downsample, tonemap
-         sh_h == "969a412cc29ff34d" ||                                // Shibuya tonemap/combine
-         sh_h == "d586c22f9c5bc8cd" || sh_h == "6103f5f6cb2c2247" ||  // 1280x720 HUD shaders
-         sh_h == "a9abaff78b92b1b4" ||                                // 1-tap rescale/copy (1080p/720p/360p)
-         sh_h == "dca5370899684042" || sh_h == "379da9a75a76687b" ||  // P02 Bitcast=0/Int=0 3D diffuse
-         sh_h == "928fffee0737924f" || sh_h == "25662835aff9dab3" ||  // P02/P04 Bitcast=0/Int=0 diffuse/transp
-         sh_h == "9016d81d14270515" || sh_h == "549255bdc3d78362" ||  // P04/P02 Bitcast=0/Int=0
-         sh_h == "3431e2c1b4dd3a4f" || sh_h == "c436b6fddb085a29" ||
-         sh_h == "fed22c18f911b0b3" || sh_h == "1998ab4c1217029f" ||
-         sh_h == "27451aa43c66d6f0" || sh_h == "fa3e06c23bdeec48" ||  // Shujin/Palace high-vert Bitcast=0/Int=0
-         sh_h == "2732582df660eeed" || sh_h == "821195991d61e5f9" ||
-         sh_h == "142eb2880f0a6d03" || sh_h == "4311f88b76dc8265" ||
-         sh_h == "701ec115e60faabf" || sh_h == "7162039867010b63" ||
-         sh_h == "00c9a5a4195e160d" || sh_h == "a210a002b55595ae" ||
+        (std::binary_search(kP5rSafeFp16.begin(), kP5rSafeFp16.end(), sh_h) ||
          (fold_shadow_dref &&
-          (sh_h == "88c31928f862731b" || sh_h == "03043323811aa8ab" ||
-           sh_h == "772d093e45c05d4a" || sh_h == "6d9904c51fb4338c" ||
-           sh_h == "1088547e2f817cbe" || sh_h == "f5dc639391ec2de9" ||
-           sh_h == "f2deebf10a258323" || sh_h == "e506164fb0647dbc" ||
-           sh_h == "ef5a0da2dd618b18" || sh_h == "b4c650cf178bac40")));
+          std::binary_search(kP5rSafeFp16Dref.begin(), kP5rSafeFp16Dref.end(), sh_h)));
     bool is_bloom_postfx = (s->refl.inputs.size() <= 2);
     if ((mali_fp16_all || (mali_fp16_bloom && is_bloom_postfx) || is_p5r_safe_fp16) &&
         s->stage == ShaderStage::Fragment &&

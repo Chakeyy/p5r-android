@@ -219,7 +219,20 @@ bool init() {
     } fport;
     // A Vulkan 1.1 or 1.2 device (Adreno 610, PowerVR BXM: the mid-range phones P5R targets) knows no 1.3 feature
     // struct: none is chained, and without dynamic rendering the passes are render pass objects (nvn_renderpass.cpp).
+    const bool v12 = props.apiVersion >= VK_API_VERSION_1_2;
     const bool v13 = props.apiVersion >= VK_API_VERSION_1_3;
+    VkPhysicalDeviceVulkan12Features f12_en{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    bool indirect_count_core = false;
+    if (v12) {
+        VkPhysicalDeviceVulkan12Features f12_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+        VkPhysicalDeviceFeatures2 q12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q12.pNext = &f12_q;
+        p_vkGetPhysicalDeviceFeatures2(g_physical, &q12);
+        if (f12_q.drawIndirectCount) {
+            f12_en.drawIndirectCount = VK_TRUE;
+            indirect_count_core = true;
+        }
+    }
     features.pNext = v13 ? &f13 : nullptr;
     void** tail = v13 ? &f13.pNext : &features.pNext;
     // Core 1.1: the translated vertex shaders that read the draw's base vertex/instance declare DrawParameters.
@@ -240,9 +253,9 @@ bool init() {
         dexts.push_back("VK_EXT_primitive_topology_list_restart");
         *tail = &flr, tail = &flr.pNext;
     }
-    // Draws counted by an occlusion query's result (nvn_occlusion.cpp): core in 1.2, an extension on the Adreno 610.
-    const bool indirect_count = has_extension(dext, "VK_KHR_draw_indirect_count");
-    if (indirect_count) dexts.push_back("VK_KHR_draw_indirect_count");
+    // Draws counted by an occlusion query's result (nvn_occlusion.cpp): core in 1.2, an extension on Vulkan 1.1.
+    const bool indirect_count_ext = !indirect_count_core && has_extension(dext, "VK_KHR_draw_indirect_count");
+    if (indirect_count_ext) dexts.push_back("VK_KHR_draw_indirect_count");
     // When each frame reached the screen (A/V sync, picture_latency_ns). NX_DISPLAY_TIMING=0: not asked.
     const bool display_timing = has_extension(dext, "VK_GOOGLE_display_timing") &&
                                 !(std::getenv("NX_DISPLAY_TIMING") && std::getenv("NX_DISPLAY_TIMING")[0] == '0');
@@ -252,6 +265,9 @@ bool init() {
         *tail = &fport, tail = &fport.pNext;
     }
     p_vkGetPhysicalDeviceFeatures2(g_physical, &features);
+    if (indirect_count_core) {
+        *tail = &f12_en, tail = &f12_en.pNext;
+    }
     {   // The translated shaders assume Maxwell's warp of 32 (TRANSLATOR.md). Intel runs subgroups of 8, 16 or 32 as its
         // compiler chooses; where the size can be pinned (core 1.3 subgroup size control), compute pipelines pin 32.
         VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
@@ -501,16 +517,23 @@ bool init() {
                              : nullptr;
         log("nvn/vk: display timing %s", g_past_timing ? "on (the picture's real latency)" : "not loaded");
     }
-    if (indirect_count) {  // device commands of an extension: from the device (the loader may not know them)
+    if (indirect_count_core || indirect_count_ext) {
         if (gdpa) {
+            auto load_ic = [&](const char* core_name, const char* ext_name) -> PFN_vkVoidFunction {
+                PFN_vkVoidFunction fn = nullptr;
+                if (indirect_count_core) fn = gdpa(g_device, core_name);
+                if (!fn) fn = gdpa(g_device, ext_name);
+                return fn;
+            };
             p_vkCmdDrawIndexedIndirectCountKHR = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
-                gdpa(g_device, "vkCmdDrawIndexedIndirectCountKHR"));
-            p_vkCmdDrawIndirectCountKHR =
-                reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(gdpa(g_device, "vkCmdDrawIndirectCountKHR"));
+                load_ic("vkCmdDrawIndexedIndirectCount", "vkCmdDrawIndexedIndirectCountKHR"));
+            p_vkCmdDrawIndirectCountKHR = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(
+                load_ic("vkCmdDrawIndirectCount", "vkCmdDrawIndirectCountKHR"));
         }
         g_indirect_count = p_vkCmdDrawIndexedIndirectCountKHR && p_vkCmdDrawIndirectCountKHR;
     }
-    log("nvn/vk: draw indirect count %u, drawIndirectFirstInstance %u", g_indirect_count ? 1u : 0u,
+    log("nvn/vk: draw indirect count %u (%s), drawIndirectFirstInstance %u", g_indirect_count ? 1u : 0u,
+        g_indirect_count ? (indirect_count_core ? "core 1.2" : "KHR ext") : "unavailable",
         g_features.drawIndirectFirstInstance);
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -987,6 +1010,7 @@ void present_headless(uint64_t texture) {
     debug_dump_textures(presents);
     g_replay_frame.fetch_add(1, std::memory_order_relaxed);
     trim_idle_images();
+    drs_step_frame();
 }
 
 uint64_t picture_latency_ns() { return g_picture_latency.load(std::memory_order_relaxed); }
@@ -1093,6 +1117,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     debug_hud_dump(presents);  // dump_hud (nvn_debug.cpp): only when a frame was armed
     g_replay_frame.fetch_add(1, std::memory_order_relaxed);
     trim_idle_images();
+    drs_step_frame();
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
     pi.pWaitSemaphores = &rendered;

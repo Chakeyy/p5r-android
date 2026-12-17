@@ -14,12 +14,12 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_map>
 #include <vector>
 
 #include <nx/runtime.h>
 
 #include "nvn_draw_state.h"
+#include "nvn_flat_map.h"
 #include "nvn_vk.h"
 
 namespace nx::nvn {
@@ -31,19 +31,62 @@ using namespace vk;
 
 namespace {
 
-constexpr uint32_t kQueries = 4096;  // per submit
-VkQueryPool g_pool = VK_NULL_HANDLE;
-bool g_pool_reset = false;  // every query reset once (the pool's first submit)
-uint32_t g_used = 0;        // this submit's queries (begun and ended around one draw each)
-uint32_t g_copied = 0;      // [0, g_copied): their results are in the upload ring, at g_result
+constexpr uint32_t kOcclPools = 8;     // > g_max_replays (6) so pipelined submits never collide on a VkQueryPool
+constexpr uint32_t kQueries = 4096;    // per submit
+constexpr uint32_t kReportSlots = 8192;  // power of two, >= 2 * kQueries
+struct ReportSlot {
+    uint64_t addr = 0;
+    uint32_t gen = 0;
+    int32_t query = -1;
+};
+VkQueryPool g_pools[kOcclPools] = {};
+bool g_pool_reset[kOcclPools] = {};
+uint32_t g_pool_used[kOcclPools] = {};
+uint32_t g_pool_slot = 0;
+VkQueryPool g_pool = VK_NULL_HANDLE;  // active submit's pool
+uint32_t g_used = 0;                  // this submit's queries (begun and ended around one draw each)
+uint32_t g_copied = 0;                // [0, g_copied): their results are in the upload ring, at g_result
 std::vector<Upload> g_result;
-int32_t g_object_query = -1;     // its draw's query (-1: none yet)
-uint32_t g_object_draws = 0;     // draws since the ResetCounter
-std::unordered_map<uint64_t, int32_t> g_reports;  // report address -> query (-1: unknown)
+int32_t g_object_query = -1;          // its draw's query (-1: none yet)
+uint32_t g_object_draws = 0;          // draws since the ResetCounter
+ReportSlot g_reports[kReportSlots] = {};
+uint32_t g_report_gen = 1;
 struct {
     uint64_t queries = 0, conditional = 0, unknown = 0, copies = 0, several = 0, used_up = 0;
-    uint64_t visible = 0, hidden = 0;  // NX_OCCL_STATS=1: query results
+    uint64_t visible = 0, hidden = 0;  // NX_OCCL_STATS=1: non-blocking query results
 } g_stats_occl;
+
+void report_clear() {
+    if (++g_report_gen == 0) {
+        std::memset(g_reports, 0, sizeof g_reports);
+        g_report_gen = 1;
+    }
+}
+
+void report_set(uint64_t addr, int32_t query) {
+    uint32_t idx = uint32_t(flat_mix64(addr)) & (kReportSlots - 1);
+    for (uint32_t step = 0; step < kReportSlots; step++) {
+        ReportSlot& s = g_reports[idx];
+        if (s.gen != g_report_gen || s.addr == addr) {
+            s.addr = addr;
+            s.gen = g_report_gen;
+            s.query = query;
+            return;
+        }
+        idx = (idx + 1) & (kReportSlots - 1);
+    }
+}
+
+int32_t report_find(uint64_t addr) {
+    uint32_t idx = uint32_t(flat_mix64(addr)) & (kReportSlots - 1);
+    for (uint32_t step = 0; step < kReportSlots; step++) {
+        const ReportSlot& s = g_reports[idx];
+        if (s.gen != g_report_gen) return -1;
+        if (s.addr == addr) return s.query;
+        idx = (idx + 1) & (kReportSlots - 1);
+    }
+    return -1;
+}
 
 bool forced() { return std::getenv("NX_OCCL_FORCE") != nullptr; }
 
@@ -53,8 +96,8 @@ bool on() {
         bool want = e && e[0] == '1' && !forced();
         // Not with NX_ZERO_DRAWS: its queries wrap every draw (two occlusion queries cannot be active at once).
         bool can = vk_indirect_count() && !zero_draws_on();
-        log("nvn: occlusion culling %s", want && can ? "on the GPU (queries and indirect count draws)"
-                                         : want ? "off (no VK_KHR_draw_indirect_count)" : "off (NX_OCCL=1: on)");
+        log("nvn: occlusion culling %s", want && can ? "on the GPU (8-pool ring, indirect count draws)"
+                                         : want ? "off (no drawIndirectCount)" : "off (NX_OCCL=1: on)");
         return want && can;
     }();
     return v;
@@ -163,7 +206,11 @@ void trace(const char* what, const Cmd& c, const Targets& t) {
 void copy_results(VkCommandBuffer cb) {
     const uint32_t n = g_used - g_copied;
     if (!n) return;
-    draw_end_rendering(cb, 5);
+    // Copy targets an upload ring buffer (not any render target), so keep pending LOAD_OP_CLEARs intact.
+    if (clears_keep_pending())
+        pass_end_only(cb, 5);
+    else
+        draw_end_rendering(cb, 5);
     Upload u = upload_alloc(4ull * n, 4);
     p_vkCmdCopyQueryPoolResults(cb, g_pool, g_copied, n, u.buffer, u.offset, 4, VK_QUERY_RESULT_WAIT_BIT);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -232,27 +279,40 @@ void occlusion_begin_submit(VkCommandBuffer cb) {
         return;
     }
     if (!on()) return;
-    if (!g_pool) {
+    g_pool_slot = (g_pool_slot + 1) & (kOcclPools - 1);
+    VkQueryPool& pool = g_pools[g_pool_slot];
+    if (!pool) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_OCCLUSION;
         qi.queryCount = kQueries;
-        if (p_vkCreateQueryPool(vk_device(), &qi, nullptr, &g_pool) != VK_SUCCESS) g_pool = VK_NULL_HANDLE;
+        if (p_vkCreateQueryPool(vk_device(), &qi, nullptr, &pool) != VK_SUCCESS) pool = VK_NULL_HANDLE;
     }
-    // NX_OCCL_STATS=1: the last submit's results, waited for (the replay stalls: for checking, not for timing).
+    const uint32_t prev_used = g_pool_used[g_pool_slot];
+    // NX_OCCL_STATS=1: non-blocking readback from the retiring ring slot (8 submits old, zero GPU stall).
     static const bool stats = std::getenv("NX_OCCL_STATS") != nullptr;
-    if (stats && g_pool && g_pool_reset && g_used) {
-        std::vector<uint32_t> r(g_used);
-        if (p_vkGetQueryPoolResults(vk_device(), g_pool, 0, g_used, r.size() * 4, r.data(), 4,
-                                    VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            for (uint32_t v : r) (v ? g_stats_occl.visible : g_stats_occl.hidden)++;
+    if (stats && pool && g_pool_reset[g_pool_slot] && prev_used > 0) {
+        static std::vector<uint32_t> r;
+        r.resize(size_t(prev_used) * 2u);
+        const VkResult res = p_vkGetQueryPoolResults(
+            vk_device(), pool, 0, prev_used, r.size() * sizeof(uint32_t), r.data(), 2 * sizeof(uint32_t),
+            VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (res == VK_SUCCESS || res == VK_NOT_READY) {
+            for (uint32_t i = 0; i < prev_used; i++) {
+                if (!r[i * 2 + 1]) continue;
+                (r[i * 2] ? g_stats_occl.visible : g_stats_occl.hidden)++;
+            }
+        }
     }
-    // Before this submit uses them again (query commands run in submission order: the last submit's copies came
-    // first). Outside any pass: the command buffer was just begun.
-    if (g_pool && (!g_pool_reset || g_used)) p_vkCmdResetQueryPool(cb, g_pool, 0, g_pool_reset ? g_used : kQueries);
-    g_pool_reset = g_pool != VK_NULL_HANDLE;
+    // Reset only this retiring slot's pool before recording queries into it. Outside any pass: CB was just begun.
+    if (pool && (!g_pool_reset[g_pool_slot] || prev_used > 0)) {
+        p_vkCmdResetQueryPool(cb, pool, 0, g_pool_reset[g_pool_slot] ? prev_used : kQueries);
+        g_pool_reset[g_pool_slot] = true;
+    }
+    g_pool_used[g_pool_slot] = 0;
+    g_pool = pool;
     g_used = g_copied = 0;
     g_result.clear();
-    g_reports.clear();
+    report_clear();
 }
 
 void occlusion_reset(VkCommandBuffer, const Cmd& c, const Targets& t) {
@@ -294,7 +354,7 @@ void occlusion_report(VkCommandBuffer, const Cmd& c, const Targets& t) {
     // One draw since the ResetCounter: its query. Otherwise unknown (drawn).
     const bool one = g_occl_object && g_object_draws == 1 && g_object_query >= 0;
     if (g_occl_object && g_object_draws > 1) g_stats_occl.several++;
-    g_reports[c.a[0]] = one ? g_object_query : -1;
+    report_set(c.a[0], one ? g_object_query : -1);
     g_occl_object = false;
 }
 
@@ -331,13 +391,13 @@ void occlusion_conditional(VkCommandBuffer cb, const Cmd& c, const Targets& t) {
     if (!on()) return;
     // Mode 1: drawn when the counter at the address differs from the u64 16 bytes on (0 in P5R's slots): when the
     // object's query passed samples. Other modes: drawn.
-    auto it = g_reports.find(c.a[0]);
-    if (c.n != 1 || it == g_reports.end() || it->second < 0 || !p_vkCmdDrawIndexedIndirectCountKHR) {
+    const int32_t q = report_find(c.a[0]);
+    if (c.n != 1 || q < 0 || !p_vkCmdDrawIndexedIndirectCountKHR) {
         g_stats_occl.unknown++;
         return;
     }
-    if (uint32_t(it->second) >= g_copied) copy_results(cb);
-    g_conditional_query = it->second;
+    if (uint32_t(q) >= g_copied) copy_results(cb);
+    g_conditional_query = q;
 }
 
 void occlusion_render_enable() { g_conditional_query = -1; }  // SetRenderEnable ends the conditional draws
@@ -366,6 +426,7 @@ int32_t occlusion_query_begin_slow(VkCommandBuffer cb) {
         return -1;
     }
     const int32_t q = int32_t(g_used++);
+    g_pool_used[g_pool_slot] = g_used;
     p_vkCmdBeginQuery(cb, g_pool, uint32_t(q), 0);  // not precise: any sample passed is enough
     g_object_query = q;
     g_stats_occl.queries++;

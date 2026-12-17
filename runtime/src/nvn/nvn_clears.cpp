@@ -469,7 +469,7 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
     if (!transfer && !eager && !scissored && !masked && !pass_open_on(t)) {
         VkExtent2D e = targets_extent(t);
         if (full.width <= e.width && full.height <= e.height) {  // the pass covers it: a loadOp can clear it
-            pass_end_only(cb, 3);  // other targets' pass, and their pending clears
+            if (!clears_v2() || pass_attaches(img)) pass_end_only(cb, 3);  // keep open pass when clearing an unrelated target
             auto same = [&] {
                 for (Pending& p : g_list)
                     if (targets_same(p.t, t)) return &p;
@@ -491,8 +491,11 @@ void draw_clear(VkCommandBuffer cb, const Targets& t, const Cmd& c) {
                     } else {
                         ++it;
                     }
-                for (const Pending& r : run) clears_flush_reason(12), flush_entry(cb, r);
-                if (!run.empty()) rebuild_pending_bloom();
+                if (!run.empty()) {
+                    pass_end_only(cb, 3);
+                    for (const Pending& r : run) clears_flush_reason(12), flush_entry(cb, r);
+                    rebuild_pending_bloom();
+                }
             }
             Pending* e = same();
             if (!e) g_list.push_back({true, t}), e = &g_list.back();

@@ -123,7 +123,7 @@ bool gpu_busy_profile_on() {
     return on;
 }
 
-bool gpu_busy_on() { return gpu_busy_profile_on() || g_hud_gpu_busy.load(std::memory_order_relaxed); }
+bool gpu_busy_on() { return gpu_busy_profile_on() || g_hud_gpu_busy.load(std::memory_order_relaxed) || drs_enabled(); }
 
 void gpu_busy_set_hud_enabled(bool on) { g_hud_gpu_busy.store(on, std::memory_order_relaxed); }
 
