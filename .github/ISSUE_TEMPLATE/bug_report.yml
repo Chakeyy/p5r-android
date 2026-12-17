@@ -1,0 +1,114 @@
+name: Bug Report
+description: Report a crash, visual glitch, audio bug, or launcher issue (logs required)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! **Issues submitted without debug logs (`p5r-log.txt`) or with incomplete device info will be closed.**
+        For setup help, questions, or general compatibility chat, please use [GitHub Discussions](https://github.com/Chakeyy/p5r-android/discussions).
+
+  - type: dropdown
+    id: version
+    attributes:
+      label: P5R Android Version
+      options:
+        - v0.6.0
+        - v0.6.0-legacy
+        - Built from source (mention commit below)
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device, SoC, GPU & Vulkan Driver
+      description: Include phone model, SoC/GPU, RAM, Android version, and whether you used the stock driver or a custom Turnip/Vulkan driver.
+      placeholder: "e.g., Galaxy S23 | Snapdragon 8 Gen 2 | Adreno 740 | 8 GB RAM | Android 14 | Turnip v25"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: gpu_vendor
+    attributes:
+      label: GPU Family
+      options:
+        - ARM Mali
+        - Qualcomm Adreno
+        - Samsung Xclipse
+        - PowerVR
+        - Other / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: game_image
+    attributes:
+      label: Game Image
+      description: Only the base v1.0.0 release is supported (US 01005CA01580E000, EU 01004B10157F2000, JP 0100B880154FC000, Asia 01006BB00C6F0000).
+      options:
+        - Persona 5 Royal 1.0.0 base (.nsp)
+        - Persona 5 Royal 1.0.0 base (.xci)
+        - Other / Updated / Modded (unsupported)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Issue Type
+      options:
+        - Crash / Force Close
+        - Black Screen / Visual Glitch
+        - Audio Issue
+        - Performance / Low FPS
+        - Launcher / Shader Prepare / Controls
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the exact in-game area/scene, launcher settings (Resolution, DRS, FPS Cap, Shadows, Bloom, Ultrawide, Push Descriptors), and how to reproduce it.
+      placeholder: |
+        1. Settings: 720p, 30 FPS Cap, Shadows Off, Stock Driver
+        2. Location: Shibuya Central Street
+        3. Action: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Debug Logs (p5r-log.txt) - REQUIRED
+      description: |
+        How to export logs:
+        1. Open the launcher -> **FILES -> LOGS** -> enable **Debug Logging**.
+        2. Reproduce the crash or visual bug.
+        3. Reopen the launcher -> **FILES -> LOGS** -> tap **EXPORT LOGS**.
+        4. Drag & drop `Download/p5r-log.txt` into the box below (or upload it as a `.txt` attachment).
+      placeholder: "Attach Download/p5r-log.txt here (drag & drop or paste relevant crash/error lines + attach full file)."
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Screen Recording (Optional, helpful for visual bugs)
+      placeholder: "Drag & drop screenshots or clips here if this is a visual or UI issue."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Required Checks
+      options:
+        - label: I have attached `p5r-log.txt` (I understand reports without logs will be closed).
+          required: true
+        - label: I am using my own legally dumped base 1.0.0 copy (with mods disabled) and this issue does not ask for game files or keys.
+          required: true
+        - label: I searched existing open/closed issues for duplicates.
+          required: true
