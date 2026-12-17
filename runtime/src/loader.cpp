@@ -69,13 +69,21 @@ void log(const char* fmt, ...) {
 #if defined(__ANDROID__)
     // Diagnostic build: runtime logging enabled by default to capture engine/GPU diagnostics.
     // Set NX_ENABLE_LOG=0 to disable logging.
-    static const bool s_enabled = [] {
+    static const bool s_full_log = [] {
         const char* e = std::getenv("NX_ENABLE_LOG");
         if (!e) return true;
         return e[0] != '0' && std::strcmp(e, "false") != 0;
     }();
     const bool force_crash = g_force_crash_log.load(std::memory_order_relaxed);
-    if (!s_enabled && !force_crash) return;
+    static std::atomic<uint32_t> s_startup_lines{0};
+    constexpr uint32_t kStartupLines = 220;
+    bool final_startup_note = false;
+    if (!s_full_log && !force_crash) {
+        if (s_startup_lines.load(std::memory_order_relaxed) >= kStartupLines) return;
+        const uint32_t n = s_startup_lines.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n > kStartupLines) return;
+        final_startup_note = (n == kStartupLines);
+    }
 #endif
     char buf[2048];
     va_list ap;
@@ -119,6 +127,11 @@ void log(const char* fmt, ...) {
         }
         if (g_log_file) {
             std::fprintf(g_log_file, "%s\n", buf);
+#if defined(__ANDROID__)
+            if (final_startup_note) {
+                std::fprintf(g_log_file, "log: startup summary complete (NX_ENABLE_LOG=0; enable Debug logging in Launcher for full session log)\n");
+            }
+#endif
             std::fflush(g_log_file);
         }
     } else {

@@ -174,7 +174,7 @@ if [ -d "$java_dir" ]; then
     javac -nowarn -encoding UTF-8 -source 8 -target 8 -bootclasspath "$jar" -cp "$jar" -d "$out/classes" "${sources[@]}"
     classes=()
     while IFS= read -r f; do classes+=("$f"); done < <(find "$out/classes" -name '*.class')
-    "$bt/d8" --release --min-api 30 --lib "$jar" --output "$out/dex" "${classes[@]}"
+    "$bt/d8" --release --min-api 29 --lib "$jar" --output "$out/dex" "${classes[@]}"
     (cd "$out/dex" && zip -q "$out/base.apk" classes.dex)
 fi
 

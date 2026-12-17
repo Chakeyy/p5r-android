@@ -1100,6 +1100,9 @@ std::mutex g_rumble_m;
 std::condition_variable g_rumble_cv;
 float g_rumble = 0.0f;         // the strength the game sent last (under g_rumble_m)
 bool g_rumble_changed = false;  // since the thread last looked (under g_rumble_m)
+uint32_t g_touch_haptic_ms = 0;
+int g_touch_haptic_amp = 0;
+uint64_t g_touch_haptic_seq = 0;
 std::atomic<int32_t> g_controller{-1};  // the input device of the last gamepad input
 
 int rumble_percent() {
@@ -1310,6 +1313,19 @@ struct Vibration {
         env->DeleteLocalRef(effect);
     }
 
+    void vibrate_system_oneshot(uint32_t ms, int amp) {
+        if (!system || !effect_class || !one_shot) return;
+        const int eff_amp = system_amplitude ? std::clamp(amp, 1, 255) : -1;
+        jobject effect = env->CallStaticObjectMethod(effect_class, one_shot, jlong(ms), jint(eff_amp));
+        if (failed() || !effect) return;
+        if (vibrate_attrs)
+            env->CallVoidMethod(system, vibrate_attrs, effect, attributes);
+        else if (vibrate_audio && audio_attributes)
+            env->CallVoidMethod(system, vibrate_audio, effect, audio_attributes);
+        failed();
+        env->DeleteLocalRef(effect);
+    }
+
     void stop() {
         if (controller)
             env->CallVoidMethod(controller, manager_cancel), failed();
@@ -1328,32 +1344,50 @@ void rumble_thread(void*) {
     }
     int last = 0;
     uint64_t renew = 0;
+    uint64_t last_touch_seq = 0;
     std::unique_lock lk(g_rumble_m);
     for (;;) {
         if (last == 0)
-            g_rumble_cv.wait(lk, [] { return g_rumble_changed; });
+            g_rumble_cv.wait(lk, [&] { return g_rumble_changed || g_touch_haptic_seq != last_touch_seq; });
         else
-            g_rumble_cv.wait_for(lk, std::chrono::milliseconds(100), [] { return g_rumble_changed; });
+            g_rumble_cv.wait_for(lk, std::chrono::milliseconds(100),
+                                 [&] { return g_rumble_changed || g_touch_haptic_seq != last_touch_seq; });
+        const bool rumble_dirty = g_rumble_changed;
         g_rumble_changed = false;
         float s = g_rumble;
+        const bool do_touch = (g_touch_haptic_seq != last_touch_seq);
+        const uint32_t t_ms = g_touch_haptic_ms;
+        const int t_amp = g_touch_haptic_amp;
+        last_touch_seq = g_touch_haptic_seq;
         lk.unlock();
         const uint64_t now = nx::plat::monotonic_ns();
-        if (nx::plat::window_minimized()) s = 0.0f;
-        const int32_t id = g_controller.load();
-        if (id != v.controller_id) v.pick_controller(id), last = 0;  // pick_controller stopped the old motors
-        int amp = 0;
-        if (s >= 0.02f)
-            amp = v.amplitude() ? std::clamp(int(std::lround(std::sqrt(s) * float(rumble_percent()) * 2.55f)), 1, 255)
-                                : -1;  // VibrationEffect.DEFAULT_AMPLITUDE
-        if (amp == 0) {
-            if (last) v.stop();
-            last = 0;
-        } else if ((amp != last && (std::abs(amp - last) >= 16 || last == 0)) || now >= renew) {
-            v.vibrate(amp);
-            last = amp, renew = now + 100'000'000ull;
+        const bool minimized = nx::plat::window_minimized();
+        if (rumble_percent() > 0 && (rumble_dirty || last != 0)) {
+            if (minimized) s = 0.0f;
+            const int32_t id = g_controller.load();
+            if (id != v.controller_id) v.pick_controller(id), last = 0;  // pick_controller stopped the old motors
+            int amp = 0;
+            if (s >= 0.02f)
+                amp = v.amplitude() ? std::clamp(int(std::lround(std::sqrt(s) * float(rumble_percent()) * 2.55f)), 1, 255)
+                                    : -1;  // VibrationEffect.DEFAULT_AMPLITUDE
+            if (amp == 0) {
+                if (last) v.stop();
+                last = 0;
+            } else if ((amp != last && (std::abs(amp - last) >= 16 || last == 0)) || now >= renew) {
+                v.vibrate(amp);
+                last = amp, renew = now + 100'000'000ull;
+            }
+        }
+        if (do_touch && last == 0 && !minimized && t_ms > 0) {
+            v.vibrate_system_oneshot(t_ms, t_amp);
         }
         lk.lock();
     }
+}
+
+void ensure_rumble_thread() {
+    static std::once_flag started;
+    std::call_once(started, [] { nx::plat::start_thread(rumble_thread, nullptr, 256u << 10); });
 }
 
 }  // namespace
@@ -1369,8 +1403,24 @@ void nx::plat::rumble(float strength) {
         g_rumble_changed = true;
     }
     g_rumble_cv.notify_one();
-    static std::once_flag started;
-    if (strength > 0.0f) std::call_once(started, [] { nx::plat::start_thread(rumble_thread, nullptr, 256u << 10); });
+    if (strength > 0.0f) ensure_rumble_thread();
+}
+
+void nx::plat::touch_haptic(uint32_t ms, int amp) {
+    if (ms == 0 || amp <= 0) return;
+    static std::atomic<uint64_t> s_last_ns{0};
+    const uint64_t now = nx::plat::monotonic_ns();
+    uint64_t prev = s_last_ns.load(std::memory_order_relaxed);
+    if (now < prev + 30'000'000ull) return;
+    if (!s_last_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed)) return;
+    {
+        std::lock_guard lk(g_rumble_m);
+        g_touch_haptic_ms = ms;
+        g_touch_haptic_amp = amp;
+        g_touch_haptic_seq++;
+    }
+    g_rumble_cv.notify_one();
+    ensure_rumble_thread();
 }
 
 namespace {
@@ -1677,6 +1727,28 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_TOUCH_LAYOUT");
         unsetenv("NX_TOUCH_LAYOUT_SIZE");
         unsetenv("NX_MALI_TRILINEAR");
+        unsetenv("NX_PUSH_DESCRIPTORS");
+        unsetenv("NX_STICK_SMOOTH");
+        unsetenv("NX_TOUCH_HAPTICS");
+        unsetenv("NX_CAMERA_SENSITIVITY");
+        unsetenv("NX_DISABLE_BLOOM");
+        unsetenv("NX_DRS");
+        unsetenv("NX_ENABLE_LOG");
+        unsetenv("NX_FPS_CAP");
+        unsetenv("NX_FSR");
+        unsetenv("NX_GAMEPAD_LAYOUT");
+        unsetenv("NX_HUD_1080");
+        unsetenv("NX_MALI_LOW_SHADOWS");
+        unsetenv("NX_NO_CROWD");
+        unsetenv("NX_RENDER_RES");
+        unsetenv("NX_REPLAY_THREAD");
+        unsetenv("NX_RES");
+        unsetenv("NX_SHADOWS");
+        unsetenv("NX_STICK_SENSITIVITY");
+        unsetenv("NX_TOUCH_HIDE");
+        unsetenv("NX_TOUCH_OPACITY");
+        unsetenv("NX_TOUCH_SHOW");
+        unsetenv("NX_TOUCH_SIZE");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {

@@ -156,6 +156,8 @@ public class Launcher extends Activity {
     // Live file-status subtitles on Files tab
     private TextView gameSub;
     private TextView keysSub;
+    private TextView saveSub;
+    private TextView saveBackupSub;
     private TextView driverSub;
     private TextView cacheSub;
     private TextView pakSub;
@@ -416,7 +418,7 @@ public class Launcher extends Activity {
     }
 
     boolean launcherHapticsEnabled() {
-        return prefs().getBoolean("launcher_haptics", true);
+        return prefs().getBoolean("launcher_haptics", false);
     }
 
     void setLauncherHapticsEnabled(boolean enabled) {
@@ -766,11 +768,18 @@ public class Launcher extends Activity {
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_ASYNC_PIPELINES",
                 "Compilación de shaders", "Shader Compilation",
-                "Asíncrono evita tirones; Síncrono evita texturas blancas al entrar a zonas nuevas",
-                "Async avoids hitches (surfaces pop in); Sync compiles on load (no white pop-in)",
-                new String[] {"2", "0"},
-                new String[] {"ASÍNCRONO", "SÍNCRONO"},
-                new String[] {"ASYNC", "SYNC"}, 0, false));
+                "Inteligente mantiene UI/sombras síncronas y compila 3D en segundo plano (recomendado)",
+                "Smart keeps UI/HUD & shadows sync while 3D compiles async (recommended); Sync compiles on load",
+                new String[] {"2", "1", "0"},
+                new String[] {"INTELIG.", "TODO ASÍN.", "SÍNCRONO"},
+                new String[] {"SMART", "ALL ASYNC", "SYNC"}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_PUSH_DESCRIPTORS",
+                "Descriptores push (Vulkan)", "Vulkan Push Descriptors",
+                "Auto activa VK_KHR_push_descriptor en GPUs compatibles (replay más rápido); No usa método clásico",
+                "Auto enables VK_KHR_push_descriptor on supported GPUs (faster CPU draw stream); Off uses fallback",
+                new String[] {"auto", "1", "0"},
+                new String[] {"AUTO", "SÍ", "NO"},
+                new String[] {"AUTO", "ON", "OFF"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "GRAPHICS",
                 "Calidad de texturas", "Texture Quality",
                 "Sesgo de mipmaps (Nítido usa -0.5 para mayor detalle)",
@@ -901,6 +910,20 @@ public class Launcher extends Activity {
                 new String[] {"50", "85", "100"},
                 new String[] {"50%", "85%", "100%"},
                 new String[] {"50%", "85%", "100%"}, 1, false));
+        options.add(new Option(TAB_CONTROLS, "NX_STICK_SMOOTH",
+                "Suavizado de palanca táctil", "Joystick Smoothing",
+                "Filtrado adaptativo y zona muerta radial para un movimiento y cámara más fluidos",
+                "Velocity-adaptive filtering & radial deadzone for smoother movement and camera turns",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_CONTROLS, "NX_TOUCH_HAPTICS",
+                "Vibración táctil de botones", "Touch Button Haptics",
+                "Pulso corto de vibración al pulsar botones virtuales o direcciones del D-Pad",
+                "Short tactile vibration pulse when pressing virtual buttons or D-pad directions",
+                new String[] {"0", "1", "2"},
+                new String[] {"NO", "SUAVE", "FUERTE"},
+                new String[] {"OFF", "LIGHT", "STRONG"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_STICK_SENSITIVITY",
                 "Sensibilidad palanca táctil", "Touch Stick Sensitivity",
                 "Velocidad de respuesta del stick izquierdo táctil",
@@ -1340,7 +1363,7 @@ public class Launcher extends Activity {
                     public void onClick(View v) { pick(PICK_KEYS, "*/*", true); }
                 }, null, null, false);
 
-        addActionRow(list,
+        saveSub = addActionRow(list,
                 t("Partidas guardadas", "Save Data"),
                 t("Importa desde ZIP o carpeta (JKSV / Checkpoint) o exporta a Descargas",
                         "Import ZIP/folder (JKSV / Checkpoint) or export backup to Download"),
@@ -1358,6 +1381,27 @@ public class Launcher extends Activity {
                     public void onClick(View v) {
                         if (!hasAccess()) { askAccess(); return; }
                         exportSaves();
+                    }
+                }, false);
+
+        saveBackupSub = addActionRow(list,
+                t("Copias de seguridad locales", "Quick Save Backup & Restore"),
+                t("Crea instantáneas locales en user/save_backup_*",
+                        "Creates instant local snapshots in user/save_backup_*"),
+                t("RESPALDAR", "BACKUP"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) { askAccess(); return; }
+                        quickBackupSaves();
+                    }
+                },
+                t("RESTAURAR", "RESTORE"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) { askAccess(); return; }
+                        askRestoreBackup();
                     }
                 }, false);
 
@@ -2367,6 +2411,15 @@ public class Launcher extends Activity {
             if ("NX_MAX_ANISO".equals(o.key) && v == null) {
                 v = "auto";
             }
+            if ("NX_PUSH_DESCRIPTORS".equals(o.key) && v == null) {
+                v = "auto";
+            }
+            if ("NX_STICK_SMOOTH".equals(o.key) && v == null) {
+                v = "1";
+            }
+            if ("NX_TOUCH_HAPTICS".equals(o.key) && v == null) {
+                v = "0";
+            }
             if ("NX_FPS_MODE".equals(o.key) && v == null && "1".equals(config.get("NX_SHOW_FPS"))) {
                 v = "simple";
             }
@@ -2414,6 +2467,8 @@ public class Launcher extends Activity {
             else if ("NX_TOUCH_HIDE".equals(o.key)
                     || "NX_TOUCH_SIZE".equals(o.key)
                     || "NX_TOUCH_OPACITY".equals(o.key)
+                    || "NX_STICK_SMOOTH".equals(o.key)
+                    || "NX_TOUCH_HAPTICS".equals(o.key)
                     || "NX_STICK_SENSITIVITY".equals(o.key)
                     || "NX_CAMERA_SENSITIVITY".equals(o.key)) enabled = touchOn;
 
@@ -2634,6 +2689,7 @@ public class Launcher extends Activity {
             tell(t("Partidas importadas", "Saves imported"),
                     Lang.f("%d archivos (%s). Ábrelas desde Cargar partida.", "%d files (%s). Open them from Load Game.",
                             r.files, slots) + kept);
+            showSaveStatus();
         } catch (Exception e) {
             tell(t("No se pudo importar", "Import failed"), String.valueOf(e.getMessage()));
         }
@@ -2641,20 +2697,154 @@ public class Launcher extends Activity {
 
     void exportSaves() {
         try {
-            File out = SaveFiles.export();
+            final File out = SaveFiles.export();
             if (out != null) {
                 android.media.MediaScannerConnection.scanFile(this, new String[] {out.getPath()}, null, null);
             }
             if (out == null) {
                 tell(t("No hay partidas", "No saves"), t("Todavía no hay partidas guardadas.", "There are no saves yet."));
             } else {
-                tell(t("Partidas exportadas", "Saves exported"),
+                P5Views.showMessageDialog(this,
+                        t("Partidas exportadas", "Saves exported"),
                         Lang.f("Guardadas en Descargas/%s. Se importan tal cual con el botón Importar.",
-                                "Saved to Download/%s. Use Import to restore.", out.getName()));
+                                "Saved to Download/%s. Use Import to restore.", out.getName()),
+                        t("COMPARTIR", "SHARE"),
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                shareSaveZip(out);
+                            }
+                        },
+                        null, null,
+                        "OK");
             }
         } catch (Exception e) {
             tell(t("No se pudo exportar", "Export failed"), String.valueOf(e.getMessage()));
         }
+    }
+
+    void shareSaveZip(File out) {
+        try {
+            Uri zipUri = Uri.parse("content://" + getPackageName() + ".logprovider" + out.getAbsolutePath());
+            Intent share = new Intent(Intent.ACTION_SEND);
+            share.setType("application/zip");
+            share.putExtra(Intent.EXTRA_STREAM, zipUri);
+            share.putExtra(Intent.EXTRA_SUBJECT, out.getName());
+            share.setClipData(ClipData.newRawUri("Save Backup", zipUri));
+            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(share, t("Compartir copia de partidas", "Share save backup")));
+        } catch (Exception e) {
+            Toast.makeText(this, t("Error al compartir: " + e.getMessage(),
+                    "Error sharing: " + e.getMessage()), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    void showSaveStatus() {
+        if (saveSub == null && saveBackupSub == null) return;
+        if (!hasAccess()) {
+            if (saveSub != null) saveSub.setText(t("Requiere permiso de almacenamiento", "Storage permission required"));
+            if (saveBackupSub != null) saveBackupSub.setText(t("Requiere permiso de almacenamiento", "Storage permission required"));
+            return;
+        }
+        int slots = SaveFiles.countSlots();
+        List<File> backups = SaveFiles.listBackups();
+        if (saveSub != null) {
+            if (slots > 0) {
+                saveSub.setText(Lang.f("%d ranura(s) guardadas · importar ZIP/carpeta o exportar",
+                        "%d save slot(s) · import ZIP/folder or export to Download", slots));
+            } else if (SaveFiles.hasFiles(SaveFiles.saveDir())) {
+                saveSub.setText(t("Solo datos del sistema · importar ZIP/carpeta o exportar",
+                        "System data only · import ZIP/folder or export to Download"));
+            } else {
+                saveSub.setText(t("Sin partidas todavía · importa desde ZIP/carpeta",
+                        "No saves yet · import ZIP/folder (JKSV / Checkpoint)"));
+            }
+        }
+        if (saveBackupSub != null) {
+            if (backups.isEmpty()) {
+                saveBackupSub.setText(t("Sin copias locales · guarda instantáneas en user/save_backup_*",
+                        "No local backups · creates instant snapshots in user/save_backup_*"));
+            } else {
+                String latest = backups.get(0).getName().replace("save_backup_", "");
+                saveBackupSub.setText(Lang.f("%d copia(s) local(es) · última %s",
+                        "%d local backup(s) · latest %s", backups.size(), latest));
+            }
+        }
+    }
+
+    void quickBackupSaves() {
+        try {
+            String name = SaveFiles.backup();
+            showSaveStatus();
+            if (name == null) {
+                tell(t("No hay partidas", "No saves"),
+                        t("Todavía no hay partidas guardadas para respaldar.", "There are no saves to back up yet."));
+            } else {
+                Toast.makeText(this,
+                        Lang.f("Copia guardada en user/%s", "Backup saved to user/%s", name),
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            tell(t("Error al respaldar", "Backup failed"), String.valueOf(e.getMessage()));
+        }
+    }
+
+    void askRestoreBackup() {
+        final List<File> backups = SaveFiles.listBackups();
+        if (backups.isEmpty()) {
+            tell(t("Sin copias locales", "No local backups"),
+                    t("No hay copias de seguridad en user/save_backup_*. Pulsa RESPALDAR primero.",
+                            "No backups found in user/save_backup_*. Tap BACKUP first."));
+            return;
+        }
+        String[] labels = new String[backups.size()];
+        for (int i = 0; i < backups.size(); i++) {
+            File b = backups.get(i);
+            String stamp = b.getName().replace("save_backup_", "");
+            int slots = SaveFiles.countSlots(b);
+            labels[i] = stamp + "  (" + Lang.f("%d ranuras", "%d slots", slots) + ")";
+        }
+        P5Views.showPickerDialog(this, t("Restaurar copia local", "Restore Local Backup"), labels, 0,
+                new P5Views.OnModalPick() {
+                    @Override
+                    public void onPick(int index) {
+                        if (index < 0 || index >= backups.size()) return;
+                        final File chosen = backups.get(index);
+                        final String stamp = chosen.getName().replace("save_backup_", "");
+                        P5Views.showMessageDialog(Launcher.this,
+                                t("Confirmar restauración", "Confirm Restore"),
+                                Lang.f("Restaurar la copia %s en user/save. Tus partidas actuales se respaldan automáticamente antes.",
+                                        "Restore backup %s into user/save. Your current saves are automatically backed up first.", stamp),
+                                t("RESTAURAR", "RESTORE"),
+                                new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            SaveFiles.Result r = SaveFiles.restoreBackup(chosen);
+                                            showSaveStatus();
+                                            if (r == null) {
+                                                tell(t("No se pudo restaurar", "Restore failed"),
+                                                        t("La copia seleccionada está vacía.", "Selected backup is empty."));
+                                                return;
+                                            }
+                                            String slots = r.slots.isEmpty()
+                                                    ? t("solo ajustes del sistema", "system settings only")
+                                                    : Lang.f("ranuras %s", "slots %s", android.text.TextUtils.join(", ", r.slots));
+                                            String kept = r.backup == null ? ""
+                                                    : Lang.f("\n\nTus partidas anteriores quedaron en user/%s.",
+                                                            "\n\nYour previous saves were backed up to user/%s.", r.backup);
+                                            tell(t("Copia restaurada", "Backup restored"),
+                                                    Lang.f("%d archivos restaurados (%s).", "%d files restored (%s).",
+                                                            r.files, slots) + kept);
+                                        } catch (Exception e) {
+                                            tell(t("No se pudo restaurar", "Restore failed"), String.valueOf(e.getMessage()));
+                                        }
+                                    }
+                                },
+                                null, null,
+                                t("CANCELAR", "CANCEL"));
+                    }
+                });
     }
 
     void askAccess() {
@@ -2736,9 +2926,10 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS"}) config.remove(k);
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS", "NX_STICK_RECENTER", "NX_TOUCH_CAM_MODE", "NX_SKIP_INTRO"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
         if ("auto".equals(config.get("NX_MALI_TRILINEAR"))) config.remove("NX_MALI_TRILINEAR");
+        if ("auto".equals(config.get("NX_PUSH_DESCRIPTORS"))) config.remove("NX_PUSH_DESCRIPTORS");
         final String sharpMode = config.get("SHARPEN_MODE");
         config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
         config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
@@ -2787,6 +2978,7 @@ public class Launcher extends Activity {
         }
         showShaderCache();
         showShaderPakStatus();
+        showSaveStatus();
     }
 
     void showShaderPakStatus() {

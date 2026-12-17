@@ -479,9 +479,11 @@ GpuImage* image_of(uint64_t guest) {
     bool widened = t->format == 0x1 && t->pool_swizzle == 0x02010101u;
     if (share && t->memory && (old_rule ? t->pool_swizzle == 0 : !widened))
         if (auto it = g_live_images.find(key); it != g_live_images.end()) {
-            if (auto shared = it->second.lock(); shared && shared->image && !shared->alpha_from_r && !shared->evicted &&
-                                                 (shared->last_memory == 0 || shared->last_memory == t->memory) &&
-                                                 !(shared->retired && (shared->rendered || shared->texels))) {
+            auto shared = it->second.lock();
+            if (shared && shared->image && !shared->alpha_from_r && !shared->evicted &&
+                (shared->last_memory == 0 || shared->last_memory == t->memory) &&
+                shared->nvn_format == t->format &&
+                !(shared->retired && (shared->rendered || shared->texels))) {
                 if (shared->in_free_pool) claim_free_image(shared);
                 static uint64_t shares = 0;
                 if (++shares % 1000 == 1) log("nvn/vk: %llu textures shared an image with another", (unsigned long long)shares);
@@ -505,10 +507,18 @@ GpuImage* image_of(uint64_t guest) {
                 }
                 return shared.get();
             }
-            if (it->second.expired()) g_live_images.erase(it);
+            if (!shared || shared->evicted || (shared->last_memory != 0 && shared->last_memory != t->memory) ||
+                shared->nvn_format != t->format) {
+                g_live_images.erase(it);
+            }
         }
     if (!drs_tgt) {
-        if ((t->image = reuse_image(*t))) return t->image.get();
+        if ((t->image = reuse_image(*t))) {
+            t->image->last_memory = t->memory;
+            t->image->nvn_format = t->format;
+            if (t->memory) g_live_images[key] = t->image;
+            return t->image.get();
+        }
     }
     auto img = create_gpu_image_for_texture(*t, guest, key, /*allow_pool=*/true);
     if (!img) return nullptr;
@@ -705,7 +715,8 @@ void trim_idle_images() {
     auto prune_live_map = [] {
         for (auto it = g_live_images.begin(); it != g_live_images.end();) {
             auto s = it->second.lock();
-            if (!s || s->evicted)
+            if (!s || s->evicted || (s->last_memory != 0 && s->last_memory != it->first.memory) ||
+                s->nvn_format != it->first.format)
                 it = g_live_images.erase(it);
             else
                 ++it;

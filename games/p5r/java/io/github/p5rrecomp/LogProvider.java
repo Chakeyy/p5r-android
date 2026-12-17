@@ -22,6 +22,8 @@ public class LogProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
+        String p = uri != null ? uri.getPath() : null;
+        if (p != null && p.toLowerCase(java.util.Locale.ROOT).endsWith(".zip")) return "application/zip";
         return "text/plain";
     }
 

@@ -158,6 +158,7 @@ struct Bound {
     VkFormat last_depth_format = VK_FORMAT_MAX_ENUM;
     uint32_t last_color_count = UINT32_MAX;
     uint32_t last_ufloat_colors = UINT32_MAX;
+    uint8_t last_blendable_mask = 0xFF;
     VkExtent2D last_pass_extent{};
 } g_bound;
 uint64_t g_state_set = 0, g_state_kept = 0;  // state commands recorded and left out, for the log
@@ -1198,6 +1199,7 @@ static bool s_cached_c0_is_bgra8_rt = false;
 static bool s_cached_c0_is_rgba8_screen_ui = false;
 static VkFormat s_cached_color_formats[8] = {};
 static uint32_t s_cached_ufloat_colors = 0;
+static uint8_t s_cached_blendable_mask = 0xFF;
 static VkFormat s_cached_depth_format = VK_FORMAT_UNDEFINED;
 static uint64_t s_cached_formats_hash = 0;
 static Targets s_cached_format_targets{};
@@ -1288,6 +1290,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
         b.last_keep_alpha_depthless == keep_alpha_depthless &&
         b.last_depth_format == s_cached_depth_format && b.last_color_count == cnt &&
         b.last_ufloat_colors == s_cached_ufloat_colors &&
+        b.last_blendable_mask == s_cached_blendable_mask &&
         same_bytes(b.viewport, vp) && same_bytes(b.scissor, sc)) {
         return;
     }
@@ -1305,6 +1308,7 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     b.last_depth_format = s_cached_depth_format;
     b.last_color_count = cnt;
     b.last_ufloat_colors = s_cached_ufloat_colors;
+    b.last_blendable_mask = s_cached_blendable_mask;
     b.last_pass_extent = g_pass_extent;
     auto differs = [&](bool d) { return (all || d) ? (g_state_set++, true) : (g_state_kept++, false); };
 
@@ -1421,7 +1425,8 @@ void set_dynamic(VkCommandBuffer cb, const VkViewport& vp, const VkRect2D& sc, c
     if (cnt > 0) {
         if (dc.color_blend_enable) {
             VkBool32 en[8];
-            for (uint32_t k = 0; k < cnt; k++) en[k] = s.color.blend_enable[k] ? VK_TRUE : VK_FALSE;
+            for (uint32_t k = 0; k < cnt; k++)
+                en[k] = (s.color.blend_enable[k] && ((s_cached_blendable_mask >> k) & 1u)) ? VK_TRUE : VK_FALSE;
             if (differs(b.blend_enable_count != cnt || std::memcmp(b.blend_enable, en, cnt * sizeof(VkBool32)) != 0)) {
                 dc.set_color_blend_enable(cb, 0, cnt, en);
                 std::memcpy(b.blend_enable, en, cnt * sizeof(VkBool32));
@@ -2125,13 +2130,16 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         ((used_detached || cur_t_ver != s_format_targets_ver) &&
          std::memcmp(&s_cached_format_targets, &tt, sizeof tt) != 0)) {
         uint32_t uf = 0;
+        uint8_t bm = 0;
         const uint32_t n_col = std::min<uint32_t>(tt.color_count, 8);
         for (uint32_t k = 0; k < n_col; k++) {
             GpuImage* img = tt.colors[k] ? image_of(tt.colors[k]) : nullptr;
             s_cached_color_formats[k] = img ? view_format(*img, tt.views.format[k]) : unused_slot_format();
             if (img && (img->nvn_format == 0x3f || tt.views.format[k] == 0x3f)) uf |= 1u << k;  // G4
+            if (format_can_blend(s_cached_color_formats[k])) bm |= uint8_t(1u << k);
         }
         s_cached_ufloat_colors = uf;
+        s_cached_blendable_mask = bm;
         GpuImage* dimg = tt.depth ? image_of(tt.depth) : nullptr;
         s_cached_depth_format = dimg && dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT ? dimg->format : VK_FORMAT_UNDEFINED;
         uint64_t fh = (uint64_t(n_col) << 56) | (uint64_t(uf) << 48) | uint64_t(uint32_t(s_cached_depth_format));
@@ -2490,6 +2498,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         g_bound.last_depth_format == s_cached_depth_format &&
         g_bound.last_color_count == std::min<uint32_t>(tt.color_count, 8) &&
         g_bound.last_ufloat_colors == s_cached_ufloat_colors &&
+        g_bound.last_blendable_mask == s_cached_blendable_mask &&
         g_bound.last_pass_extent.width == g_pass_extent.width &&
         g_bound.last_pass_extent.height == g_pass_extent.height &&
         g_bound.last_uw_wide == g_uw_wide &&

@@ -24,7 +24,7 @@ final class P5Feedback {
 
     private static boolean initialized = false;
     private static boolean sfxEnabled = true;
-    private static boolean hapticsEnabled = true;
+    private static boolean hapticsEnabled = false;
     private static final AudioTrack[] tracks = new AudioTrack[SFX_COUNT];
     private static Vibrator cachedVibrator;
 

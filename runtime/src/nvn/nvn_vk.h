@@ -150,7 +150,9 @@ bool is_xclipse();
 bool is_mali();
 bool is_mali_legacy_driver();
 bool is_adreno();
+bool is_adreno_6xx_or_older();
 bool is_adreno_8xx();
+bool is_turnip();
 bool is_powervr();
 bool gpu_require_subgroup32();  // compute pipelines pin the subgroup size to 32 (nvn_pipeline.cpp)
 bool gpu_is_integrated();  // the device in use is an integrated GPU (set when the device is made)
@@ -311,7 +313,9 @@ bool pipelined();  // NX_PIPELINED: fences not waited for, write-backs copied be
 void log_device_caps(VkPhysicalDevice physical, const std::vector<VkExtensionProperties>& extensions);
 uint32_t upload_memory_type(uint32_t bits);
 bool native_r11g11b10();
-bool ubwc_flags();  // MUTABLE_FORMAT only with a format list (nvn_caps.cpp; Android)  // NVN 0x3f as B10G11R11_UFLOAT (nvn_caps.cpp; Android)  // the upload ring's memory type (nvn_caps.cpp)
+bool ubwc_flags();  // MUTABLE_FORMAT only with a format list (nvn_caps.cpp; Android)
+bool format_can_blend(VkFormat f);
+extern std::atomic<uint64_t> g_replay_presents;
 void frame_init(VkCommandPool pool, uint32_t family, VkBuffer ring, uint8_t* ring_ptr, uint64_t ring_size);
 VkCommandBuffer frame_begin(bool replay);  // NX_ASYNC_GPU, replay: submits with write-backs retired first
 VkSemaphore frame_acquire_semaphore();

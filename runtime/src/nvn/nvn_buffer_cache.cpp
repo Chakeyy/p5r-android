@@ -454,7 +454,7 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
 
     static const bool time_hash = std::getenv("NX_BUFFER_CACHE_STATS") != nullptr;
     static const bool verify = std::getenv("NX_BUFFER_CACHE_VERIFY") != nullptr;
-    const uint64_t cur_frame = g_frame.load(std::memory_order_relaxed) + 1;
+    const uint64_t cur_frame = g_replay_presents.load(std::memory_order_relaxed) + 1;
 
     PageChurn& pc = g_page_churn[page_churn_index(p)];
 

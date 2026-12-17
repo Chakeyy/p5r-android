@@ -163,10 +163,12 @@ bool init() {
     VkPhysicalDeviceProperties props{};
     p_vkGetPhysicalDeviceProperties(g_physical, &props);
     g_device_props = props;
-    if (is_xclipse()) log("nvn/vk: Samsung Xclipse GPU detected (forcing CPU BC texture decode for compatibility)");
+    if (is_xclipse()) log("nvn/vk: Samsung Xclipse GPU detected (forcing CPU BC texture decode and disabling EDS3 for compatibility)");
     if (is_mali()) log("nvn/vk: ARM Mali GPU detected");
+    if (is_turnip()) log("nvn/vk: Mesa Turnip driver detected (safe RGBA16F HDR and UBWC format lists disabled)");
+    else if (is_adreno_6xx_or_older()) log("nvn/vk: Qualcomm Adreno 6xx stock driver detected (safe RGBA16F HDR, D32S8 depth, and UBWC format lists disabled)");
     if (is_adreno_8xx()) log("nvn/vk: Qualcomm Adreno 8xx GPU detected (disabling chunked submits to avoid battle hang)");
-    if (is_powervr()) log("nvn/vk: PowerVR GPU detected (pipelines with an unused colour slot skip the pipeline cache)");
+    if (is_powervr()) log("nvn/vk: PowerVR GPU detected (safe RGBA16F HDR, sync pipelines, EDS3/UBWC/push-desc disabled, unused-slot cache skip)");
     p_vkGetPhysicalDeviceMemoryProperties(g_physical, &g_memory);
 #if defined(__ANDROID__)
     // All Android mobile SoCs (Mali, Adreno, PowerVR) share system memory with the CPU.
@@ -319,7 +321,7 @@ bool init() {
     // disappearing geometry): default to static pipelines unless explicitly overridden via NX_DYNAMIC_STATE=1.
     const char* dyn_env = std::getenv("NX_DYNAMIC_STATE");
     const bool want_dyn = (dyn_env && dyn_env[0]) ? (dyn_env[0] != '0') : !is_mali_legacy_driver();
-    const bool want_eds3 = want_dyn && !is_powervr() && !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
+    const bool want_eds3 = want_dyn && !is_powervr() && !is_xclipse() && !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
     const bool has_eds1_ext = has_extension(dext, "VK_EXT_extended_dynamic_state");
     const bool has_eds2_ext = has_extension(dext, "VK_EXT_extended_dynamic_state2");
     const bool has_eds3_ext = has_extension(dext, "VK_EXT_extended_dynamic_state3");
@@ -742,6 +744,20 @@ bool is_mali_legacy_driver() { return g_mali_legacy_driver; }
 bool is_adreno() {
     return std::strstr(g_device_props.deviceName, "Adreno") != nullptr || g_device_props.vendorID == 0x5143;
 }
+bool is_turnip() {
+    std::string name = g_device_props.deviceName;
+    for (char& c : name) c = std::tolower(static_cast<unsigned char>(c));
+    return name.find("turnip") != std::string::npos || name.find("freedreno") != std::string::npos ||
+           name.find("purplevk") != std::string::npos;
+}
+bool is_adreno_6xx_or_older() {
+    std::string name = g_device_props.deviceName;
+    for (char& c : name) c = std::tolower(static_cast<unsigned char>(c));
+    size_t pos = name.find("adreno");
+    if (pos == std::string::npos) return false;
+    while (pos < name.size() && !std::isdigit(static_cast<unsigned char>(name[pos]))) pos++;
+    return pos < name.size() && name[pos] >= '1' && name[pos] <= '6';
+}
 bool is_powervr() {
     return std::strstr(g_device_props.deviceName, "PowerVR") != nullptr || g_device_props.vendorID == 0x1010;
 }
@@ -1025,6 +1041,8 @@ void present_headless(uint64_t texture) {
     drs_step_frame();
 }
 
+std::atomic<uint64_t> g_replay_presents{0};
+
 uint64_t picture_latency_ns() { return g_picture_latency.load(std::memory_order_relaxed); }
 
 void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
@@ -1159,6 +1177,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
             }
     }
     plat::frame_presented();  // cores, CPU time, present intervals (frame_stats.cpp)
+    g_replay_presents.fetch_add(1, std::memory_order_relaxed);
     // SUBOPTIMAL re-makes the swapchain only when the surface size changed: Android returns it for every present when
     // the swapchain's transform is not the display's (a Galaxy S23 did for Hades), a rebuild per frame.
     bool remake = r == VK_ERROR_OUT_OF_DATE_KHR;

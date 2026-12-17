@@ -163,6 +163,21 @@ bool stick_smooth_enabled() {
     return on;
 }
 
+int touch_haptics_level() {
+    static const int lvl = [] {
+        const char* e = std::getenv("NX_TOUCH_HAPTICS");
+        return e ? std::clamp(std::atoi(e), 0, 2) : 0;
+    }();
+    return lvl;
+}
+
+void fire_touch_haptic(bool subtle) {
+    const int lvl = touch_haptics_level();
+    if (lvl <= 0) return;
+    if (lvl == 1) touch_haptic(subtle ? 12u : 16u, subtle ? 130 : 155);
+    else touch_haptic(subtle ? 18u : 26u, subtle ? 185 : 225);
+}
+
 // Velocity-adaptive dt-invariant EMA (One-Euro style): smooths capacitive thumb jitter at slow/steady
 // motion (tau = 32 ms) while snapping near-instantly on fast flicks/reversals (tau = 6 ms).
 void advance_touch_smooth(Touch& t, uint64_t now, float radius) {
@@ -394,11 +409,13 @@ int32_t on_input(android_app*, AInputEvent* e) {
                 }
             }
             const bool is_dpad = (b & (kUp | kDown | kLeft | kRight)) != 0;
+            if (b) fire_touch_haptic(false);
             if (b || stick) g_touches.push_back({id, x, y, x, y, x, y, now, stick, b, now, is_dpad});
         } else {
             bool left = x < g_w * 0.5f;
-            g_touches.push_back({id, x, y, x, y, x, y, now, left ? kLeftStick : kNoStick,
-                                 left ? 0 : touch_button(x, y), now, false});
+            const uint64_t b = left ? 0 : touch_button(x, y);
+            if (b) fire_touch_haptic(false);
+            g_touches.push_back({id, x, y, x, y, x, y, now, left ? kLeftStick : kNoStick, b, now, false});
         }
     } else if (kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_POINTER_UP ||
                kind == AMOTION_EVENT_ACTION_CANCEL) {
@@ -433,12 +450,14 @@ int32_t on_input(android_app*, AInputEvent* e) {
                     if (t.stick != kNoStick) {
                         advance_touch_smooth(t, now, radius);
                     } else {
+                        const uint64_t prev_b = t.button;
                         if (drawn) {
                             t.button = t.is_dpad ? touch_hit_dpad_slide(t.x / g_w, t.y / g_h, g_w / g_h)
                                                  : touch_hit(t.x / g_w, t.y / g_h, g_w / g_h);
                         } else {
                             t.button = touch_button(t.x, t.y);
                         }
+                        if (t.is_dpad && t.button != prev_b && t.button != 0) fire_touch_haptic(true);
                     }
                 }
         }

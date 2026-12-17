@@ -15,6 +15,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -105,6 +107,60 @@ final class SaveFiles {
         String name = "save_backup_" + stamp();
         copyTree(src, new File(Launcher.dataDir(), "user/" + name));
         return name;
+    }
+
+    static int countSlots(File dir) {
+        File[] kids = dir != null ? dir.listFiles() : null;
+        if (kids == null) return 0;
+        int n = 0;
+        for (File k : kids) {
+            if (k.isDirectory() && k.getName().matches("DATA\\d\\d") && hasFiles(k)) n++;
+        }
+        return n;
+    }
+
+    static int countSlots() { return countSlots(saveDir()); }
+
+    static List<File> listBackups() {
+        List<File> out = new ArrayList<>();
+        File userDir = new File(Launcher.dataDir(), "user");
+        File[] kids = userDir.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory() && k.getName().startsWith("save_backup_") && hasFiles(k)) out.add(k);
+            }
+        }
+        Collections.sort(out, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                return b.getName().compareTo(a.getName());
+            }
+        });
+        return out;
+    }
+
+    private static void restoreTree(File from, String relPrefix, Result r) throws IOException {
+        File[] kids = from.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            String rel = relPrefix.isEmpty() ? k.getName() : (relPrefix + "/" + k.getName());
+            if (k.isDirectory()) {
+                restoreTree(k, rel, r);
+            } else {
+                try (InputStream in = new FileInputStream(k)) {
+                    write(r, rel, in);
+                }
+            }
+        }
+    }
+
+    /** Restores a local user/save_backup_* snapshot into user/save after backing up current saves first. */
+    static Result restoreBackup(File backupDir) throws IOException {
+        if (backupDir == null || !backupDir.isDirectory() || !hasFiles(backupDir)) return null;
+        Result r = new Result();
+        r.backup = backup();
+        restoreTree(backupDir, "", r);
+        return r;
     }
 
     static void write(Result r, String rel, InputStream in) throws IOException {

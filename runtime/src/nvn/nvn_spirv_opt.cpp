@@ -640,7 +640,9 @@ bool optimize_spirv_dce(std::vector<uint32_t>& words) {
                     const size_t cidx = def_inst[w[3]];
                     const auto& cins = insts[cidx];
                     const uint32_t elem_k = w[4];
+                    const uint32_t ct = work[cins.off + 1];
                     if (cins.op == 80 && cidx < idx && !dead_inst[cidx] && 3u + elem_k < cins.wc &&
+                        ct < bound && (vec_len[ct] == 0 || cins.wc == 3u + vec_len[ct]) &&
                         dominates(bb_of[cidx], fr.bb)) {
                         const uint32_t elem_id = resolve_id(work[cins.off + 3u + elem_k]);
                         if (value_available(elem_id, idx, fr.bb, w[1])) folded = elem_id;
@@ -690,13 +692,14 @@ bool optimize_spirv_dce(std::vector<uint32_t>& words) {
                     }
                     if (ok_id && value_available(base_vec, idx, fr.bb, w[1])) folded = base_vec;
                 } else if (ins.op == 79 && w[1] < bound && vec_len[w[1]] >= 2 && ins.wc == 5u + vec_len[w[1]]) {
-                    // Identity OpVectorShuffle(v1, v2, 0..N-1) -> v1 or (N..2N-1) -> v2
+                    // Identity OpVectorShuffle(v1, v2, 0..N-1) -> v1 or (N1..N1+N-1) -> v2
                     const uint32_t n = vec_len[w[1]];
+                    const uint32_t n1 = (w[3] < bound && res_type[w[3]] < bound) ? vec_len[res_type[w[3]]] : 0u;
                     bool id_v1 = (w[3] < bound && res_type[w[3]] == w[1]);
-                    bool id_v2 = (w[4] < bound && res_type[w[4]] == w[1]);
+                    bool id_v2 = (n1 > 0 && w[4] < bound && res_type[w[4]] == w[1]);
                     for (uint32_t k = 0; k < n && (id_v1 || id_v2); k++) {
                         if (w[5 + k] != k) id_v1 = false;
-                        if (w[5 + k] != n + k) id_v2 = false;
+                        if (w[5 + k] != n1 + k) id_v2 = false;
                     }
                     if (id_v1 && value_available(w[3], idx, fr.bb, w[1])) folded = w[3];
                     else if (id_v2 && value_available(w[4], idx, fr.bb, w[1])) folded = w[4];

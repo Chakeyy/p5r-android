@@ -666,7 +666,8 @@ void write_texels(CPU& c, uint64_t row_stride, uint64_t image_stride) {
     ViewInfo v = read_view(c, c.x[1]);
     Texture::TexelWrite w;
     w.level = v.base_level;
-    w.x = ld<uint32_t>(region), w.y = ld<uint32_t>(region + 4), w.z = ld<uint32_t>(region + 8);
+    w.x = ld<uint32_t>(region), w.y = ld<uint32_t>(region + 4),
+    w.z = ld<uint32_t>(region + 8) + (t->target == 2 ? 0u : v.min_layer);
     w.w = ld<uint32_t>(region + 12), w.h = ld<uint32_t>(region + 16), w.d = std::max(1u, ld<uint32_t>(region + 20));
     uint32_t bw = 1, bh = 1, bytes = 4;
     format_block(t->format, bw, bh, bytes);

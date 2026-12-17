@@ -394,9 +394,22 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             p.limits.maxDescriptorSetUniformBuffersDynamic);
         return p.limits.maxDescriptorSetUniformBuffersDynamic;
     }();
-    const bool use_push_set0 =
-        vk_push_descriptor_enabled() && !sets[0].empty() &&
-        sets[0].size() <= std::min<uint32_t>(vk_max_push_descriptors(), 32u);
+    bool use_push_set0 = vk_push_descriptor_enabled() && !sets[0].empty();
+    if (use_push_set0) {
+        const uint32_t max_push = std::min<uint32_t>(vk_max_push_descriptors(), 32u);
+        uint32_t total_push_desc = 0;
+        for (const auto& [n, b] : sets[0]) {
+            if (b.descriptorCount != 1) {
+                use_push_set0 = false;
+                break;
+            }
+            total_push_desc += b.descriptorCount;
+            if (total_push_desc > max_push) {
+                use_push_set0 = false;
+                break;
+            }
+        }
+    }
     if (use_push_set0) {
         pl.push_set0 = true;
     } else {
@@ -587,7 +600,7 @@ Pool& pool() {
         const char* e = std::getenv("NX_PIPE_THREADS");
         unsigned hw = std::thread::hardware_concurrency();
         unsigned n = e ? unsigned(std::atoi(e))
-                       : (is_mali() ? 2u : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u));
+                       : (is_powervr() ? 1u : is_mali() ? 2u : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u));
         pl->threads = std::min(n, 8u);
         for (unsigned i = 0; i < pl->threads; i++)
             std::thread([pl] {
@@ -726,7 +739,7 @@ std::atomic<int> g_async_pipelines_mode{-1};
 void refresh_async_pipelines_env() {
     int mode =
 #if defined(__ANDROID__)
-        2;
+        is_powervr() ? 0 : 2;
 #else
         0;
 #endif
@@ -1195,7 +1208,10 @@ std::unique_ptr<PipeBuild> prepare_graphics_pipeline(const PipelineKey& key, con
 
     VkPipelineColorBlendAttachmentState(&att)[8] = B.att;
     for (uint32_t k = 0; k < key.color_count; k++) {
-        att[k].blendEnable = (!dc.color_blend_enable && key.color.blend_enable[k]) ? VK_TRUE : VK_FALSE;
+        att[k].blendEnable =
+            (!dc.color_blend_enable && key.color.blend_enable[k] && format_can_blend(key.color_formats[k]))
+                ? VK_TRUE
+                : VK_FALSE;
         if (!dc.color_blend_equation) {
             const bool ufloat = (key.ufloat_colors >> k & 1) && !ufloat_raw();
             const VkColorBlendEquationEXT eq = vk_blend_equation(key.blend[k], ufloat);

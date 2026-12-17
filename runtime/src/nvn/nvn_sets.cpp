@@ -1612,7 +1612,9 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             if (b.set == 1 && b.nvn.source != NvnSource::StorageBuffer) set1_has_non_ssbo = true;
             if (d.push_set0 && b.set == 0) {
                 if (b.binding == 0 && b.nvn.source == NvnSource::SupportBuffer && (d.push0_seen_mask & 1ull)) continue;
-                if (b.nvn.source == NvnSource::StorageBuffer || b.nvn.source == NvnSource::Unknown)
+                if (b.nvn.source == NvnSource::StorageBuffer || b.nvn.source == NvnSource::DriverConstants ||
+                    b.nvn.source == NvnSource::Unknown ||
+                    (b.nvn.source == NvnSource::ConstantData && !s->control_ready.load(std::memory_order_acquire)))
                     set0_cacheable = false;
             }
             VkDescriptorBufferInfo info{};
