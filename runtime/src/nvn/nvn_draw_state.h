@@ -111,6 +111,7 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
 bool is_buffer_cache_buffer(VkBuffer buf);
 uint64_t cache_evict_epoch();
 void cache_evict_address(const uint8_t* p);
+void cache_evict_range(const uint8_t* p, uint64_t size);
 void cache_begin_submit();  // frees the copies retired submits read
 void cache_log();
 void dedup_reset();                                     // at each submit

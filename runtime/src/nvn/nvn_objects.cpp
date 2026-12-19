@@ -207,12 +207,15 @@ void MemoryPoolFinalize(CPU& c) {
         return false;
 #endif
     }();
-    uint64_t rel_mem = 0, rel_sz = 0;
+    uint64_t rel_mem = 0, rel_sz = 0, pool_mem = 0, pool_sz = 0;
     if (auto* p = get<MemoryPool>(c.x[0])) {
+        pool_mem = p->memory, pool_sz = p->size;
         if (release_gpu_pools && (p->flags & 0x7u) == 1u && p->memory && p->size >= (64ull << 20))
             rel_mem = p->memory, rel_sz = p->size;
         pool_unregister(p), command_memory_released(p->gpu, p->size);
     }
+    if (pool_mem && pool_sz)
+        frame_cancel_late_write_backs(reinterpret_cast<const uint8_t*>(pool_mem), pool_sz);
     destroy(c.x[0]);
     if (rel_mem && rel_sz) plat::release_pages(rel_mem, rel_sz);
 }
@@ -319,6 +322,8 @@ void BufferInitialize(CPU& c) {  // NVNboolean (NVNbuffer*, const NVNbufferBuild
         b.memory = pool_host(*p, b.offset);
         b.gpu = p->gpu + b.offset;
     }
+    if (b.memory && b.size)
+        frame_cancel_late_write_backs(reinterpret_cast<const uint8_t*>(b.memory), b.size);
     c.x[0] = 1;
 }
 
@@ -454,22 +459,29 @@ void TextureInitialize(CPU& c) {  // NVNboolean (NVNtexture*, const NVNtextureBu
         t.memory = pool_host(*p, t.offset);
         t.gpu = p->gpu + t.offset;
     }
+    if (t.stride && t.memory) t.linear_alive = std::make_shared<std::atomic<bool>>(true);
     if (g_trace || trace_textures())
         log("nvn: texture %llx: memory %llx target %u format %#x %ux%ux%u levels %u samples %u flags %x size %llx block height %u "
             "swizzle %u%u%u%u", (unsigned long long)guest, (unsigned long long)t.memory, t.target, t.format, t.width, t.height, t.depth, t.levels,
             t.samples, t.flags, (unsigned long long)t.storage_size, t.block_height_gobs, t.swizzle[0], t.swizzle[1],
             t.swizzle[2], t.swizzle[3]);
+    uint64_t cancel_mem = 0, cancel_sz = 0;
     if (!old) {
         std::lock_guard lk(objects_lock());
         note_replaced(guest);
         if (auto o = objects().find(guest); o != objects().end())
-            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev && prev->image && !prev->image->rendered)
-                prev->image->retired = true;
+            if (auto* prev = dynamic_cast<Texture*>(o->second.get())) {
+                if (prev->image && !prev->image->rendered) prev->image->retired = true;
+                if (prev->linear_alive) prev->linear_alive->store(false, std::memory_order_release);
+                if (prev->stride && prev->memory) cancel_mem = prev->memory, cancel_sz = prev->storage_size ? prev->storage_size : 1;
+            }
         keep_for_slots(guest);
         hand_image_to_snapshots(guest);
         pool_textures()[t.pool].insert(guest);
         publish_locked(guest, std::move(fresh));
     }
+    if (cancel_mem && cancel_sz)
+        frame_cancel_late_write_backs(reinterpret_cast<const uint8_t*>(cancel_mem), cancel_sz);
     c.x[0] = 1;
 }
 
@@ -548,22 +560,31 @@ void TextureFinalize(CPU& c) {
     uint64_t guest = c.x[0];
     if (trace_textures()) log("nvn: texture %llx finalized", (unsigned long long)guest);
     static const bool old = texture_race_old();
+    uint64_t cancel_mem = 0, cancel_sz = 0;
+    bool done_locked = false;
     {
         std::lock_guard lk(objects_lock());
         note_replaced(guest);  // a replay in flight keeps resolving it (#55)
         if (auto o = objects().find(guest); o != objects().end())
-            if (auto* prev = dynamic_cast<Texture*>(o->second.get()); prev && prev->image && !prev->image->rendered)
-                prev->image->retired = true;
+            if (auto* prev = dynamic_cast<Texture*>(o->second.get())) {
+                if (prev->image && !prev->image->rendered) prev->image->retired = true;
+                if (prev->linear_alive) prev->linear_alive->store(false, std::memory_order_release);
+                if (prev->stride && prev->memory) cancel_mem = prev->memory, cancel_sz = prev->storage_size ? prev->storage_size : 1;
+            }
         hand_image_to_snapshots(guest);
         uint64_t kept = keep_for_slots(guest);
         for (auto& [pool, set] : pool_textures()) set.erase(guest);
         expire_kept();
-        if (kept) return;
-        if (!old) {  // in the same section (#55)
+        if (kept) {
+            done_locked = true;
+        } else if (!old) {  // in the same section (#55)
             if (auto o = objects().find(guest); o != objects().end()) defer_object(std::move(o->second)), objects().erase(o);
-            return;
+            done_locked = true;
         }
     }
+    if (cancel_mem && cancel_sz)
+        frame_cancel_late_write_backs(reinterpret_cast<const uint8_t*>(cancel_mem), cancel_sz);
+    if (done_locked) return;
     destroy(guest);
 }
 

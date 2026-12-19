@@ -123,7 +123,10 @@ bool gpu_busy_profile_on() {
     return on;
 }
 
-bool gpu_busy_on() { return gpu_busy_profile_on() || g_hud_gpu_busy.load(std::memory_order_relaxed) || drs_enabled(); }
+bool gpu_busy_on() {
+    return gpu_busy_profile_on() || g_hud_gpu_busy.load(std::memory_order_relaxed) || drs_enabled() ||
+           replay::draw_trace_active();
+}
 
 void gpu_busy_set_hud_enabled(bool on) { g_hud_gpu_busy.store(on, std::memory_order_relaxed); }
 
@@ -174,7 +177,7 @@ void gpu_busy_part_begin(uint32_t slot, uint32_t part, VkCommandBuffer cb) {
 }
 
 void gpu_busy_part_end(uint32_t slot, uint32_t part, VkCommandBuffer cb) {
-    if (!gpu_busy_on() || slot >= kSlots || part >= kParts || !g_pools[slot]) return;
+    if (slot >= kSlots || part >= kParts || !g_pools[slot] || g_active_slot != slot) return;
     p_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_pools[slot], 2 * part + 1);
     g_active_slot = UINT32_MAX;
     g_open_pass = -1;
@@ -222,7 +225,7 @@ void gpu_busy_compute_end(VkCommandBuffer cb) {
 }
 
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay) {
-    if (!gpu_busy_on() || slot >= kSlots || !g_pools[slot] || !queued) return;
+    if (slot >= kSlots || !g_pools[slot] || !queued || (!gpu_busy_on() && !g_slot_traced[slot])) return;
     uint64_t first = UINT64_MAX, last = 0;
     double slot_parts_ms = 0.0;
     uint32_t slot_parts_n = 0;

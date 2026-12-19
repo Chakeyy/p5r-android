@@ -429,7 +429,7 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
             on = (e[0] == '1');
         } else {
 #if defined(__ANDROID__)
-            on = is_mali() && !is_mali_legacy_driver();
+            on = is_mali() && !is_mali_legacy_driver() && !is_panvk();
 #endif
         }
         if (!on) return 0u;
@@ -599,15 +599,16 @@ Pool& pool() {
         auto* pl = new Pool;
         const char* e = std::getenv("NX_PIPE_THREADS");
         unsigned hw = std::thread::hardware_concurrency();
+        const bool mali_low_tier = is_mali() && (is_mali_pre_csf() || plat::is_low_big_core_soc());
         unsigned n = e ? unsigned(std::atoi(e))
-                       : (is_powervr() ? 1u : is_mali() ? 2u : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u));
+                       : (is_powervr() ? 1u : mali_low_tier ? 2u : std::min(4u, hw > 2 ? std::max(2u, hw / 2) : 1u));
         pl->threads = std::min(n, 8u);
         for (unsigned i = 0; i < pl->threads; i++)
-            std::thread([pl] {
+            std::thread([pl, mali_low_tier] {
                 t_worker = true;
                 plat::set_thread_name("pipe-worker");
-                plat::pin_current_thread_to_little_cores("pipe-worker");
-                plat::set_thread_priority(is_mali() ? 4 : 0);
+                if (mali_low_tier || is_powervr()) plat::pin_current_thread_to_little_cores("pipe-worker");
+                plat::set_thread_priority(mali_low_tier ? 4 : (is_mali() ? 2 : 0));
                 for (;;) {
                     std::shared_ptr<PipeTask> t;
                     {
@@ -928,7 +929,7 @@ void pipeline_warm_step() {
         scan_budget = recs.size();
     }
     const bool fast_scan = scan_budget > 0;
-    const bool mali_pace = is_mali();
+    const bool mali_pace = is_mali() && (is_mali_pre_csf() || plat::is_low_big_core_soc());
     const size_t limit = mali_pace ? std::min<size_t>(recs.size(), 96)
                                    : (fast_scan ? std::min<size_t>(scan_budget, 256) : std::min<size_t>(recs.size(), 64));
     const size_t max_inflight = mali_pace ? 8 : (fast_scan ? 16 : 8);

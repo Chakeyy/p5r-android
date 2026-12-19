@@ -75,7 +75,31 @@ jobs:
           echo "apk_name=${APK_NAME}" >> $GITHUB_OUTPUT
           echo "artifact_name=${BASE_NAME}" >> $GITHUB_OUTPUT
 
+      - name: Upload APK to Private Rolling Release (ci-latest)
+        if: github.event.repository.private == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APK_NAME: ${{ steps.prep.outputs.apk_name }}
+        run: |
+          IS_PRIVATE=$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.private')
+          if [ "${IS_PRIVATE}" != "true" ]; then
+            echo "Refusing to upload ci-latest prerelease to non-private repo ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          if ! gh release view ci-latest >/dev/null 2>&1; then
+            gh release create ci-latest --target "${GITHUB_SHA}" --prerelease \
+              --title "CI Latest Builds (Private)" \
+              --notes "Rolling private CI APK builds (auto-pruned to latest 3 APKs)."
+          fi
+          gh release upload ci-latest "${APK_NAME}" --clobber
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/ci-latest" \
+            --jq '.assets | sort_by(.created_at) | reverse | .[3:] | .[].id' | \
+            while read -r aid; do
+              [ -n "$aid" ] && gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${aid}" || true
+            done
+
       - name: Upload APK Artifact
+        if: github.event.repository.private != true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.prep.outputs.artifact_name }}

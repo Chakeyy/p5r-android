@@ -998,6 +998,7 @@ uint32_t live_flags() {
 bool live_clears_why() { return live_flags() & kLiveClearsWhy; }
 
 bool exp_no_write_backs() {
+    if (!async_gpu()) return false;
     static const bool s_exp_no_wb_env = [] {
         const char* e = std::getenv("NX_EXP_NO_WB");
         return e && e[0] != '0';
@@ -2646,7 +2647,8 @@ void linear_targets_write_back(VkCommandBuffer cb) {  // before the submit ends,
     todo.clear();
     for (uint64_t texture : g_linear_targets) {
         const Texture* tx = get<Texture>(texture);
-        GpuImage* img = tx ? image_of(texture) : nullptr;
+        if (!tx || (tx->linear_alive && !tx->linear_alive->load(std::memory_order_acquire))) continue;
+        GpuImage* img = image_of(texture);
         if (!img || !img->image || img->alpha_from_r || !(img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) ||
             img->layout == VK_IMAGE_LAYOUT_UNDEFINED || img->width != tx->width || img->height != tx->height ||
             tx->target != 1)
@@ -2688,7 +2690,8 @@ void linear_targets_write_back(VkCommandBuffer cb) {  // before the submit ends,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(todo.size()), to);
     for (const Copy& c : todo) {
-        const uint64_t size = uint64_t(c.tx->stride) * (c.tx->height - 1) + uint64_t(c.tx->width) * c.texel;
+        uint64_t size = uint64_t(c.tx->stride) * (c.tx->height - 1) + uint64_t(c.tx->width) * c.texel;
+        if (c.tx->storage_size && size > c.tx->storage_size) size = c.tx->storage_size;
         ReadbackAlloc rb = readback_alloc(size, 16);
         const Upload& up = rb.upload;
         VkBufferImageCopy r{};
@@ -2698,7 +2701,7 @@ void linear_targets_write_back(VkCommandBuffer cb) {  // before the submit ends,
         r.imageExtent = {c.tx->width, c.tx->height, 1};
         p_vkCmdCopyImageToBuffer(cb, c.img->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, up.buffer, 1, &r);
         g_late_write_backs.push_back({up.ptr, reinterpret_cast<uint8_t*>(c.tx->memory), size, nullptr,
-                                      rb.memory, rb.mem_offset, rb.mem_size, rb.need_invalidate});
+                                      rb.memory, rb.mem_offset, rb.mem_size, rb.need_invalidate, c.tx->linear_alive});
         g_linear_copies++, bytes += size;
     }
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // the copies, for the host once the fence signals

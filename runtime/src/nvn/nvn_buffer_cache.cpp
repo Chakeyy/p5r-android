@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -116,6 +117,38 @@ struct Entry {
     uint64_t last_verified_frame = 0;   // the last frame (g_frame + 1) that hashed guest memory
 };
 std::unordered_map<const uint8_t*, Entry> g_entries;
+std::map<const uint8_t*, uint64_t> g_entry_spans;
+uint64_t g_entry_max_size = 0;
+uint64_t g_cached_page_bits[64] = {};
+
+inline void mark_cached_pages(const uint8_t* p, uint64_t size) {
+    if (!p || !size) return;
+    const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
+    const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
+    if (end_page - start_page >= 4096) {
+        std::memset(g_cached_page_bits, 0xFF, sizeof g_cached_page_bits);
+        return;
+    }
+    for (uintptr_t pg = start_page; pg <= end_page; pg++) {
+        const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
+        g_cached_page_bits[bit >> 6] |= 1ull << (bit & 63);
+    }
+}
+
+inline bool may_overlap_cached_pages(const uint8_t* p, uint64_t size) {
+    const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
+    const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
+    if (start_page == end_page) {
+        const uint32_t bit = uint32_t((start_page ^ (start_page >> 12)) & 4095);
+        return (g_cached_page_bits[bit >> 6] >> (bit & 63)) & 1;
+    }
+    if (end_page - start_page > 16) return true;
+    for (uintptr_t pg = start_page; pg <= end_page; pg++) {
+        const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
+        if ((g_cached_page_bits[bit >> 6] >> (bit & 63)) & 1) return true;
+    }
+    return false;
+}
 
 struct EntryFront {
     const uint8_t* p = nullptr;
@@ -301,6 +334,7 @@ void evict_stale() {
             if (pc.cached_count > 0) {
                 if (--pc.cached_count == 0) pc.cached_bloom = 0;
             }
+            g_entry_spans.erase(key_p);
             it = g_entries.erase(it);
         } else {
             ++it;
@@ -398,6 +432,7 @@ void cache_evict_address(const uint8_t* p) {
         if (pc.cached_count > 0) {
             if (--pc.cached_count == 0) pc.cached_bloom = 0;
         }
+        g_entry_spans.erase(p);
         g_entries.erase(it);
         stream_cache_invalidate(p, ev_sz);
         index_cache_invalidate(p, ev_sz);
@@ -407,6 +442,22 @@ void cache_evict_address(const uint8_t* p) {
         SeenSlot& cand = g_seen_slots[(s_base + step) & (kSeenSlots - 1)];
         if (cand.p == p) cand = {};
     }
+}
+
+void cache_evict_range(const uint8_t* p, uint64_t size) {
+    if (!on() || !p || !size) return;
+    cache_evict_address(p);
+    if (g_entry_spans.empty() || !may_overlap_cached_pages(p, size)) return;
+    const uint8_t* const p_end = p + size;
+    const uintptr_t p_addr = reinterpret_cast<uintptr_t>(p);
+    const uint8_t* start_key = (p_addr > g_entry_max_size)
+                                   ? reinterpret_cast<const uint8_t*>(p_addr - g_entry_max_size)
+                                   : nullptr;
+    std::vector<const uint8_t*> hits;
+    for (auto it = g_entry_spans.lower_bound(start_key); it != g_entry_spans.end() && it->first < p_end; ++it) {
+        if (it->first + it->second > p) hits.push_back(it->first);
+    }
+    for (const uint8_t* key : hits) cache_evict_address(key);
 }
 
 void cache_begin_submit() {
@@ -535,6 +586,7 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
             if (--pc.cached_count == 0) pc.cached_bloom = 0;
         }
         clear_entry_front(p);
+        g_entry_spans.erase(p);
         g_entries.erase(p);
         stream_cache_invalidate(p, ev_sz);
         index_cache_invalidate(p, ev_sz);
@@ -620,6 +672,9 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     if (padded > size) std::memset(dst + size, 0, padded - size);
     auto [ins_it, inserted] = g_entries.insert_or_assign(
         p, Entry{size, padded, h, sample_h, slot.block, slot.offset, c, 1, serial, g_submits, g_submits, cur_frame});
+    g_entry_spans[p] = size;
+    if (size > g_entry_max_size) g_entry_max_size = size;
+    mark_cached_pages(p, size);
     if (inserted && pc.cached_count < UINT16_MAX) {
         pc.cached_count++;
         pc.cached_bloom |= page_bloom_bit(p);

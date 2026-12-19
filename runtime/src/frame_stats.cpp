@@ -118,11 +118,27 @@ const Cpus& cpus() {
     return c;
 }
 
+bool low_big_core_topology() {
+    static const bool low = [] {
+        const Cpus& c = cpus();
+        if (c.clusters != 2) return false;
+        int top_count = 0;
+        for (int cl : c.cluster) {
+            if (cl == 1) top_count++;
+        }
+        return top_count > 0 && top_count <= 2;
+    }();
+    return low;
+}
+
 int affinity_mode() {
     static const int m = [] {
         const char* e = std::getenv("NX_AFFINITY");
         if (e) return std::atoi(e);
-        return 1;  // Default on Android: role 0 (replay+present) on fastest cluster, role 1 (game main) on mid/fast cluster
+        // On 2-cluster / <=2-big-core SoCs (e.g. Helio G99 6L+2B), reserve the top cluster via mode 1.
+        // On 3-cluster (4+3+1, 1+3+4) and 4+ big-core SoCs, use mode 2 (all fast cores, cl > 0) so
+        // replay+present is never trapped on a single Prime core.
+        return low_big_core_topology() ? 1 : 2;
     }();
     return m;
 }
@@ -149,7 +165,7 @@ void place(int role) {
         if (mode == 2) {
             in = cl > 0;
         } else if (role == 0) {
-            in = cl == top;
+            in = (top_count == 1 && c.clusters > 2) ? (cl >= top - 1) : (cl == top);
         } else if (c.clusters > 2) {
             in = cl > 0 && cl < top;
         } else if (top_count >= 2) {
@@ -246,6 +262,14 @@ void place_fast_cores() {
         if (c.cluster[k] > 0) CPU_SET(int(k), &set);
     }
     sched_setaffinity(0, sizeof set, &set);
+#endif
+}
+
+bool is_low_big_core_soc() {
+#if defined(__ANDROID__)
+    return low_big_core_topology();
+#else
+    return false;
 #endif
 }
 

@@ -137,6 +137,30 @@ const uint8_t* g_deferred_hi = nullptr;
 uint64_t g_deferred_page_bits[64] = {};
 std::atomic<uint32_t> g_deferred_slots{0};
 
+std::mutex g_late_wb_lock;
+std::atomic<uint32_t> g_late_wb_active{0};
+std::atomic<uintptr_t> g_late_wb_lo{UINTPTR_MAX};
+std::atomic<uintptr_t> g_late_wb_hi{0};
+
+void recompute_late_wb_bounds_locked() {
+    uint32_t active = 0;
+    uintptr_t lo = UINTPTR_MAX, hi = 0;
+    for (uint32_t k = 0; k < g_slot_count; k++) {
+        for (const WriteBack& w : g_slots[k].late_write_backs) {
+            if (!w.size || !w.to) continue;
+            if (w.alive && !w.alive->load(std::memory_order_acquire)) continue;
+            const uintptr_t a = reinterpret_cast<uintptr_t>(w.to);
+            const uintptr_t b = a + uintptr_t(w.size);
+            if (a < lo) lo = a;
+            if (b > hi) hi = b;
+            active++;
+        }
+    }
+    g_late_wb_lo.store(lo, std::memory_order_relaxed);
+    g_late_wb_hi.store(hi, std::memory_order_relaxed);
+    g_late_wb_active.store(active, std::memory_order_release);
+}
+
 inline void mark_deferred_pages(const uint8_t* lo, const uint8_t* hi) {
     if (!lo || hi <= lo) return;
     const uintptr_t start_page = reinterpret_cast<uintptr_t>(lo) >> 16;
@@ -406,8 +430,17 @@ bool retire_oldest() {
     if (s->deferred) g_stats.applied[2]++;
     apply_write_backs(*s);
     undefer(*s);
-    for (const WriteBack& w : s->late_write_backs) apply_write_back(w);
-    s->late_write_backs.clear();
+    if (!s->late_write_backs.empty()) {
+        std::lock_guard lk(g_late_wb_lock);
+        for (const WriteBack& w : s->late_write_backs) {
+            if (!w.size || !w.to) continue;
+            if (w.alive && !w.alive->load(std::memory_order_acquire)) continue;
+            apply_write_back(w);
+            replay::cache_evict_range(w.to, w.size);
+        }
+        s->late_write_backs.clear();
+        recompute_late_wb_bounds_locked();
+    }
     // Its command and descriptor pools: reset on the janitor thread (PHASE4.md C2b), or here (NX_JANITOR=0).
     if (janitor_on()) {
         s->reset_done.store(false, std::memory_order_relaxed);
@@ -731,7 +764,19 @@ void frame_submit(VkSemaphore wait, VkSemaphore signal, std::vector<WriteBack> w
     s.ring_end = g_head;
     s.write_backs = std::move(write_backs);
     if (exp_no_write_backs()) s.write_backs.clear();  // NX_EXP_NO_WB
-    s.late_write_backs = has_last ? std::move(late_write_backs) : std::vector<WriteBack>{};  // copied in the last part
+    {
+        std::lock_guard lk(g_late_wb_lock);
+        s.late_write_backs.clear();
+        if (has_last && !late_write_backs.empty()) {
+            s.late_write_backs.reserve(late_write_backs.size());
+            for (WriteBack& w : late_write_backs) {
+                if (!w.size || !w.to) continue;
+                if (w.alive && !w.alive->load(std::memory_order_acquire)) continue;
+                s.late_write_backs.push_back(std::move(w));
+            }
+            if (!s.late_write_backs.empty()) recompute_late_wb_bounds_locked();
+        }
+    }
     // The dispatches were in a part that never ran: the buffers hold no results, and copying them back would put the
     // inputs (or older data) over guest memory.
     const bool has_first = s.split_part >= 0 && (s.queued >> s.split_part & 1);
@@ -964,6 +1009,28 @@ uint64_t gpu_serial() {
 uint64_t gpu_write_back_serial() {
     if (pipelined()) return defer_write_backs() ? g_submitted.load() : 0;
     return async_gpu() ? g_barrier.load() : 0;
+}
+
+void frame_cancel_late_write_backs(const uint8_t* p, uint64_t size) {
+    if (!p || !size || g_late_wb_active.load(std::memory_order_acquire) == 0) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t b = a + uintptr_t(size);
+    if (b <= g_late_wb_lo.load(std::memory_order_relaxed) || a >= g_late_wb_hi.load(std::memory_order_relaxed))
+        return;
+    std::lock_guard lk(g_late_wb_lock);
+    uint32_t cancelled = 0;
+    for (uint32_t k = 0; k < g_slot_count; k++) {
+        for (WriteBack& w : g_slots[k].late_write_backs) {
+            if (!w.size || !w.to) continue;
+            const uintptr_t wa = reinterpret_cast<uintptr_t>(w.to);
+            const uintptr_t wb = wa + uintptr_t(w.size);
+            if (wa < b && wb > a) {
+                w.size = 0;
+                cancelled++;
+            }
+        }
+    }
+    if (cancelled) recompute_late_wb_bounds_locked();
 }
 
 void frame_guest_read(const uint8_t* p, uint64_t size) {

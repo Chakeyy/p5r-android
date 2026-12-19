@@ -92,9 +92,9 @@ VkPipelineCache pipeline_cache() {
     if (const char* e = std::getenv("NX_PIPELINE_CACHE"); e && e[0] == '0') return VK_NULL_HANDLE;
     VkPhysicalDeviceProperties p{};
     p_vkGetPhysicalDeviceProperties(vk_physical(), &p);
-    char name[64];
-    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x_v4%s.bin", p.vendorID, p.deviceID,
-                  vk_push_descriptor_enabled() ? "_pd" : "");
+    char name[80];
+    std::snprintf(name, sizeof name, "/pipelines_%04x_%04x%s_v4%s.bin", p.vendorID, p.deviceID,
+                  is_panvk() ? "_panvk" : "", vk_push_descriptor_enabled() ? "_pd" : "");
     g_path = plat::data_root() + name;
 
     std::vector<uint8_t> data = read_cache_file(g_path);

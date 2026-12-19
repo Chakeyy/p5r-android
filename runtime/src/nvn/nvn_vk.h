@@ -148,7 +148,9 @@ struct DynamicStateCaps {
 const DynamicStateCaps& vk_dynamic_caps();
 bool is_xclipse();
 bool is_mali();
+bool is_mali_pre_csf();
 bool is_mali_legacy_driver();
+bool is_panvk();
 bool is_adreno();
 bool is_adreno_6xx_or_older();
 bool is_adreno_8xx();
@@ -277,6 +279,7 @@ struct WriteBack {
     uint64_t mem_offset = 0;
     uint64_t mem_size = 0;
     bool need_invalidate = false;
+    std::shared_ptr<std::atomic<bool>> alive;  // linear render targets: skip write-back once texture is finalized/replaced
 };
 void apply_write_back(const WriteBack& w);  // nvn_written.cpp
 // Deferred write-backs (nvn_frames.cpp): those of earlier submits over [p, p + size) are applied first. Every
@@ -551,6 +554,7 @@ void gpu_profile_log(uint64_t frames);
 
 namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
+void cache_evict_range(const uint8_t* p, uint64_t size);  // nvn_buffer_cache.cpp
 void written_reset();            // nvn_written.cpp
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)

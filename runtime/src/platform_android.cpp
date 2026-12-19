@@ -311,7 +311,8 @@ void pin_thread_tid_to_big_cores(int64_t tid, int priority) {
     if (tid <= 0) return;
     const CpuMasks& m = get_cpu_masks();
     if (!m.valid) return;
-    const cpu_set_t* target = (priority > -10 && CPU_COUNT(&m.main_non_replay) > 0) ? &m.main_non_replay : &m.big;
+    const bool use_non_replay = is_low_big_core_soc() && priority > -10 && CPU_COUNT(&m.main_non_replay) > 0;
+    const cpu_set_t* target = use_non_replay ? &m.main_non_replay : &m.big;
     (void)sched_setaffinity(static_cast<pid_t>(tid), sizeof(cpu_set_t), target);
     (void)setpriority(PRIO_PROCESS, static_cast<id_t>(tid), priority);
 }
@@ -1104,13 +1105,15 @@ uint32_t g_touch_haptic_ms = 0;
 int g_touch_haptic_amp = 0;
 uint64_t g_touch_haptic_seq = 0;
 std::atomic<int32_t> g_controller{-1};  // the input device of the last gamepad input
+std::atomic<int> g_rumble_pct{-1};
 
 int rumble_percent() {
-    static const int pct = [] {
-        const char* e = std::getenv("NX_VIBRATION");
-        return e ? std::clamp(std::atoi(e), 0, 100) : 100;
-    }();
-    return pct;
+    int v = g_rumble_pct.load(std::memory_order_relaxed);
+    if (v >= 0) return v;
+    const char* e = std::getenv("NX_VIBRATION");
+    v = e ? std::clamp(std::atoi(e), 0, 100) : 0;
+    g_rumble_pct.store(v, std::memory_order_relaxed);
+    return v;
 }
 
 // The Java side of the motors. Classes and methods that the device's Android version lacks stay null.
@@ -1749,6 +1752,7 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_TOUCH_OPACITY");
         unsetenv("NX_TOUCH_SHOW");
         unsetenv("NX_TOUCH_SIZE");
+        unsetenv("NX_VIBRATION");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {
@@ -1761,6 +1765,7 @@ extern "C" void android_main(android_app* app) {
                 setenv(key.c_str(), value.c_str(), 1);
             }
         }
+        g_rumble_pct.store(-1, std::memory_order_relaxed);
         // NX_HANDHELD=0 in config.txt (the launcher's TV mode): docked, 1080p. svc_am.cpp tests only whether the variable
         // exists, so "0" must remove it.
         if (const char* h = getenv("NX_HANDHELD"); h && h[0] == '0')

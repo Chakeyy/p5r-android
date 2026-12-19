@@ -172,6 +172,7 @@ public class Launcher extends Activity {
     private P5Views.SegmentedControl hapticsSeg;
 
     private Bitmap currentWallpaperBmp;
+    private static boolean sGameLaunchedInProcess = false;
     private boolean hasPausedOnce = false;
     private boolean launchingGame = false;
     private P5Views.IntroOverlayView introOverlay;
@@ -924,6 +925,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1", "2"},
                 new String[] {"NO", "SUAVE", "FUERTE"},
                 new String[] {"OFF", "LIGHT", "STRONG"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_VIBRATION",
+                "Vibración del juego", "Game Vibration",
+                "Intensidad de la vibración del juego (HD Rumble) en el teléfono o mando",
+                "In-game HD Rumble vibration strength on phone motor or controller",
+                new String[] {"0", "50", "100"},
+                new String[] {"NO", "50%", "100%"},
+                new String[] {"OFF", "50%", "100%"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_STICK_SENSITIVITY",
                 "Sensibilidad palanca táctil", "Touch Stick Sensitivity",
                 "Velocidad de respuesta del stick izquierdo táctil",
@@ -2335,6 +2343,7 @@ public class Launcher extends Activity {
         P5Feedback.confirm(this);
         save();
         if (rootFrame == null) {
+            sGameLaunchedInProcess = true;
             startActivity(new Intent(Launcher.this, android.app.NativeActivity.class));
             return;
         }
@@ -2345,6 +2354,7 @@ public class Launcher extends Activity {
         launchOverlay.play(new Runnable() {
             @Override
             public void run() {
+                sGameLaunchedInProcess = true;
                 startActivity(new Intent(Launcher.this, android.app.NativeActivity.class));
                 overridePendingTransition(0, 0);
             }
@@ -2418,6 +2428,9 @@ public class Launcher extends Activity {
                 v = "1";
             }
             if ("NX_TOUCH_HAPTICS".equals(o.key) && v == null) {
+                v = "0";
+            }
+            if ("NX_VIBRATION".equals(o.key) && v == null) {
                 v = "0";
             }
             if ("NX_FPS_MODE".equals(o.key) && v == null && "1".equals(config.get("NX_SHOW_FPS"))) {
@@ -2524,7 +2537,7 @@ public class Launcher extends Activity {
     }
 
     private String cleanReadySummary() {
-        String drv = activeDriver();
+        String drv = activeDriverLabel();
         String drvLabel = drv.isEmpty() ? t("Driver del sistema", "System Driver") : drv;
         return "Persona 5 Royal 1.0.0 · " + drvLabel;
     }
@@ -2971,9 +2984,49 @@ public class Launcher extends Activity {
         }
     }
 
+    private static String readJsonString(String json, String key) {
+        if (json == null || json.isEmpty()) return null;
+        try {
+            String val = new org.json.JSONObject(json).optString(key, "").trim();
+            if (!val.isEmpty()) return val;
+        } catch (Exception ignored) {}
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("\"" + java.util.regex.Pattern.quote(key) + "\"\\s*:\\s*\"([^\"]+)\"")
+                .matcher(json);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    String activeDriverLabel() {
+        String active = activeDriver();
+        if (active.isEmpty()) return "";
+        File dir = driverDir();
+        try (BufferedReader r = new BufferedReader(new FileReader(new File(dir, "label.txt")))) {
+            String line = r.readLine();
+            if (line != null && !line.trim().isEmpty()) return line.trim();
+        } catch (Exception ignored) {}
+        File meta = new File(dir, "meta.json");
+        if (meta.isFile()) {
+            try (InputStream in = new java.io.FileInputStream(meta)) {
+                java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                String name = readJsonString(bo.toString("UTF-8"), "name");
+                if (name != null && !name.isEmpty()) return name;
+            } catch (Exception ignored) {}
+        }
+        return active;
+    }
+
+    private void restartLauncherProcess() {
+        Intent restart = Intent.makeRestartActivityTask(getComponentName());
+        startActivity(restart);
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
     void showDriver() {
         if (driverSub != null) {
-            String a = activeDriver();
+            String a = activeDriverLabel();
             driverSub.setText(a.isEmpty() ? t("Driver del sistema", "System driver") : a);
         }
         showShaderCache();
@@ -3121,7 +3174,21 @@ public class Launcher extends Activity {
         if (files != null) for (File f : files) f.delete();
         showDriver();
         updateReadiness();
-        Toast.makeText(this, t("Driver del sistema activado", "System driver restored"), Toast.LENGTH_LONG).show();
+        if (sGameLaunchedInProcess) {
+            P5Views.showMessageDialog(this,
+                    t("Driver del sistema activado", "System driver restored"),
+                    t("El juego ya se ejecutó en este proceso. Reinicia el lanzador para aplicar el cambio.",
+                      "The game already ran in this process. Restart the launcher to apply the driver change."),
+                    t("REINICIAR", "RESTART"),
+                    new Runnable() {
+                        @Override
+                        public void run() { restartLauncherProcess(); }
+                    },
+                    null, null,
+                    t("MÁS TARDE", "LATER"));
+        } else {
+            Toast.makeText(this, t("Driver del sistema activado", "System driver restored"), Toast.LENGTH_LONG).show();
+        }
     }
 
     static void copy(InputStream in, File dest) throws java.io.IOException {
@@ -3139,6 +3206,7 @@ public class Launcher extends Activity {
             File[] old = dir.listFiles();
             if (old != null) for (File f : old) f.delete();
             String libName = null;
+            String metaName = null;
             if (picked.toLowerCase(Locale.ROOT).endsWith(".zip")) {
                 String soEntry = null, wanted = null;
                 try (java.util.zip.ZipInputStream zin = new java.util.zip.ZipInputStream(getContentResolver().openInputStream(uri))) {
@@ -3151,9 +3219,13 @@ public class Launcher extends Activity {
                             byte[] buf = new byte[8192];
                             int n;
                             while ((n = zin.read(buf)) > 0) bo.write(buf, 0, n);
-                            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"libraryName\"\\s*:\\s*\"([^\"]+)\"")
-                                    .matcher(bo.toString("UTF-8"));
-                            if (m.find()) wanted = m.group(1);
+                            byte[] metaBytes = bo.toByteArray();
+                            try (OutputStream out = new FileOutputStream(new File(dir, "meta.json"))) {
+                                out.write(metaBytes);
+                            }
+                            String metaText = new String(metaBytes, "UTF-8");
+                            wanted = readJsonString(metaText, "libraryName");
+                            metaName = readJsonString(metaText, "name");
                         } else if (base.endsWith(".so")) {
                             copy(zin, new File(dir, base));
                             if (soEntry == null) soEntry = base;
@@ -3169,14 +3241,38 @@ public class Launcher extends Activity {
                 }
             }
             if (libName == null) throw new java.io.IOException(t("No hay ningun .so dentro", "No .so file inside"));
+            String driverLabel = metaName;
+            if (driverLabel == null || driverLabel.isEmpty()) {
+                String lo = picked.toLowerCase(Locale.ROOT);
+                if (lo.endsWith(".adpkg.zip")) driverLabel = picked.substring(0, picked.length() - 10);
+                else if (lo.endsWith(".zip")) driverLabel = picked.substring(0, picked.length() - 4);
+                else driverLabel = libName;
+            }
             try (FileWriter w = new FileWriter(new File(dir, "active.txt"))) {
                 w.write(libName + "\n");
             }
+            try (FileWriter w = new FileWriter(new File(dir, "label.txt"))) {
+                w.write(driverLabel + "\n");
+            }
             showDriver();
             updateReadiness();
-            tell(t("Driver importado", "Driver imported"),
-                    Lang.f("%s\n\nCierra la app por completo y ábrela de nuevo.",
-                            "%s\n\nClose the app completely and start it again.", libName));
+            if (sGameLaunchedInProcess) {
+                P5Views.showMessageDialog(this,
+                        t("Driver importado", "Driver imported"),
+                        Lang.f("%s\n\nEl juego ya se ejecutó en este proceso. Reinicia el lanzador para aplicar el nuevo driver.",
+                               "%s\n\nThe game already ran in this process. Restart the launcher to apply the new driver.", driverLabel),
+                        t("REINICIAR", "RESTART"),
+                        new Runnable() {
+                            @Override
+                            public void run() { restartLauncherProcess(); }
+                        },
+                        null, null,
+                        t("MÁS TARDE", "LATER"));
+            } else {
+                Toast.makeText(this,
+                        Lang.f("Driver activado: %s", "Driver active: %s", driverLabel),
+                        Toast.LENGTH_LONG).show();
+            }
         } catch (Exception e) {
             tell(t("No se pudo importar el driver", "Driver import failed"), String.valueOf(e.getMessage()));
         }
@@ -3261,7 +3357,9 @@ public class Launcher extends Activity {
                 }
             } catch (Exception ignored) {}
             String drv = activeDriver();
-            sb.append("GPU Driver: ").append(drv.isEmpty() ? "System driver" : drv).append("\n");
+            String drvLbl = activeDriverLabel();
+            String drvLine = drv.isEmpty() ? "System driver" : (drvLbl.equals(drv) ? drv : (drvLbl + " (" + drv + ")"));
+            sb.append("GPU Driver: ").append(drvLine).append("\n");
             sb.append("Date: ").append(new java.util.Date().toString()).append("\n");
 
             sb.append("\n=== Active Settings ===\n");

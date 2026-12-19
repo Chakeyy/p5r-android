@@ -160,9 +160,9 @@ int paced_target(uint64_t period, int used) {
     const double raw_s = double(period) / kTicks;
     const bool is_slow = raw_s > 1.25 / double(cap);
     slow_streak = is_slow ? (slow_streak + 1) : 0;
-    // Ignore isolated 1-2 frame asset/menu load hitches during field exploration so opening Quick Travel or entering
-    // a room does not falsely step the target frame rate from 30 down to 15 fps for a second.
-    if (g_field_scene && !g_scene && used >= cap && slow_streak > 0 && slow_streak < 3) {
+    // Ignore isolated 1-2 frame shader/asset/menu load hitches outside cutscenes so brief spikes do not bounce
+    // P5R's engine target (e.g. 60 -> 57 -> 60 or 30 -> 15 -> 30) and reset the engine frame timer.
+    if (!g_scene && used >= cap && slow_streak > 0 && slow_streak < 3) {
         return cap;
     }
     const double r = std::min(raw_s, 1.0 / lo);
@@ -738,7 +738,7 @@ void game::after_init() {
         log("p5r: nnMain or the frame interval setter not found: the game's own 30 fps");
     }
 }
-static constexpr const char* kPerfBuildTag = "0.6.0";
+static constexpr const char* kPerfBuildTag = "0.6.1";
 
 void game::renderer_start() {
     static std::atomic<bool> started{false};
@@ -767,12 +767,9 @@ void game::renderer_start() {
     // - Do NOT force-clear color attachments on every new render pass without an explicit
     //   NVN clear command; this avoids wiping UI/compositor targets updated across passes.
     setenv("NX_LOAD_CLEAR", "0", 0);
-    // - Enable zero-stall GPU busy timestamps (NX_GPU_PROFILE=3) automatically when Debug Logging
-    //   is enabled so exported p5r-log.txt reports include real GPU ms/frame (and per-pass timings
-    //   when the Debug Trace button is tapped). Override with NX_GPU_PROFILE=0/4 in config.txt.
-    if (const char* log_en = std::getenv("NX_ENABLE_LOG"); log_en && log_en[0] == '1') {
-        setenv("NX_GPU_PROFILE", "3", 0);
-    }
+    // - Do NOT auto-enable NX_GPU_PROFILE=3 solely from NX_ENABLE_LOG=1: per-submit Vulkan timestamp
+    //   queries add driver overhead on some mobile GPUs at 60 FPS. GPU timestamps remain active on demand
+    //   via NX_GPU_PROFILE=3/4, NX_FPS_MODE=full, NX_DRS=1, or the L0 Debug Trace button (nvn_gpu_busy.cpp).
 #endif
 }
 void game::first_frame() {}

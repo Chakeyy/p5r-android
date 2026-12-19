@@ -272,6 +272,7 @@ void dedup_invalidate(const uint8_t* p, uint64_t size) {
     stream_cache_invalidate(p, size);
     index_cache_invalidate(p, size);
     sets_invalidate_range(p, size);
+    cache_evict_range(p, size);
     s_last_dedup_p = nullptr;
     if (!p || !size || (g_page_spans.empty() && g_multi_spans.empty() && g_large_spans.empty())) return;
     ensure_page_buckets_init();

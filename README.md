@@ -54,9 +54,8 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 ## Quick Start (No PC Needed)
 
 1. Copy your **Persona 5 Royal `1.0.0`** `.nsp` (or `.xci`) and `prod.keys` to your device (for example, `Download`).
-2. Download and install the APK from [Releases](../../releases):
-   - **`p5r-vX.Y.Z.apk` (Recommended)** - start here; includes all performance, graphics, and memory upgrades.
-   - **`p5r-vX.Y.Z.legacy.apk` (Fallback only)** - installs side by side as `P5R Legacy` (older engine + new launcher/controls). Only use this if the normal APK crashes or glitches on your GPU; it shares your saves, mods, and `shaders.pak`.
+2. Download and install **`p5r-vX.Y.Z.apk`** from [Releases](../../releases) (includes all performance, graphics, stability, and memory upgrades).
+   - If you ever need an older compatibility fallback, the archived **`p5r-v0.6.0-legacy.apk`** (`P5R Legacy`, installs side by side and shares saves, mods, and `shaders.pak`) remains available under Release `v0.6.0`.
 3. Open **Persona 5 Royal** and allow **All files access** (used for `Internal storage/Persona 5 Royal/`).
 4. On the **PLAY** tab:
    - Pick your `.nsp` / `.xci` under **Game File**.
@@ -77,7 +76,7 @@ Keep your `.nsp`/`.xci` file where it is - the game reads directly from it on ev
 
 ## Tested Baseline
 
-| Hardware Class | Typical Performance (`v0.6.0`) |
+| Hardware Class | Typical Performance (`v0.6.1`) |
 |---|---|
 | MediaTek Helio G99 / ARM Mali-G57 MC2 (Vulkan 1.3, 8 GB RAM) | Locked 30 FPS in menus, Leblanc, towns, and battles; 28-30 FPS at native `720p` in heaviest corridors (locked 30 FPS with `540p` or Adaptive DRS) |
 

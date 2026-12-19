@@ -242,6 +242,7 @@ struct Texture : Object {
     uint64_t content_hash = 0, hashed_submit = 0;
     bool watched = false;  // large ones: a write watch instead of the hash (write_watch.cpp)
     std::shared_ptr<GpuImage> image;  // made on first use by the GPU
+    std::shared_ptr<std::atomic<bool>> linear_alive;  // pitch-linear render targets: false once finalized/replaced
     std::atomic<uint64_t> last_sampled{0};  // host ns of the last draw that sampled it (kept textures, nvn_objects.cpp)
     ~Texture();  // nvn_vk.cpp: the image is freed once the GPU is done with it
 };
@@ -441,6 +442,7 @@ uint64_t picture_latency_ns();
 uint64_t gpu_serial();
 bool gpu_wait(uint64_t serial);
 uint64_t gpu_write_back_serial();  // the last submit that writes guest memory (compute results)
+void frame_cancel_late_write_backs(const uint8_t* p, uint64_t size);
 
 // Programs: the translated stages bound by nvnProgramSetShaders (nvn_program.cpp; ShaderInfo in nvn_shaders.h).
 struct ShaderInfo;

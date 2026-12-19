@@ -80,7 +80,8 @@ KThread* self_thread() { return t_self; }
 void repin_guest_workers_to_little_cores(int64_t replay_tid) {
     static const bool worker_little = [] {
         const char* e = std::getenv("NX_WORKER_LITTLE");
-        return !(e && e[0] == '0');
+        if (e && e[0]) return e[0] != '0';
+        return plat::is_low_big_core_soc();
     }();
     if (!worker_little) return;
     std::lock_guard al(g_all_lock);
@@ -450,9 +451,10 @@ static void thread_main(void* p) {
         plat::set_thread_priority(0);
         static const bool worker_little = [] {
             const char* e = std::getenv("NX_WORKER_LITTLE");
-            return !(e && e[0] == '0');  // Default true: isolate non-replay guest threads to Little cores 0-5
+            if (e && e[0]) return e[0] != '0';
+            return plat::is_low_big_core_soc();
         }();
-        if (worker_little) {
+        if (worker_little || (t->id != 0x50 && (t->core >= 2 || t->prio >= 44))) {
             plat::pin_current_thread_to_little_cores(name);
         } else {
             plat::reset_current_thread_affinity(name);

@@ -69,7 +69,9 @@ uint32_t g_max_push_descriptors = 0;
 PFN_vkCmdPushDescriptorSetKHR g_cmd_push_descriptor_set = nullptr;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
+bool g_mali_pre_csf = false;
 bool g_mali_legacy_driver = false;
+bool g_is_panvk = false;
 VkPhysicalDeviceProperties g_device_props{};
 VkPhysicalDeviceFeatures g_features{};  // the core features enabled (vk_features())
 DynamicStateCaps g_dyn_caps{};
@@ -184,19 +186,31 @@ bool init() {
         plat::request_performance_profile();
 
     g_gipa = reinterpret_cast<void*>(gipa);
+#if !defined(__ANDROID__)
     if (!make_surface()) return false;
+#endif
 
     p_vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &n, nullptr);
     std::vector<VkQueueFamilyProperties> families(n);
     p_vkGetPhysicalDeviceQueueFamilyProperties(g_physical, &n, families.data());
     g_family = UINT32_MAX;
     for (uint32_t k = 0; k < n; k++) {
+#if defined(__ANDROID__)
+        // Android VK_KHR_android_surface guarantees every graphics queue family supports presentation;
+        // deferring make_surface() to gpu_present() keeps surface and swapchain creation on one thread
+        // and avoids Android 16 / Adreno cross-thread vkCreateSwapchainKHR deadlocks.
+        if (families[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
+            g_family = k;
+            break;
+        }
+#else
         VkBool32 present = VK_FALSE;
         p_vkGetPhysicalDeviceSurfaceSupportKHR(g_physical, k, g_surface, &present);
         if ((families[k].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present) {
             g_family = k;
             break;
         }
+#endif
     }
     if (g_family == UINT32_MAX) {
         log("nvn/vk: no graphics + present queue");
@@ -304,13 +318,62 @@ bool init() {
     log("nvn/vk: portability: format reinterpretation %u, format swizzle %u", fport.fields[2], fport.fields[3]);
     log_device_caps(g_physical, dext);  // nvn_caps.cpp
     {
-        const bool is_pan = std::strstr(props.deviceName, "Panfrost") != nullptr ||
-                            std::strstr(props.deviceName, "PanVK") != nullptr;
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        if (v12 || has_extension(dext, "VK_KHR_driver_properties")) {
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            p2.pNext = &drv;
+            p_vkGetPhysicalDeviceProperties2(g_physical, &p2);
+        }
+        auto lower_has = [](const char* s, const char* needle) -> bool {
+            if (!s || !s[0]) return false;
+            std::string lo(s);
+            for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return lo.find(needle) != std::string::npos;
+        };
+        const bool is_pan = lower_has(props.deviceName, "panfrost") || lower_has(props.deviceName, "panvk") ||
+                            lower_has(drv.driverName, "panvk") || lower_has(drv.driverName, "panfrost") ||
+                            lower_has(drv.driverInfo, "panvk") || lower_has(drv.driverInfo, "panfrost") ||
+                            (is_mali() && (lower_has(drv.driverName, "mesa") || lower_has(drv.driverInfo, "mesa")));
+        g_is_panvk = is_pan;
+        if (is_pan) {
+            log("nvn/vk: Mesa PanVK driver detected (%s | %s | %s, driver %#x)",
+                props.deviceName, drv.driverName[0] ? drv.driverName : "?",
+                drv.driverInfo[0] ? drv.driverInfo : "?", props.driverVersion);
+        }
         const bool has_rob2 = has_extension(dext, "VK_EXT_robustness2");
-        g_mali_legacy_driver = is_mali() && !is_pan && (!has_rob2 || props.driverVersion < 0x0d801000u);
+        // Midgard (Mali-T*), Bifrost (G31/G51/G52/G71/G72/G76), and Valhall Gen 1-2 Job Manager
+        // (G57/G68/G77/G78) use 2-digit model numbers (31..99) or T-series; Valhall Gen 3+ and 5th-Gen
+        // CSF GPUs (G310/G510/G610/G615/G710/G715/G620/G720/G925/Immortalis/Mali-G1) do not suffer from
+        // the pre-r54p1 JM EDS1/2 and unpadded-UBO bugs.
+        bool pre_csf = false;
+        if (is_mali() && !is_pan) {
+            if (props.apiVersion < VK_API_VERSION_1_3) {
+                pre_csf = true;
+            } else if (std::strstr(props.deviceName, "Immortalis") != nullptr) {
+                pre_csf = false;
+            } else if (std::strstr(props.deviceName, "Mali-T") != nullptr) {
+                pre_csf = true;
+            } else if (const char* gp = std::strstr(props.deviceName, "Mali-G")) {
+                const char* p = gp + 6;
+                int num = 0;
+                while (*p >= '0' && *p <= '9') {
+                    num = num * 10 + (*p - '0');
+                    p++;
+                }
+                pre_csf = (num >= 31 && num <= 99);
+            }
+        }
+        g_mali_pre_csf = pre_csf;
+        const char* leg_env = std::getenv("NX_MALI_LEGACY");
+        if (leg_env && leg_env[0]) {
+            g_mali_legacy_driver = (leg_env[0] != '0');
+        } else {
+            g_mali_legacy_driver = is_mali() && !is_pan && g_mali_pre_csf &&
+                                   (!has_rob2 || props.driverVersion < 0x0d801000u);
+        }
         if (g_mali_legacy_driver) {
-            log("nvn/vk: older ARM Mali driver detected (driver %#x, robustness2 %u): enabling padded UBOs, full pass barriers, and static pipelines (EDS off)",
-                props.driverVersion, has_rob2 ? 1u : 0u);
+            log("nvn/vk: older ARM Mali JM driver detected (%s, driver %#x, robustness2 %u): enabling padded UBOs, full pass barriers, and static pipelines (EDS off)",
+                props.deviceName, props.driverVersion, has_rob2 ? 1u : 0u);
         }
     }
 
@@ -321,7 +384,8 @@ bool init() {
     // disappearing geometry): default to static pipelines unless explicitly overridden via NX_DYNAMIC_STATE=1.
     const char* dyn_env = std::getenv("NX_DYNAMIC_STATE");
     const bool want_dyn = (dyn_env && dyn_env[0]) ? (dyn_env[0] != '0') : !is_mali_legacy_driver();
-    const bool want_eds3 = want_dyn && !is_powervr() && !is_xclipse() && !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
+    const bool want_eds3 = want_dyn && !is_powervr() && !is_xclipse() && !is_panvk() &&
+                           !(std::getenv("NX_EDS3") && std::getenv("NX_EDS3")[0] == '0');
     const bool has_eds1_ext = has_extension(dext, "VK_EXT_extended_dynamic_state");
     const bool has_eds2_ext = has_extension(dext, "VK_EXT_extended_dynamic_state2");
     const bool has_eds3_ext = has_extension(dext, "VK_EXT_extended_dynamic_state3");
@@ -606,6 +670,14 @@ bool make_surface() {
     uint64_t surface = 0;
     if (!check(VkResult(plat::vulkan_create_surface(g_instance, g_window, &surface, g_gipa)), "surface")) return false;
     g_surface = reinterpret_cast<VkSurfaceKHR>(surface);
+#if defined(__ANDROID__)
+    const char* qfmt = std::getenv("NX_QUERY_SURFACE_FORMATS");
+    if (!(qfmt && qfmt[0] == '1')) {
+        g_sc_format = VK_FORMAT_R8G8B8A8_UNORM;
+        log("nvn/vk: surface: android default swapchain format %d", int(g_sc_format));
+        return true;
+    }
+#endif
     uint32_t n = 0;
     p_vkGetPhysicalDeviceSurfaceFormatsKHR(g_physical, g_surface, &n, nullptr);
     std::vector<VkSurfaceFormatKHR> formats(n);
@@ -740,7 +812,9 @@ bool is_mali() {
            std::strstr(g_device_props.deviceName, "PanVK") != nullptr ||
            g_device_props.vendorID == 0x13b5;
 }
+bool is_mali_pre_csf() { return g_mali_pre_csf; }
 bool is_mali_legacy_driver() { return g_mali_legacy_driver; }
+bool is_panvk() { return g_is_panvk; }
 bool is_adreno() {
     return std::strstr(g_device_props.deviceName, "Adreno") != nullptr || g_device_props.vendorID == 0x5143;
 }
@@ -957,6 +1031,7 @@ void gpu_submit(const std::vector<std::shared_ptr<CmdList>>& lists, std::shared_
         free_retired_images(UINT64_MAX);
         p_vkResetDescriptorPool(g_device, g_descriptors, 0);
         g_upload_used = 0;
+        replay::written_reset();
     } else if (pipelined()) {  // what the retired submits were the last to use (they free nothing themselves)
         free_retired_images(frame_completed());
     }
@@ -1054,7 +1129,9 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     if (!async_gpu() || pipelined()) free_retired_images(async_gpu() ? frame_completed() : UINT64_MAX);
     if (plat::headless()) return present_headless(texture);
     if (plat::window_minimized()) return;
-    if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
+    if (!g_surface) {
+        if (!make_surface()) return;
+    } else if (plat::window_generation() != g_window_gen) {  // Android: a new window after home or the lock screen
         if (async_gpu()) frame_wait_all();
         p_vkDeviceWaitIdle(g_device);
         present_pass_release();

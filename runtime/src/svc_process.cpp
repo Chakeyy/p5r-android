@@ -73,9 +73,13 @@ uint32_t set_thread_core_mask(uint32_t handle, int32_t ideal, uint64_t mask) {
             plat::set_thread_priority(0);
             static const bool worker_little = [] {
                 const char* e = std::getenv("NX_WORKER_LITTLE");
-                return !(e && e[0] == '0');
+                if (e && e[0]) return e[0] != '0';
+                return plat::is_low_big_core_soc();
             }();
-            if (worker_little) plat::pin_current_thread_to_little_cores("guest-worker");
+            if (worker_little || t->core >= 2 || t->prio >= 44)
+                plat::pin_current_thread_to_little_cores("guest-worker");
+            else
+                plat::reset_current_thread_affinity("guest-worker");
         }
     }
     return 0;

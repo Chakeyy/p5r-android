@@ -119,6 +119,7 @@ void gpu_turbo();  // NX_GPU_TURBO=1: the Adreno GPU at its highest clock (perf_
 void frame_thread_tick(int role);
 void frame_presented();  // after each present to the display
 void place_fast_cores();  // Pin current thread to performance/big cores (frame_stats.cpp; Android)
+bool is_low_big_core_soc();  // True on 2-cluster Android SoCs with <=2 big cores (e.g. Helio G99 6L+2B)
 // Linux: asks power-profiles-daemon for its performance profile for as long as this process lives (frame_stats.cpp).
 void request_performance_profile();
 // Write watches (write_watch.cpp; page protection, POSIX): add fails when unsupported or full; take re-arms and
