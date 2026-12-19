@@ -4,7 +4,7 @@ A native ARM64 Android port (NCE + NVN-to-Vulkan) that runs **your own copy** of
 
 This repository (`Chakeyy/p5r-android`) is an optimization and usability fork of [Brandon04Gonzalez/p5r-android](https://github.com/Brandon04Gonzalez/p5r-android) (`v0.5.13`), tuned for **ARM Mali**, **Adreno / Turnip**, **Xclipse**, and **PowerVR** GPUs and benchmarked on Helio G99 / Mali-G57 MC2 hardware.
 
-`Target: Persona 5 Royal 1.0.0` | `Arch: arm64-v8a` | `OS: Android 10+ (API 29+)` | `API: Vulkan 1.1+` | `License: MIT`
+`Target: Persona 5 Royal 1.0.0` | `Arch: arm64-v8a` | `OS: Android 10+ (API 29+)` | `API: Vulkan 1.1+` | `License: GPL-3.0`
 
 > [!IMPORTANT]
 > **No game files, assets, shaders, firmware, or console keys are included in this repository or its APKs.**
@@ -127,9 +127,11 @@ games\p5r\tools\build_android.cmd -Nce
 
 ## Credits & License
 
-- **Upstream P5R Android Port**: [Brandon04Gonzalez/p5r-android](https://github.com/Brandon04Gonzalez/p5r-android)
-- **Switch Runtime Base**: [SwitchGamesRecomp / Super Mario Bros. Wonder Recomp](https://github.com/BelmanteGu/SuperMarioWonderRecomp) by BelmanteGu (Projeto Belmante), MIT
+- **Optimized Fork (`Chakeyy/p5r-android`)**: Copyright (C) 2026 Chakeyy — licensed under **GNU GPLv3** (`GPL-3.0-only`) from `v0.6.1+` onward. See [LICENSE](LICENSE).
+- **Upstream P5R Android Port**: [Brandon04Gonzalez/p5r-android](https://github.com/Brandon04Gonzalez/p5r-android) (MIT)
+- **Switch Runtime Base**: [SwitchGamesRecomp / Super Mario Bros. Wonder Recomp](https://github.com/BelmanteGu/SuperMarioWonderRecomp) by BelmanteGu (Projeto Belmante) (MIT)
 - **Shader Translator**: [Ryujinx / Ryubing](https://github.com/Ryubing/Ryujinx) shader translator (MIT, compiled via .NET NativeAOT)
+- **Custom Adreno Driver Loader**: [libadrenotools](https://github.com/bylaws/libadrenotools) by Billy Laws (BSD 2-Clause)
 - **Development Transparency**: Like upstream, AI-assisted tooling was used to help draft and refactor code; all device testing, profiling, log analysis, and direction are performed by a human on real Android hardware.
 
-Licensed under the MIT License - see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`) - see [LICENSE](LICENSE). Upstream MIT and third-party notices (and MIT terms for releases up through `v0.6.0`) are preserved in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
