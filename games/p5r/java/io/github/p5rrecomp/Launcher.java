@@ -117,6 +117,7 @@ public class Launcher extends Activity {
     // Physical controller navigation state
     private P5Views.ControllerHintBar controllerHintBar;
     private boolean controllerMode = false;
+    private boolean homeFocusAch = false;
     private int focusedRowIdx = 0;
     private int focusedBtnIdx = 0;
     private int stickDirY = 0;
@@ -128,6 +129,9 @@ public class Launcher extends Activity {
     private final Runnable stickRepeatTask = new Runnable() {
         @Override
         public void run() {
+            if (achievementsOverlay != null && achievementsOverlay.getVisibility() == View.VISIBLE) {
+                return;
+            }
             if (stickDirY != 0) {
                 onControllerVertical(stickDirY);
                 stickRepeatHandler.postDelayed(this, 125L);
@@ -152,12 +156,15 @@ public class Launcher extends Activity {
     private P5Views.SpecBadge specFps;
     private P5Views.SpecBadge specGfx;
     private P5Views.SpecBadge specExtra;
+    private P5Views.RoundedAchievementButton achievementsBtn;
+    private AchievementsOverlay achievementsOverlay;
 
     // Live file-status subtitles on Files tab
     private TextView gameSub;
     private TextView keysSub;
     private TextView saveSub;
     private TextView saveBackupSub;
+    private TextView achDataSub;
     private TextView driverSub;
     private TextView cacheSub;
     private TextView pakSub;
@@ -248,10 +255,18 @@ public class Launcher extends Activity {
     }
 
     boolean prepared() {
-        File note = new File(dataDir(), "spirv/import.txt");
+        File sp = new File(dataDir(), "spirv");
+        File note = new File(sp, "import.txt");
         if (!note.canRead()) return false;
+        boolean hasShaders = new File(sp, "shaders.pak").length() > 64
+                || new File(sp, "results.tsv").length() > 0;
+        if (!hasShaders) return false;
         try (BufferedReader r = new BufferedReader(new FileReader(note))) {
-            return gameName().equals(r.readLine());
+            String first = r.readLine();
+            String bid = r.readLine();
+            if (gameName().equals(first)) return true;
+            // Allow renamed/relocated NSPs of the same prepared build without forcing shader re-translation.
+            return bid != null && bid.trim().matches("[0-9A-Fa-f]{16}");
         } catch (Exception e) {
             return false;
         }
@@ -571,12 +586,15 @@ public class Launcher extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         if (Build.VERSION.SDK_INT >= 28) {
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             getWindow().setAttributes(lp);
         }
         hideSystemBars();
+        P5Theme.initFonts(this);
         P5Feedback.init(this);
         P5Feedback.setSfxEnabled(launcherSfxEnabled());
         P5Feedback.setHapticsEnabled(launcherHapticsEnabled());
@@ -642,6 +660,10 @@ public class Launcher extends Activity {
         }
         hideSystemBars();
         refresh();
+        refreshAchievementsBadge();
+        if (hasPhysicalGamepad() && !controllerMode) {
+            setControllerMode(true);
+        }
         if (bgView != null) {
             bgView.setHostResumed(true);
             if (hasPausedOnce) bgView.triggerSlash();
@@ -674,78 +696,78 @@ public class Launcher extends Activity {
         // DISPLAY (Resolution & Scaling -> Image Enhancement -> Widescreen & Framing -> Language)
         options.add(new Option(TAB_DISPLAY, "RESOLUTION",
                 "Resolución 3D", "3D Resolution",
-                "Escala de renderizado 3D (la interfaz se mantiene nítida)",
-                "3D scene render scale (UI stays crisp)",
+                "Calidad de imagen 3D del juego (los menus siempre se ven nitidos)",
+                "How sharp the 3D world looks (menus and text always stay crisp)",
                 new String[] {"360p", "480p", "540p", "720p", "1080p"},
                 new String[] {"360P", "480P", "540P", "720P", "1080P"},
                 new String[] {"360P", "480P", "540P", "720P", "1080P"}, 3, false));
         options.add(new Option(TAB_DISPLAY, "NX_DRS",
                 "Resolución dinámica 3D", "Dynamic Resolution (3D)",
-                "Escala solo el 3D (75%-100%) bajo carga para 30 FPS estables (UI nítida)",
-                "Adapts 3D scale (75%-100%) under heavy GPU load for steady FPS (UI stays crisp)",
+                "Baja un poco la nitidez 3D en escenas pesadas para mantener los FPS estables",
+                "Slightly lowers 3D sharpness during heavy scenes to keep frame rate smooth",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_HUD_1080",
                 "Resolución de interfaz", "Interface Resolution",
-                "720p es más rápido; 1080p hace el texto más fino",
-                "720p is faster; 1080p renders sharper menus and portraits",
+                "720p va mas rapido; 1080p hace que los menus y retratos se vean mas nitidos",
+                "720p is faster; 1080p makes menus, text, and character portraits sharper",
                 new String[] {"0", "1"},
                 new String[] {"720P", "1080P"},
                 new String[] {"720P", "1080P"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "SHARPEN_MODE",
                 "Nitidez y reescalado", "Sharpening & Upscaling",
-                "CAS es ligero y sin halos; FSR 1.0 reescala a resolución nativa",
-                "CAS is fast & ring-free; FSR 1.0 upscales to native display",
+                "Hace la imagen mas nitida: CAS realza detalles; FSR 1.0 mejora resoluciones bajas",
+                "Makes the picture sharper: CAS adds crisp detail; FSR 1.0 improves lower resolutions",
                 new String[] {"off", "cas", "fsr"},
                 new String[] {"NO", "CAS", "FSR 1.0"},
                 new String[] {"OFF", "CAS", "FSR 1.0"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "SHARPEN_STRENGTH",
                 "Intensidad de nitidez", "Sharpening Strength",
-                "Ajusta la fuerza de CAS o FSR 1.0 cuando está activo",
-                "Tunes CAS or FSR 1.0 sharpening intensity when enabled",
+                "Controla que tan fuerte se aplica el efecto de nitidez",
+                "Controls how strong the sharpening effect looks when turned on",
                 new String[] {"subtle", "med", "strong"},
                 new String[] {"SUAVE", "MEDIO", "FUERTE"},
                 new String[] {"SUBTLE", "MED", "STRONG"}, 1, false));
         options.add(new Option(TAB_DISPLAY, "NX_FXAA",
                 "Suavizado de bordes (FXAA)", "Anti-Aliasing (FXAA)",
-                "Suaviza los dientes de sierra 3D con bajo coste en GPU",
-                "Smooths 3D stair-stepping jaggies with low GPU overhead",
+                "Suaviza los bordes dentados en 3D con muy poco impacto en velocidad",
+                "Smooths jagged 3D edges with very little impact on performance",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_COLOR_PROFILE",
                 "Perfil de color", "Color Profile",
-                "Realza vibrancia y contraste sin coste de rendimiento",
-                "Zero-cost vibrance and contrast punch in the present pass",
+                "Realza la intensidad del color y el contraste sin afectar los FPS",
+                "Boosts color richness and contrast with zero performance cost",
                 new String[] {"0", "1", "2"},
                 new String[] {"NORMAL", "VÍVIDO", "P5 POP"},
                 new String[] {"DEFAULT", "VIVID", "P5 POP"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_ULTRAWIDE",
                 "Pantalla ancha real (Hor+)", "True Widescreen (Hor+)",
-                "Amplía el campo de visión horizontal en pantallas 20:9 / 21:9",
-                "Expands horizontal 3D FOV to fill 20:9 / 21:9 displays",
+                "Amplia la vista de la camara para llenar pantallas anchas (20:9 / 21:9) sin recortar",
+                "Widens the camera view to fill tall phone screens (20:9 / 21:9) cleanly",
                 new String[] {"0", "1"},
                 new String[] {"NO", "HOR+"},
                 new String[] {"OFF", "HOR+"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_UW_STRETCH_UI",
                 "Interfaz en Hor+", "Hor+ UI Framing",
-                "Mantener UI en 16:9 centrado o estirarla a los bordes",
-                "Keep UI undistorted 16:9 centered or stretch edge-to-edge",
+                "Mantiene los menus centrados en 16:9 o los extiende hasta los bordes",
+                "Keeps menus centered at normal width or stretches them edge to edge",
                 new String[] {"0", "1"},
                 new String[] {"16:9", "COMPLETA"},
                 new String[] {"16:9", "FULL"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "NX_STRETCH",
                 "Estirar imagen 16:9", "Fullscreen Stretch",
-                "Estira la imagen 16:9 a toda la pantalla (desactivado en Hor+)",
-                "Stretches 16:9 output to screen edges (disabled when Hor+ is on)",
+                "Estira la imagen para llenar toda la pantalla (no se usa si Pantalla ancha esta activa)",
+                "Stretches the screen to fill the edges (off when True Widescreen is enabled)",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "language",
                 "Idioma de textos y subtítulos", "Text & Subtitle Language",
-                "Idioma del texto del juego (las voces se eligen dentro del juego)",
-                "In-game text language (voice track is chosen in-game)",
+                "Idioma de menus y subtitulos (el idioma de las voces se elige dentro del juego)",
+                "Language for menus and subtitles (voice language is chosen inside the game)",
                 new String[] {"auto", "en-US", "es", "fr", "de", "it", "ja", "ko", "zh-Hans", "zh-Hant"},
                 new String[] {"Automático", "English", "Español", "Français", "Deutsch",
                         "Italiano", "日本語", "한국어", "简体中文", "繁體中文"},
@@ -755,92 +777,92 @@ public class Launcher extends Activity {
         // PERFORMANCE (Engine & Pacing -> Visual Quality -> Diagnostics)
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_CAP",
                 "Límite de FPS", "Frame Rate Cap",
-                "30 fps es estable; 60 fps es experimental",
-                "30 fps target for stability; 60 fps is experimental",
+                "30 FPS es lo mas estable; 60 FPS es experimental y usa mas bateria",
+                "30 FPS is the most stable; 60 FPS is experimental and uses more power",
                 new String[] {"30", "60"},
                 new String[] {"30 FPS", "60 FPS"},
                 new String[] {"30 FPS", "60 FPS"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_REPLAY_THREAD",
                 "Hilo de replay asíncrono", "Async Replay Thread",
-                "Separa la grabación de comandos del replay de Vulkan (más FPS)",
-                "Overlaps command recording and Vulkan replay across Big cores",
+                "Reparte el trabajo grafico entre varios nucleos del procesador para mejorar los FPS",
+                "Splits graphics work across CPU cores for smoother frame rates",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_ASYNC_PIPELINES",
                 "Compilación de shaders", "Shader Compilation",
-                "Inteligente mantiene UI/sombras síncronas y compila 3D en segundo plano (recomendado)",
-                "Smart keeps UI/HUD & shadows sync while 3D compiles async (recommended); Sync compiles on load",
+                "Reduce tirones al cargar efectos: Inteligente carga menus al instante y efectos 3D en segundo plano (recomendado)",
+                "Reduces stutter when loading new effects: Smart keeps menus instant and loads 3D effects in the background (recommended)",
                 new String[] {"2", "1", "0"},
                 new String[] {"INTELIG.", "TODO ASÍN.", "SÍNCRONO"},
                 new String[] {"SMART", "ALL ASYNC", "SYNC"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_PUSH_DESCRIPTORS",
                 "Descriptores push (Vulkan)", "Vulkan Push Descriptors",
-                "Auto activa VK_KHR_push_descriptor en GPUs compatibles (replay más rápido); No usa método clásico",
-                "Auto enables VK_KHR_push_descriptor on supported GPUs (faster CPU draw stream); Off uses fallback",
+                "Acelera el envio de graficos en telefonos compatibles (dejalo en Auto salvo que veas fallos visuales)",
+                "Speeds up graphics on supported phones (leave on Auto unless you see visual glitches)",
                 new String[] {"auto", "1", "0"},
                 new String[] {"AUTO", "SÍ", "NO"},
                 new String[] {"AUTO", "ON", "OFF"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "GRAPHICS",
                 "Calidad de texturas", "Texture Quality",
-                "Sesgo de mipmaps (Nítido usa -0.5 para mayor detalle)",
-                "Texture mipmap LOD bias (Sharp uses -0.5 for crisper detail)",
+                "Nivel de detalle de superficies, pisos y paredes (Nitido se ve mas claro)",
+                "Controls how detailed surfaces, floors, and walls look (Sharp looks clearest)",
                 new String[] {"low", "medium", "high", "sharp"},
                 new String[] {"BAJO", "MEDIO", "ALTO", "NÍTIDO"},
                 new String[] {"LOW", "MED", "HIGH", "SHARP"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_MAX_ANISO",
                 "Filtro anisotrópico", "Anisotropic Filtering",
-                "Claridad en suelos y calles en ángulo (4X es casi gratis en Mali)",
-                "Sharpens angled floors, streets & walls (4X is nearly free)",
+                "Mantiene claros los suelos y calles vistos en angulo (4X es rapido en la mayoria de telefonos)",
+                "Keeps floors, roads, and walls crisp when viewed at an angle (4X is fast on most phones)",
                 new String[] {"auto", "2", "4", "8", "16"},
                 new String[] {"AUTO", "2X", "4X", "8X", "16X"},
                 new String[] {"AUTO", "2X", "4X", "8X", "16X"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_MALI_TRILINEAR",
                 "Filtro mipmap", "Mipmap Filtering",
-                "Completo evita cortes en bordes y rayos; Base/Bilineal ahorran GPU en Mali",
-                "Full keeps smooth fades & curb transitions; Base/Bilinear save GPU on Mali",
+                "Controla como se suavizan las superficies a distancia (Completo se ve mejor; Base/Bilineal ahorran bateria)",
+                "Controls how smoothly textures blend into the distance (Full looks best; Base/Bilinear save battery)",
                 new String[] {"1", "3", "0"},
                 new String[] {"COMPLETO", "BASE", "BILINEAL"},
                 new String[] {"FULL", "BASE", "BILINEAR"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_SHADOWS",
                 "Sombras dinámicas", "Dynamic Shadows",
-                "Desactivarlas ahorra ~9% de GPU en escenas 3D",
-                "Disabling skips shadow map passes (~9% GPU savings)",
+                "Activa o desactiva las sombras de personajes y escenarios (desactivarlas da mas FPS)",
+                "Turns character and world shadows on or off (turning off boosts speed)",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_MALI_LOW_SHADOWS",
                 "Calidad de sombras", "Shadow Map Scale",
-                "0.5x reduce el coste de sombras cuando están activas",
-                "0.5x half-resolution shadows when shadows are enabled",
+                "0.5X dibuja sombras mas suaves y rapidas cuando las sombras estan activas",
+                "0.5X draws softer, faster shadows when Dynamic Shadows are on",
                 new String[] {"1", "0"},
                 new String[] {"0.5X", "1.0X"},
                 new String[] {"0.5X", "1.0X"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_DISABLE_BLOOM",
                 "Post-procesado (Bloom)", "Bloom Post-Processing",
-                "Desactivarlo omite 12 pasadas de desenfoque HDR por frame",
-                "Disabling skips 12 HDR bloom blur passes per frame",
+                "Brillo suave alrededor de luces y escenas brillantes (desactivarlo mejora la velocidad)",
+                "Soft light glow around bright scenes and effects (turning off improves speed)",
                 new String[] {"1", "0"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_NO_CROWD",
-                "Multitudes de NPCs", "Crowd NPCs",
-                "Desactivarlas mejora los FPS en zonas llenas como Shibuya",
-                "Disabling removes background crowds for higher FPS in cities",
-                new String[] {"1", "0"},
-                new String[] {"NO", "SÍ"},
-                new String[] {"OFF", "ON"}, 1, false));
+                "Densidad de multitudes", "Crowd Density",
+                "Controla cuantos peatones aparecen en calles llenas como Shibuya (25%/50% mejora mucho los FPS)",
+                "Controls how many background pedestrians appear in busy cities like Shibuya (25%/50% boosts FPS)",
+                new String[] {"1", "25", "50", "0"},
+                new String[] {"NO", "25%", "50%", "100%"},
+                new String[] {"OFF", "25%", "50%", "100%"}, 3, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_MODE",
                 "Superposición de rendimiento", "Performance Overlay",
-                "Muestra FPS, temperatura, consumo y más al jugar",
-                "Shows live FPS, battery temp, power draw, and stats while playing",
+                "Muestra FPS, temperatura y bateria en pantalla mientras juegas",
+                "Shows live frame rate, temperature, and battery usage while playing",
                 new String[] {"off", "simple", "compact", "full"},
                 new String[] {"NO", "SIMPLE", "COMP.", "TODO"},
                 new String[] {"OFF", "SIMPLE", "COMPACT", "FULL"}, 0, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_POS",
                 "Posición de superposición", "Overlay Position",
-                "Dónde aparece la barra de rendimiento en pantalla",
-                "Where the performance overlay sits on screen",
+                "Elige en que esquina o borde aparece el contador de rendimiento",
+                "Chooses where the performance counter sits on screen",
                 new String[] {"tl", "tc", "tr", "bl", "bc", "br"},
                 new String[] {"Arriba izquierda", "Arriba centro", "Arriba derecha",
                         "Abajo izquierda", "Abajo centro", "Abajo derecha"},
@@ -848,36 +870,71 @@ public class Launcher extends Activity {
                         "Bottom Left", "Bottom Center", "Bottom Right"}, 0, true));
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_SIZE",
                 "Tamaño de superposición", "Overlay Size",
-                "Ajusta el tamaño del texto en pantalla",
-                "Adjusts the on-screen overlay size",
+                "Cambia el tamano del texto del contador de rendimiento",
+                "Changes how large the performance counter text appears",
                 new String[] {"small", "medium", "large"},
                 new String[] {"PEQ", "MEDIO", "GRANDE"},
                 new String[] {"SMALL", "MED", "LARGE"}, 1, false));
         options.add(new Option(TAB_PERFORMANCE, "NX_FPS_BG",
                 "Fondo de superposición", "Overlay Background",
-                "Oscuro usa un recuadro translúcido; Transparente muestra solo texto",
-                "Dark uses a translucent box; Transparent shows outlined text only",
+                "Oscuro agrega una caja detras del texto; Transparente muestra solo las letras",
+                "Dark adds a shaded box behind the numbers; Transparent shows text only",
                 new String[] {"dark", "transparent"},
                 new String[] {"OSCURO", "TRANSP."},
                 new String[] {"DARK", "TRANSP."}, 0, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ACHIEVEMENT_TOAST",
+                "Notificación de logros", "Achievement Popups",
+                "Muestra un aviso en pantalla cuando desbloqueas un trofeo o premio",
+                "Shows a pop-up banner on screen when you unlock a trophy or award",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ACH_TOAST_SIZE",
+                "Tamaño de notificación", "Popup Size",
+                "Cambia que tan grande se ve el aviso de logros en pantalla",
+                "Changes how big achievement pop-ups look on screen",
+                new String[] {"small", "medium", "large"},
+                new String[] {"PEQ", "MEDIO", "GRANDE"},
+                new String[] {"SMALL", "MED", "LARGE"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ACH_TOAST_POS",
+                "Posición de notificación", "Popup Position",
+                "Elige en que parte de la pantalla aparece el aviso de logros",
+                "Chooses where achievement pop-ups appear on screen",
+                new String[] {"tc", "tl", "tr", "bc"},
+                new String[] {"Arriba centro", "Arriba izquierda", "Arriba derecha", "Abajo centro"},
+                new String[] {"Top Center", "Top Left", "Top Right", "Bottom Center"}, 0, true));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ACH_TOAST_SFX",
+                "Sonido de notificación", "Popup Sound",
+                "Reproduce un sonido propio al desbloquear trofeos, platino o premios de Thieves Den",
+                "Plays a unique sound when unlocking Trophies, Platinum, or Thieves Den awards",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_PERFORMANCE, "NX_ACH_TOAST_VOL",
+                "Volumen de notificación", "Popup Volume",
+                "Ajusta que tan fuerte suenan los avisos de logros",
+                "Adjusts how loud achievement pop-up sounds play",
+                new String[] {"25", "50", "75", "100"},
+                new String[] {"25%", "50%", "75%", "100%"},
+                new String[] {"25%", "50%", "75%", "100%"}, 3, false));
         options.add(new Option(TAB_FILES, "NX_ENABLE_LOG",
                 "Registro de depuración (nx.log)", "Debug Logging (nx.log)",
-                "Graba detalles del motor y GPU en nx.log (los cierres se guardan siempre)",
-                "Records engine & GPU details to nx.log (crashes are always logged automatically)",
+                "Guarda un archivo de diagnostico mientras juegas para reportar errores (los cierres siempre se guardan)",
+                "Saves a diagnostic log while playing to help troubleshoot bugs (crashes are always saved)",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_FILES, "NX_DEBUG_TRACE_BTN",
                 "Botón de captura de depuración (L0)", "Debug Trace Button (L0)",
-                "Muestra un botón L0 arriba al centro para capturar trazas de GPU y 1 fotograma (.ppm)",
-                "Shows a top-center L0 button to capture GPU pass timings, draw trace & 1 aligned frame (.ppm)",
+                "Solo para depuracion: agrega un boton L0 arriba para capturar datos graficos y 1 imagen",
+                "For troubleshooting only: adds a top L0 button to capture graphics diagnostics and 1 frame",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_FILES, "NX_DEBUG_TRACE_HUD",
                 "Volcado de texturas HUD (.bin)", "HUD Texture Dump (.bin)",
-                "Al pulsar L0 también guarda las texturas HUD/3D en .bin (archivos grandes)",
-                "Also dumps raw HUD/3D textures (.bin) when tapping L0 (large files)",
+                "Solo para depuracion: al pulsar L0 tambien guarda texturas sin comprimir (archivos grandes)",
+                "For troubleshooting only: also saves raw game textures when tapping L0 (large files)",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
@@ -885,71 +942,71 @@ public class Launcher extends Activity {
         // CONTROLS (Touchscreen -> Gamepad)
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_SHOW",
                 "Controles táctiles", "On-Screen Controls",
-                "Habilita o desactiva el mando virtual táctil",
-                "Enable or disable the virtual touchscreen overlay",
+                "Muestra u oculta los botones tactiles en pantalla",
+                "Turns the on-screen touch buttons on or off",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_HIDE",
                 "Ocultar controles táctiles", "Hide Touch Controls",
-                "Oculta los gráficos táctiles manteniendo la entrada activa",
-                "Keep touch controls invisible while still accepting touches",
+                "Vuelve invisibles los botones tactiles, pero siguen funcionando al tocarlos",
+                "Makes touch buttons invisible while still letting you tap them",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_SIZE",
                 "Tamaño de botones", "Button Size",
-                "Escala de los botones virtuales en pantalla",
-                "Scale of virtual touchscreen buttons",
+                "Hace mas grandes o pequenos los botones tactiles",
+                "Makes on-screen touch buttons larger or smaller",
                 new String[] {"80", "100", "125"},
                 new String[] {"PEQ", "NORMAL", "GRANDE"},
                 new String[] {"SMALL", "NORMAL", "LARGE"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_OPACITY",
                 "Opacidad de botones", "Button Opacity",
-                "Transparencia del mando táctil sobre el juego",
-                "Transparency of on-screen touch controls",
+                "Controla que tan transparentes se ven los botones sobre el juego",
+                "Controls how see-through the touch buttons look over the game",
                 new String[] {"50", "85", "100"},
                 new String[] {"50%", "85%", "100%"},
                 new String[] {"50%", "85%", "100%"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_STICK_SMOOTH",
                 "Suavizado de palanca táctil", "Joystick Smoothing",
-                "Filtrado adaptativo y zona muerta radial para un movimiento y cámara más fluidos",
-                "Velocity-adaptive filtering & radial deadzone for smoother movement and camera turns",
+                "Suaviza el movimiento de la palanca y la camara tactil para evitar saltos bruscos",
+                "Smooths touch stick movement and camera turns so aiming feels less twitchy",
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_HAPTICS",
                 "Vibración táctil de botones", "Touch Button Haptics",
-                "Pulso corto de vibración al pulsar botones virtuales o direcciones del D-Pad",
-                "Short tactile vibration pulse when pressing virtual buttons or D-pad directions",
+                "Vibracion breve del telefono cada vez que tocas un boton virtual",
+                "Short phone vibration pulse whenever you tap an on-screen button",
                 new String[] {"0", "1", "2"},
                 new String[] {"NO", "SUAVE", "FUERTE"},
                 new String[] {"OFF", "LIGHT", "STRONG"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_VIBRATION",
                 "Vibración del juego", "Game Vibration",
-                "Intensidad de la vibración del juego (HD Rumble) en el teléfono o mando",
-                "In-game HD Rumble vibration strength on phone motor or controller",
+                "Fuerza de la vibracion del juego en tu telefono o mando",
+                "How strong in-game rumble feels on your phone or controller",
                 new String[] {"0", "50", "100"},
                 new String[] {"NO", "50%", "100%"},
                 new String[] {"OFF", "50%", "100%"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_STICK_SENSITIVITY",
                 "Sensibilidad palanca táctil", "Touch Stick Sensitivity",
-                "Velocidad de respuesta del stick izquierdo táctil",
-                "Response multiplier for the virtual left analog stick",
+                "Que tan rapido responde la palanca izquierda tactil al moverte",
+                "How fast the on-screen left stick responds when moving",
                 new String[] {"50", "75", "100", "125", "150", "200"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "200%"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "200%"}, 2, true));
         options.add(new Option(TAB_CONTROLS, "NX_CAMERA_SENSITIVITY",
                 "Sensibilidad cámara táctil", "Touch Camera Sensitivity",
-                "Velocidad de giro de cámara al arrastrar en pantalla",
-                "Rotation speed for touch camera drag",
+                "Que tan rapido gira la camara al deslizar el dedo en pantalla",
+                "How fast the camera turns when dragging your finger across the screen",
                 new String[] {"50", "75", "100", "125", "150", "200", "250"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "200%", "250%"},
                 new String[] {"50%", "75%", "100%", "125%", "150%", "200%", "250%"}, 2, true));
         options.add(new Option(TAB_CONTROLS, "NX_GAMEPAD_LAYOUT",
                 "Distribución del mando físico", "Physical Gamepad Layout",
-                "Mapeo de botones A/B/X/Y para mandos Bluetooth o USB",
-                "Face button mapping for Bluetooth / USB controllers",
+                "Elige si los botones A/B/X/Y de tu mando Bluetooth o USB siguen el orden de Nintendo o Xbox",
+                "Matches your Bluetooth or USB controller's A/B/X/Y buttons to Nintendo or Xbox order",
                 new String[] {"0", "1"},
                 new String[] {"NINTENDO", "XBOX / PC"},
                 new String[] {"NINTENDO", "XBOX / PC"}, 0, false));
@@ -1105,14 +1162,25 @@ public class Launcher extends Activity {
         ppLp.rightMargin = dp(18);
         rail.addView(pinnedPlay, ppLp);
 
-        // Compact bottom version / alert stamp
+        // Compact bottom version / alert stamp (tap opens FILES -> ABOUT, or FILES -> DATA when warning)
         railStatusText = new TextView(this);
         railStatusText.setTypeface(P5Theme.monoBold());
         railStatusText.setTextSize(10.5f);
         railStatusText.setTextColor(P5Theme.MUTED_TEXT);
         railStatusText.setSingleLine(true);
         railStatusText.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        railStatusText.setPadding(dp(6), dp(5), dp(14), 0);
+        railStatusText.setPadding(dp(6), dp(5), dp(14), dp(2));
+        railStatusText.setClickable(true);
+        railStatusText.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                P5Feedback.tab(Launcher.this);
+                CharSequence cur = railStatusText.getText();
+                int targetSub = (cur != null && cur.toString().startsWith("! ")) ? 0 : 3;
+                selectTab(TAB_FILES, true);
+                selectSubTab(TAB_FILES, targetSub, true);
+            }
+        });
         rail.addView(railStatusText);
 
         return rail;
@@ -1137,6 +1205,28 @@ public class Launcher extends Activity {
         addSpecBadge(specBar, "LOGS", "EXPORT", false, TAB_FILES, 2);
         panel.addView(specBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Top-right rounded-corner Achievements button (Home screen only)
+        LinearLayout achRow = new LinearLayout(this);
+        achRow.setOrientation(LinearLayout.HORIZONTAL);
+        achRow.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        achRow.setClipChildren(false);
+        achievementsBtn = new P5Views.RoundedAchievementButton(this, t("LOGROS", "ACHIEVEMENTS"));
+        achievementsBtn.setShowKeyBadge(controllerMode);
+        achievementsBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                P5Feedback.confirm(Launcher.this);
+                openAchievementsPage();
+            }
+        });
+        LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(38));
+        abLp.topMargin = dp(8);
+        achRow.addView(achievementsBtn, abLp);
+        panel.addView(achRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        refreshAchievementsBadge();
 
         // Breathing space so procedural P5 art or custom wallpaper shines
         View spacer = new View(this);
@@ -1307,8 +1397,8 @@ public class Launcher extends Activity {
         // Move Controls Editor right beneath master On-Screen Controls toggle
         addActionRow(list,
                 t("Posición de controles táctiles", "On-Screen Controls Layout"),
-                t("Arrastra y acomoda los botones directamente en pantalla",
-                        "Drag and position virtual buttons directly on screen"),
+                t("Arrastra, mueve y acomoda los botones tactiles donde te resulte comodo",
+                        "Drag and arrange touch buttons wherever they feel comfortable"),
                 t("EDITAR", "EDIT LAYOUT"),
                 new View.OnClickListener() {
                     @Override
@@ -1341,7 +1431,7 @@ public class Launcher extends Activity {
         col.setOrientation(LinearLayout.VERTICAL);
 
         addHeaderWithSubTabs(col, TAB_FILES, t("ARCHIVOS", "FILES"),
-                new String[] {t("DATOS", "DATA"), t("APARIENCIA", "APPEARANCE"), t("REGISTROS", "LOGS")});
+                new String[] {t("DATOS", "DATA"), t("APARIENCIA", "APPEARANCE"), t("LOGS", "LOGS"), t("CRÉDITOS", "ABOUT")});
 
         ScrollView scroll = new ScrollView(this);
         scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -1355,7 +1445,7 @@ public class Launcher extends Activity {
 
         gameSub = addActionRow(list,
                 t("Archivo del juego (.nsp / .xci)", "Game File (.nsp / .xci)"),
-                t("Persona 5 Royal 1.0.0 base", "Persona 5 Royal 1.0.0 base dump"),
+                t("Elige tu archivo base de Persona 5 Royal 1.0.0", "Select your Persona 5 Royal 1.0.0 game file"),
                 t("ELEGIR", "CHOOSE"),
                 new View.OnClickListener() {
                     @Override
@@ -1364,7 +1454,7 @@ public class Launcher extends Activity {
 
         keysSub = addActionRow(list,
                 t("Claves (prod.keys)", "Console Keys (prod.keys)"),
-                t("Necesarias para leer archivos .nsp / .xci", "Required to decrypt .nsp / .xci files"),
+                t("Archivo prod.keys necesario para abrir el juego", "Your prod.keys file needed to read the game file"),
                 t("ELEGIR", "CHOOSE"),
                 new View.OnClickListener() {
                     @Override
@@ -1373,8 +1463,8 @@ public class Launcher extends Activity {
 
         saveSub = addActionRow(list,
                 t("Partidas guardadas", "Save Data"),
-                t("Importa desde ZIP o carpeta (JKSV / Checkpoint) o exporta a Descargas",
-                        "Import ZIP/folder (JKSV / Checkpoint) or export backup to Download"),
+                t("Importa partidas (ZIP o carpeta) o guarda una copia en Descargas",
+                        "Import saves from a ZIP or folder, or export a backup to Downloads"),
                 t("IMPORTAR", "IMPORT"),
                 new View.OnClickListener() {
                     @Override
@@ -1394,8 +1484,8 @@ public class Launcher extends Activity {
 
         saveBackupSub = addActionRow(list,
                 t("Copias de seguridad locales", "Quick Save Backup & Restore"),
-                t("Crea instantáneas locales en user/save_backup_*",
-                        "Creates instant local snapshots in user/save_backup_*"),
+                t("Guarda y restaura copias rapidas de tus partidas en este dispositivo",
+                        "Save and restore quick local snapshots of your saves on this device"),
                 t("RESPALDAR", "BACKUP"),
                 new View.OnClickListener() {
                     @Override
@@ -1413,10 +1503,30 @@ public class Launcher extends Activity {
                     }
                 }, false);
 
+        achDataSub = addActionRow(list,
+                t("Datos de logros", "Achievements Data"),
+                t("Sin sincronizar", "Not synced yet"),
+                t("REINICIAR", "RESET"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) { askAccess(); return; }
+                        askResetAchievements();
+                    }
+                },
+                t("LIMPIAR ICONOS", "CLEAR ICONS"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) { askAccess(); return; }
+                        askClearAchievementIcons();
+                    }
+                }, false);
+
         addActionRow(list,
                 t("Traducción / Mod (.cpk)", "Translation / CPK Mod"),
-                t("Instala un paquete PATCH1.CPK en mods/translation/",
-                        "Installs a PATCH1.CPK mod into mods/translation/"),
+                t("Instala un archivo PATCH1.CPK de traduccion o mod",
+                        "Install a PATCH1.CPK translation patch or game mod"),
                 t("IMPORTAR CPK", "IMPORT CPK"),
                 new View.OnClickListener() {
                     @Override
@@ -1487,8 +1597,8 @@ public class Launcher extends Activity {
         motTitle.setTextColor(P5Theme.PAPER_WHITE);
         motTextCol.addView(motTitle);
         TextView motDesc = new TextView(this);
-        motDesc.setText(t("Estático ahorra batería; Animado activa cintas y giroscopio",
-                "Static freezes the default backdrop; Animated enables ribbons & gyro"));
+        motDesc.setText(t("Estatico ahorra bateria; Animado mueve el fondo con la inclinacion del telefono",
+                "Static saves battery; Animated adds moving ribbons and tilt motion"));
         motDesc.setTypeface(P5Theme.bodyRegular());
         motDesc.setTextSize(11.5f);
         motDesc.setTextColor(P5Theme.MUTED_TEXT);
@@ -1521,8 +1631,8 @@ public class Launcher extends Activity {
         htTitle.setTextColor(P5Theme.PAPER_WHITE);
         htTextCol.addView(htTitle);
         TextView htDesc = new TextView(this);
-        htDesc.setText(t("Puntos Ben-Day del fondo por defecto",
-                "Ben-Day dot treatment on the Default Wallpaper"));
+        htDesc.setText(t("Patron de puntos decorativos sobre el fondo por defecto",
+                "Comic-style dot pattern shown on the default background"));
         htDesc.setTypeface(P5Theme.bodyRegular());
         htDesc.setTextSize(11.5f);
         htDesc.setTextColor(P5Theme.MUTED_TEXT);
@@ -1555,8 +1665,8 @@ public class Launcher extends Activity {
         dimTitle.setTextColor(P5Theme.PAPER_WHITE);
         dimTextCol.addView(dimTitle);
         TextView dimDesc = new TextView(this);
-        dimDesc.setText(t("Ajusta el contraste sobre tu imagen de fondo",
-                "Controls overlay darkness over your custom wallpaper"));
+        dimDesc.setText(t("Oscurece tu imagen personalizada para que los menus sean faciles de leer",
+                "Darkens your custom wallpaper so menu text stays easy to read"));
         dimDesc.setTypeface(P5Theme.bodyRegular());
         dimDesc.setTextSize(11.5f);
         dimDesc.setTextColor(P5Theme.MUTED_TEXT);
@@ -1589,8 +1699,8 @@ public class Launcher extends Activity {
         sfxTitle.setTextColor(P5Theme.PAPER_WHITE);
         sfxTextCol.addView(sfxTitle);
         TextView sfxDesc = new TextView(this);
-        sfxDesc.setText(t("Efectos de clic y cambio de pestaña estilo P5",
-                "P5-style UI clicks, tab swishes, and launch slash audio"));
+        sfxDesc.setText(t("Activa o silencia los sonidos de clic y menus del lanzador",
+                "Turns menu clicks and navigation sound effects on or off"));
         sfxDesc.setTypeface(P5Theme.bodyRegular());
         sfxDesc.setTextSize(11.5f);
         sfxDesc.setTextColor(P5Theme.MUTED_TEXT);
@@ -1620,8 +1730,8 @@ public class Launcher extends Activity {
         hapTitle.setTextColor(P5Theme.PAPER_WHITE);
         hapTextCol.addView(hapTitle);
         TextView hapDesc = new TextView(this);
-        hapDesc.setText(t("Respuesta táctil al pulsar pestañas y botones",
-                "Tactile vibration feedback on tabs, toggles, and PLAY"));
+        hapDesc.setText(t("Vibracion suave al tocar pestanas, opciones y el boton JUGAR",
+                "Light vibration feedback when tapping tabs, options, and PLAY"));
         hapDesc.setTypeface(P5Theme.bodyRegular());
         hapDesc.setTextSize(11.5f);
         hapDesc.setTextColor(P5Theme.MUTED_TEXT);
@@ -1641,8 +1751,8 @@ public class Launcher extends Activity {
 
         addActionRow(list,
                 t("Acceso directo con icono propio", "Custom Home Shortcut Icon"),
-                t("Crea un acceso directo en tu pantalla de inicio con tu imagen",
-                        "Pins a home screen shortcut using your own picture"),
+                t("Crea un acceso directo en tu pantalla de inicio usando la imagen que elijas",
+                        "Adds a shortcut to your home screen using any picture you pick"),
                 t("ELEGIR", "CHOOSE"),
                 new View.OnClickListener() {
                     @Override
@@ -1661,8 +1771,8 @@ public class Launcher extends Activity {
 
         addActionRow(list,
                 t("Registros de depuración", "Debug Logs"),
-                t("Exporta equipo, ajustes, cierres, nx.log y logcat a Download/p5r-log.txt",
-                        "Exports device info, settings, crash log, nx.log & logcat to Download/p5r-log.txt"),
+                t("Guarda informacion del telefono, ajustes y registros de errores en Download/p5r-log.txt",
+                        "Saves device info, settings, and crash logs to Download/p5r-log.txt for bug reports"),
                 t("EXPORTAR", "EXPORT LOGS"),
                 new View.OnClickListener() {
                     @Override
@@ -1670,6 +1780,70 @@ public class Launcher extends Activity {
                 }, null, null, true);
 
         tagSubTabFrom(list, filesLogsStart, 2);
+        int filesAboutStart = list.getChildCount();
+
+        addActionRow(list,
+                t("Persona 5 Royal Android - Fork optimizado (", "Persona 5 Royal Android - Optimized Fork (")
+                        + buildVersionShort() + ")",
+                t("Mantenido y optimizado por Chakeyy · Licencia GPL-3.0 (Chakeyy/p5r-android)",
+                        "Maintained & optimized by Chakeyy · GPL-3.0 License (Chakeyy/p5r-android)"),
+                "GITHUB",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openExternalUrl("https://github.com/Chakeyy/p5r-android");
+                    }
+                }, null, null, true);
+
+        addActionRow(list,
+                t("Port original de P5R Android", "Upstream P5R Android Port"),
+                t("Brandon04Gonzalez - Base original del port de Persona 5 Royal para Android (MIT)",
+                        "Brandon04Gonzalez - Original Persona 5 Royal Android port base (MIT)"),
+                "GITHUB",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openExternalUrl("https://github.com/Brandon04Gonzalez/p5r-android");
+                    }
+                }, null, null, false);
+
+        addActionRow(list,
+                t("Motor base de Nintendo Switch", "Switch Runtime Base"),
+                t("BelmanteGu (Projeto Belmante) - Runtime base Super Mario Bros. Wonder Recomp (MIT)",
+                        "BelmanteGu (Projeto Belmante) - Super Mario Bros. Wonder Recomp runtime (MIT)"),
+                "GITHUB",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openExternalUrl("https://github.com/BelmanteGu/SuperMarioWonderRecomp");
+                    }
+                }, null, null, false);
+
+        addActionRow(list,
+                t("Traductor de shaders (Maxwell -> SPIR-V)", "Shader Translator (Maxwell -> SPIR-V)"),
+                t("Ryujinx / Ryubing - Traductor de shaders compilado con .NET NativeAOT (MIT)",
+                        "Ryujinx / Ryubing - Shader translator compiled via .NET NativeAOT (MIT)"),
+                "GITHUB",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openExternalUrl("https://github.com/Ryubing/Ryujinx");
+                    }
+                }, null, null, false);
+
+        addActionRow(list,
+                t("Cargador de drivers Adreno", "Custom Adreno Driver Loader"),
+                t("Billy Laws (bylaws) - libadrenotools para drivers Turnip/Vulkan personalizados (BSD-2)",
+                        "Billy Laws (bylaws) - libadrenotools for custom Turnip/Vulkan drivers (BSD-2)"),
+                "GITHUB",
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        openExternalUrl("https://github.com/bylaws/libadrenotools");
+                    }
+                }, null, null, false);
+
+        tagSubTabFrom(list, filesAboutStart, 3);
         tabLists[TAB_FILES] = list;
         tabScrolls[TAB_FILES] = scroll;
         scroll.addView(list);
@@ -1855,6 +2029,7 @@ public class Launcher extends Activity {
         if (animate && idx == activeTab && (subTabCount[idx] == 0 || subIdx == activeSubTab[idx])) return;
         boolean sameTab = (idx == activeTab);
         activeTab = idx;
+        if (idx == TAB_PLAY) homeFocusAch = false;
         if (subTabCount[idx] > 0) {
             int clamped = Math.max(0, Math.min(subTabCount[idx] - 1, subIdx));
             activeSubTab[idx] = clamped;
@@ -1943,12 +2118,38 @@ public class Launcher extends Activity {
 
     // ---- Physical Controller Navigation Engine ----
 
+    private boolean hasPhysicalGamepad() {
+        int[] ids = InputDevice.getDeviceIds();
+        for (int id : ids) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (dev == null || dev.isVirtual()) continue;
+            if ((dev.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void resetLauncherStickState() {
+        stickRepeatHandler.removeCallbacks(stickRepeatTask);
+        stickDirX = 0;
+        stickDirY = 0;
+        ltDown = false;
+        rtDown = false;
+    }
+
     private void setControllerMode(boolean active) {
         if (controllerMode == active) return;
         controllerMode = active;
         P5Views.setControllerModeActive(active);
         for (int t = 0; t < TAB_COUNT; t++) {
             if (subTabBars[t] != null) subTabBars[t].setShowTriggers(active);
+        }
+        if (achievementsBtn != null) {
+            achievementsBtn.setShowKeyBadge(active);
+        }
+        if (achievementsOverlay != null) {
+            achievementsOverlay.setControllerMode(active);
         }
         if (controllerHintBar != null) {
             controllerHintBar.setVisibility(active ? View.VISIBLE : View.GONE);
@@ -1963,6 +2164,7 @@ public class Launcher extends Activity {
 
     private void clearControllerFocusVisuals() {
         if (heroPlay != null) heroPlay.setControllerFocused(false);
+        if (achievementsBtn != null) achievementsBtn.setControllerFocused(false);
         for (int t = 0; t < TAB_COUNT; t++) {
             LinearLayout list = tabLists[t];
             if (list == null) continue;
@@ -2039,7 +2241,11 @@ public class Launcher extends Activity {
         clearControllerFocusVisuals();
         if (!controllerMode) return;
         if (activeTab == TAB_PLAY) {
-            if (heroPlay != null) heroPlay.setControllerFocused(true);
+            if (homeFocusAch && achievementsBtn != null) {
+                achievementsBtn.setControllerFocused(true);
+            } else if (heroPlay != null) {
+                heroPlay.setControllerFocused(true);
+            }
             return;
         }
         List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
@@ -2069,11 +2275,19 @@ public class Launcher extends Activity {
         String okLbl = "A";
         String backLbl = "B";
         if (activeTab == TAB_PLAY) {
-            controllerHintBar.setSplitHints(
-                    new String[] {okLbl + " / START"},
-                    new String[] {t("JUGAR", "PLAY")},
-                    new String[] {"LB / RB", "▲▼"},
-                    new String[] {t("PESTAÑAS", "TABS"), t("MENÚ", "MENU")});
+            if (homeFocusAch) {
+                controllerHintBar.setSplitHints(
+                        new String[] {okLbl, "START"},
+                        new String[] {t("ABRIR", "OPEN"), t("JUGAR", "PLAY")},
+                        new String[] {"LB/RB"},
+                        new String[] {t("PESTAÑAS", "TABS")});
+            } else {
+                controllerHintBar.setSplitHints(
+                        new String[] {okLbl + " / START", "Y"},
+                        new String[] {t("JUGAR", "PLAY"), t("LOGROS", "ACHIEVEMENTS")},
+                        new String[] {"LB/RB"},
+                        new String[] {t("PESTAÑAS", "TABS")});
+            }
             return;
         }
         List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
@@ -2083,8 +2297,12 @@ public class Launcher extends Activity {
         List<P5Views.SlashButton> btns = row != null ? findButtonsInRow(row) : java.util.Collections.<P5Views.SlashButton>emptyList();
 
         // Fixed right-aligned global controls (never shift horizontally when moving Up/Down)
-        String[] rk = new String[] {"LB / RB", backLbl, "START"};
-        String[] rl = new String[] {t("PESTAÑAS", "TABS"), t("INICIO", "HOME"), t("JUGAR", "PLAY")};
+        String[] rk = (subTabCount[activeTab] > 1)
+                ? new String[] {"LB/RB", "LT/RT", backLbl, "START"}
+                : new String[] {"LB/RB", backLbl, "START"};
+        String[] rl = (subTabCount[activeTab] > 1)
+                ? new String[] {t("PESTAÑAS", "TABS"), t("SUBPEST.", "SUB-TABS"), t("INICIO", "HOME"), t("JUGAR", "PLAY")}
+                : new String[] {t("PESTAÑAS", "TABS"), t("INICIO", "HOME"), t("JUGAR", "PLAY")};
 
         // Contextual left-aligned row action only
         if (hasSeg) {
@@ -2108,8 +2326,13 @@ public class Launcher extends Activity {
     private void onControllerVertical(int dir) {
         setControllerMode(true);
         if (activeTab == TAB_PLAY) {
-            int nextTab = (activeTab + dir + TAB_COUNT) % TAB_COUNT;
-            selectTab(nextTab, true);
+            boolean wantAch = (dir < 0);
+            if (wantAch != homeFocusAch) {
+                homeFocusAch = wantAch;
+                P5Feedback.tick(this);
+                refreshControllerFocus(false);
+                updateControllerHints();
+            }
             return;
         }
         List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
@@ -2153,9 +2376,8 @@ public class Launcher extends Activity {
     private void onControllerSectionJump(int dir) {
         setControllerMode(true);
         if (activeTab == TAB_PLAY || subTabCount[activeTab] <= 1) return;
-        int cur = activeSubTab[activeTab];
-        int next = Math.max(0, Math.min(subTabCount[activeTab] - 1, cur + dir));
-        if (next == cur) return;
+        int count = subTabCount[activeTab];
+        int next = (activeSubTab[activeTab] + dir + count) % count;
         P5Feedback.tab(this);
         selectSubTab(activeTab, next, true);
     }
@@ -2163,7 +2385,12 @@ public class Launcher extends Activity {
     private void onControllerConfirm() {
         setControllerMode(true);
         if (activeTab == TAB_PLAY) {
-            onPlayClicked();
+            if (homeFocusAch) {
+                P5Feedback.confirm(this);
+                openAchievementsPage();
+            } else {
+                onPlayClicked();
+            }
             return;
         }
         List<P5Views.AngledRowLayout> rows = getInteractiveRows(activeTab);
@@ -2190,7 +2417,27 @@ public class Launcher extends Activity {
     }
 
     @Override
+    public void onBackPressed() {
+        if (achievementsOverlay != null && achievementsOverlay.getVisibility() == View.VISIBLE) {
+            resetLauncherStickState();
+            P5Feedback.cancel(this);
+            achievementsOverlay.close();
+            refreshAchievementsBadge();
+            if (controllerMode) {
+                refreshControllerFocus(false);
+                updateControllerHints();
+            }
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (achievementsOverlay != null && achievementsOverlay.getVisibility() == View.VISIBLE) {
+            if (achievementsOverlay.handleKeyEvent(event)) return true;
+            return super.dispatchKeyEvent(event);
+        }
         int keyCode = event.getKeyCode();
         int action = event.getAction();
         boolean handledKey =
@@ -2273,11 +2520,20 @@ public class Launcher extends Activity {
             }
             return true;
         }
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_Y && activeTab == TAB_PLAY) {
+            setControllerMode(true);
+            P5Feedback.confirm(this);
+            openAchievementsPage();
+            return true;
+        }
         return true;
     }
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
+        if (achievementsOverlay != null && achievementsOverlay.getVisibility() == View.VISIBLE) {
+            return achievementsOverlay.handleGenericMotionEvent(event);
+        }
         if ((event.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
                 || (event.getSource() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD) {
             float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
@@ -2433,6 +2689,24 @@ public class Launcher extends Activity {
             if ("NX_VIBRATION".equals(o.key) && v == null) {
                 v = "0";
             }
+            if ("NX_ACHIEVEMENT_TOAST".equals(o.key) && v == null) {
+                v = "1";
+            }
+            if ("NX_ACH_TOAST_SIZE".equals(o.key) && v == null) {
+                v = "medium";
+            }
+            if ("NX_ACH_TOAST_POS".equals(o.key) && v == null) {
+                v = "tc";
+            }
+            if ("NX_ACH_TOAST_SFX".equals(o.key) && v == null) {
+                v = "1";
+            }
+            if ("NX_ACH_TOAST_VOL".equals(o.key) && v == null) {
+                v = "100";
+            }
+            if ("NX_SHADOWS".equals(o.key) && "2".equals(v)) {
+                v = "1";
+            }
             if ("NX_FPS_MODE".equals(o.key) && v == null && "1".equals(config.get("NX_SHOW_FPS"))) {
                 v = "simple";
             }
@@ -2461,6 +2735,19 @@ public class Launcher extends Activity {
         boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
         Option fpsModeOpt = findOption("NX_FPS_MODE");
         boolean fpsOverlayOn = fpsModeOpt != null && !"off".equals(fpsModeOpt.values[fpsModeOpt.pick]);
+        Option achToastOpt = findOption("NX_ACHIEVEMENT_TOAST");
+        boolean achToastOn = achToastOpt == null || "1".equals(achToastOpt.values[achToastOpt.pick]);
+        Option achSfxOpt = findOption("NX_ACH_TOAST_SFX");
+        boolean achSfxOn = achToastOn && (achSfxOpt == null || "1".equals(achSfxOpt.values[achSfxOpt.pick]));
+        Option achVolOpt = findOption("NX_ACH_TOAST_VOL");
+        int achVol = 100;
+        if (achVolOpt != null) {
+            try {
+                achVol = Integer.parseInt(achVolOpt.values[achVolOpt.pick]);
+            } catch (Exception ignored) {
+            }
+        }
+        P5Feedback.setAchievementVolume(achVol);
         Option gpLayoutOpt = findOption("NX_GAMEPAD_LAYOUT");
         P5Views.setXboxGamepadLayout(gpLayoutOpt != null && "1".equals(gpLayoutOpt.values[gpLayoutOpt.pick]));
 
@@ -2475,6 +2762,10 @@ public class Launcher extends Activity {
             else if ("NX_FPS_POS".equals(o.key)
                     || "NX_FPS_SIZE".equals(o.key)
                     || "NX_FPS_BG".equals(o.key)) enabled = fpsOverlayOn;
+            else if ("NX_ACH_TOAST_SIZE".equals(o.key)
+                    || "NX_ACH_TOAST_POS".equals(o.key)
+                    || "NX_ACH_TOAST_SFX".equals(o.key)) enabled = achToastOn;
+            else if ("NX_ACH_TOAST_VOL".equals(o.key)) enabled = achSfxOn;
             else if ("NX_UW_STRETCH_UI".equals(o.key)) enabled = uwOn;
             else if ("NX_STRETCH".equals(o.key)) enabled = !uwOn;
             else if ("NX_TOUCH_HIDE".equals(o.key)
@@ -2527,13 +2818,204 @@ public class Launcher extends Activity {
         }
     }
 
-    private String buildVersionStamp() {
+    private void refreshAchievementsBadge() {
+        try {
+            AchievementsData d = AchievementsData.load();
+            if (achievementsBtn != null) achievementsBtn.setCount(d.totalUnlocked(), d.totalCount());
+            if (achDataSub != null) {
+                String state = d.totalUnlocked() + "/" + d.totalCount()
+                        + t(" desbloqueados", " unlocked")
+                        + " - "
+                        + (d.hasAwardsMeta ? (d.awardsTotal() + " " + t("iconos NSP", "icons synced"))
+                                           : t("sin iconos NSP", "no NSP icons"));
+                achDataSub.setText(state);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void askResetAchievements() {
+        P5Views.showMessageDialog(this,
+                t("Reiniciar logros", "Reset Achievements"),
+                t("Esto borra tu progreso de logros, el objetivo fijado y los spoilers mostrados. Tus partidas guardadas NO se modifican.",
+                  "This clears saved achievement progress, pinned target, and revealed spoilers. Your game saves are NOT touched."),
+                t("REINICIAR", "RESET"),
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        File pf = AchievementsData.progressFile();
+                        if (pf.exists()) pf.delete();
+                        AchievementsData.achPrefs(Launcher.this).edit().clear().apply();
+                        refreshAchievementsBadge();
+                        if (achievementsOverlay != null) achievementsOverlay.resetMemoryStateAndReload();
+                        Toast.makeText(Launcher.this,
+                                t("Progreso de logros reiniciado", "Achievement progress reset"),
+                                Toast.LENGTH_SHORT).show();
+                    }
+                },
+                null, null,
+                t("CANCELAR", "CANCEL"));
+    }
+
+    private void askClearAchievementIcons() {
+        P5Views.showMessageDialog(this,
+                t("Limpiar iconos NSP", "Clear NSP Icons"),
+                t("Elimina los metadatos e iconos extraidos de Thieves Den para volver a sincronizar desde tu NSP. Tu progreso desbloqueado se conserva.",
+                  "Removes extracted Thieves Den metadata and icons so you can re-sync cleanly from your NSP. Unlocked progress is kept."),
+                t("LIMPIAR", "CLEAR"),
+                new Runnable() {
+                    @Override
+                    public void run() {
+                        File dir = new File(dataDir(), "achievements");
+                        File meta = new File(dir, "awards_meta.json");
+                        if (meta.exists()) meta.delete();
+                        File icons = new File(dir, "icons");
+                        File[] list = icons.listFiles();
+                        if (list != null) {
+                            for (File f : list) {
+                                if (f.isFile()) f.delete();
+                            }
+                        }
+                        refreshAchievementsBadge();
+                        if (achievementsOverlay != null) achievementsOverlay.resetMemoryStateAndReload();
+                        Toast.makeText(Launcher.this,
+                                t("Iconos de Thieves Den eliminados", "Thieves Den icons cleared"),
+                                Toast.LENGTH_SHORT).show();
+                    }
+                },
+                null, null,
+                t("CANCELAR", "CANCEL"));
+    }
+
+    private void openAchievementsPage() {
+        if (rootFrame == null) return;
+        resetLauncherStickState();
+        if (achievementsOverlay == null) {
+            achievementsOverlay = new AchievementsOverlay(this, new AchievementsOverlay.Host() {
+                @Override
+                public void onAchievementsClosed() {
+                    resetLauncherStickState();
+                    if (achievementsOverlay != null) achievementsOverlay.close();
+                    refreshAchievementsBadge();
+                    if (controllerMode) {
+                        refreshControllerFocus(false);
+                        updateControllerHints();
+                    }
+                }
+
+                @Override
+                public void onAchievementsUpdated(int unlocked, int total) {
+                    if (achievementsBtn != null) achievementsBtn.setCount(unlocked, total);
+                }
+
+                @Override
+                public boolean hasStorageAccess() {
+                    return hasAccess();
+                }
+
+                @Override
+                public void requestStorageAccess() {
+                    askAccess();
+                }
+
+                @Override
+                public Uri getGameUri() {
+                    String u = gameUri();
+                    return u != null ? Uri.parse(u) : null;
+                }
+
+                @Override
+                public String getGameName() {
+                    return gameName();
+                }
+
+                @Override
+                public File getKeysFile(String name) {
+                    return keysFile(Launcher.this, name);
+                }
+
+                @Override
+                public boolean isToastEnabled() {
+                    Option o = findOption("NX_ACHIEVEMENT_TOAST");
+                    return o == null || "1".equals(o.values[o.pick]);
+                }
+
+                @Override
+                public String getToastSize() {
+                    Option o = findOption("NX_ACH_TOAST_SIZE");
+                    return o != null ? o.values[o.pick] : "medium";
+                }
+
+                @Override
+                public String getToastPos() {
+                    Option o = findOption("NX_ACH_TOAST_POS");
+                    return o != null ? o.values[o.pick] : "tc";
+                }
+
+                @Override
+                public boolean isToastSfxEnabled() {
+                    Option sOpt = findOption("NX_ACH_TOAST_SFX");
+                    return sOpt == null || "1".equals(sOpt.values[sOpt.pick]);
+                }
+
+                @Override
+                public int getToastVolume() {
+                    Option o = findOption("NX_ACH_TOAST_VOL");
+                    if (o == null) return 100;
+                    try {
+                        return Integer.parseInt(o.values[o.pick]);
+                    } catch (Exception ignored) {
+                        return 100;
+                    }
+                }
+
+                @Override
+                public void onControllerModeChanged(boolean active) {
+                    setControllerMode(active);
+                }
+
+                @Override
+                public void setPopupOption(String key, String value) {
+                    Option o = findOption(key);
+                    if (o == null || value == null) return;
+                    for (int i = 0; i < o.values.length; i++) {
+                        if (value.equals(o.values[i])) {
+                            o.pick = i;
+                            save();
+                            syncOptionViews();
+                            return;
+                        }
+                    }
+                }
+            });
+            rootFrame.addView(achievementsOverlay, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+        achievementsOverlay.bringToFront();
+        achievementsOverlay.open();
+    }
+
+    private String buildVersionShort() {
         try {
             String ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             if (ver != null && !ver.isEmpty()) return "v" + ver;
         } catch (Exception ignored) {
         }
         return "P5R";
+    }
+
+    private String buildVersionStamp() {
+        return buildVersionShort() + t(" · por Chakeyy", " · by Chakeyy");
+    }
+
+    private void openExternalUrl(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable ignored) {
+            Toast.makeText(this, url, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private String cleanReadySummary() {

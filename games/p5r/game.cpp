@@ -19,6 +19,7 @@
 #include <nx/runtime.h>
 
 #include "platform.h"
+#include "p5r_achievements.h"
 
 namespace nx {
 
@@ -382,6 +383,7 @@ struct MeshBoundsSlot {
 
 void interval_setter_hook(CPU& c) {
     scan_tasks();
+    p5r_ach::tick();
     const uint64_t period = game_clock();
     frame_origin();
     const int now = target_fps();
@@ -730,6 +732,7 @@ void game::after_init() {
     const LoadedModule* m = module_at(find_symbol("nnMain"));
     if (m && (g_interval_setter = hook_function(m->base + 0x1048ee0, interval_setter_hook))) {
         g_main_base = m->base;
+        p5r_ach::init(m->base, m->info ? m->info->text_size : 0x13187f0u);
         const char* dc = std::getenv("NX_P5R_DIST_CULL");
         if ((std::getenv("NX_P5R_CULL_CHECK") || (dc && dc[0] == '1')) &&
             !(g_cull_job = hook_function(m->base + 0xab0f50, cull_job_hook)))
@@ -738,7 +741,7 @@ void game::after_init() {
         log("p5r: nnMain or the frame interval setter not found: the game's own 30 fps");
     }
 }
-static constexpr const char* kPerfBuildTag = "0.6.1";
+static constexpr const char* kPerfBuildTag = "1.0.0";
 
 void game::renderer_start() {
     static std::atomic<bool> started{false};

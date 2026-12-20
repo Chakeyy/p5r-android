@@ -1585,8 +1585,44 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     };
     // The written ranges first (nvn_written.cpp): two bindings of one dispatch that meet get one copy, and bindings
     // that read what the dispatch writes see it, as on the GPU.
+    struct PreWrittenSsbo {
+        uint32_t set = 0;
+        uint32_t binding = 0;
+        Upload up{};
+        uint64_t range = 0;
+    };
+    PreWrittenSsbo pre_written{};
+    uint32_t pre_written_n = 0;
     if (shaders.size() == 1 && shaders[0]->stage == ShaderStage::Compute) {
+        static const bool skip_skin_memcpy = [] {
+            const char* e = std::getenv("NX_SKIP_SKIN_MEMCPY");
+            return !(e && e[0] == '0');
+        }();
         const ShaderInfo* s = shaders[0];
+        uint64_t skin_write_bytes = 0;
+        if (skip_skin_memcpy && exp_no_write_backs() && !written_separate()) {
+            uint64_t skin_stride = 0;
+            if (s->hash == "f82cd07ab85c6345") skin_stride = 20;
+            else if (s->hash == "ae9827ae21a118fd") skin_stride = 16;
+            else if (s->hash == "6d1b926935c23bc5") skin_stride = 24;
+            if (skin_stride) {
+                for (const DescriptorBinding& b : s->refl.bindings) {
+                    if (b.set >= 2) break;
+                    if ((b.nvn.source == NvnSource::UniformBlock || b.nvn.source == NvnSource::UniformAsStorage) &&
+                        b.name == "cp_c3" && b.nvn.index >= 0 && b.nvn.index < 18) {
+                        const Range& ur = g_state.uniforms[5][b.nvn.index];
+                        const uint8_t* up = (ur.address && ur.size >= 4) ? guest_bytes(ur.address) : nullptr;
+                        if (up && !written_overlaps(up, 4)) {
+                            frame_guest_read(up, 4);
+                            uint32_t vcount = 0;
+                            std::memcpy(&vcount, up, 4);
+                            skin_write_bytes = uint64_t(vcount) * skin_stride;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         bool compute_wrote_ssbo = false;
         for (const DescriptorBinding& b : s->refl.bindings) {
             if (b.set >= 2) break;
@@ -1594,7 +1630,11 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             uint64_t size;
             if (b.nvn.source == NvnSource::StorageBuffer && storage(s, b, 5, p, size) &&
                 p && size && !written_separate()) {
-                written_bind(cb, p, size, std::max<uint64_t>((size + 15) & ~15ull, pad_min(0x10000)));
+                const uint64_t want_n = std::max<uint64_t>((size + 15) & ~15ull, pad_min(0x10000));
+                const uint64_t skip_copy = (skin_write_bytes && b.name == "cp_s2") ? skin_write_bytes : 0;
+                Upload wu = written_bind(cb, p, size, want_n, skip_copy);
+                if (pre_written_n == 0) pre_written = {b.set, b.binding, wu, want_n};
+                pre_written_n++;
                 compute_wrote_ssbo = true;
             }
         }
@@ -1752,6 +1792,13 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                     if (ov) {
                         written_count_bind();
                         if (set1_overlaps_seen < 255) set1_overlaps_seen++;
+                    }
+                    // Reuse the pre-pass Upload when this dispatch has a single written SSBO so we do not call
+                    // written_bind() twice (the second call tripped write_after_read() and serialized compute).
+                    if (written && !written_separate() && pre_written_n == 1 &&
+                        pre_written.set == b.set && pre_written.binding == b.binding) {
+                        info = {pre_written.up.buffer, pre_written.up.offset, pre_written.range};
+                        break;
                     }
                     // At least 64 KB: Metal does not bound-check, and a shader writing past a small or missing
                     // buffer overwrote the next data in the upload buffer (garbage everywhere after a compute).

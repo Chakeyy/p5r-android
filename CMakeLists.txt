@@ -283,6 +283,7 @@ endif()
 # the translation itself is libspirvharness.so (games/p5r/tools/build_harness_android.sh).
 if(ANDROID AND NX_GAME STREQUAL "p5r")
     add_library(p5rimport SHARED games/p5r/import/p5r_import_jni.cpp games/p5r/import/p5r_shaders.cpp
+        games/p5r/import/p5r_achievements_extract.cpp
         runtime/src/nvn/nvn_spirv_opt.cpp runtime/src/nvn/nvn_shader_pak.cpp
         runtime/src/nvn/nvn_spirv_reflect.cpp
         "${NX_IMPORTER_DIR}/nximport.cpp" "${NX_IMPORTER_DIR}/nxcrypto.cpp")

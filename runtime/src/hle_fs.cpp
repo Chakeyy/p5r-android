@@ -68,11 +68,23 @@ std::map<std::string, fs::path> g_mounts;
 // Open files: shared so a read in progress survives a close from another thread. Reads run outside g_fs (which
 // only guards the tables): one global lock made every streaming thread (Bink animations, FMOD banks) wait behind
 // any big read, felt as hitches.
+struct CpkOverlay {
+    uint64_t offset = 0;
+    std::vector<uint8_t> data;
+};
+
+struct CpkPatch {
+    uint64_t orig_size = 0;
+    uint64_t virtual_size = 0;  // 0 = in-place overlay (file size unchanged); >0 = virtual tail appended
+    std::vector<CpkOverlay> overlays;
+};
+
 struct File {
     FILE* f;
     std::string path;
     const nxi::GameImage::Entry* entry = nullptr;  // a RomFS file of the game image (f is null)
     const std::string* virt = nullptr;             // an in-memory virtual file (add_virtual_file; f is null)
+    std::shared_ptr<const CpkPatch> cpk_patch;     // optional in-memory CPK overlay (e.g. crowd density)
     File(FILE* file, std::string p) : f(file), path(std::move(p)) {}
     File(const nxi::GameImage::Entry* e, std::string p) : f(nullptr), path(std::move(p)), entry(e) {}
     File(const std::string* v, std::string p) : f(nullptr), path(std::move(p)), virt(v) {}
@@ -86,6 +98,425 @@ std::map<uint64_t, std::shared_ptr<File>> g_files;
 
 // Files the runtime adds or replaces (mods): key = path under the mount point, '/' separated, lower case.
 std::map<std::string, std::string> g_virtual;
+std::unordered_map<std::string, std::shared_ptr<const CpkPatch>> g_cpk_patches;
+
+int crowd_density_pct() {
+    const char* e = std::getenv("NX_NO_CROWD");
+    if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 || std::strcmp(e, "100") == 0)
+        return 100;
+    if (std::strcmp(e, "1") == 0 || std::strcmp(e, "true") == 0) return 0;
+    int v = std::atoi(e);
+    return std::clamp(v, 0, 100);
+}
+
+bool cpk_iequals(const std::string& a, const char* b) {
+    size_t n = std::strlen(b);
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+
+bool cpk_ends_with_ci(const std::string& s, const char* suf) {
+    size_t n = std::strlen(suf);
+    if (s.size() < n) return false;
+    size_t off = s.size() - n;
+    for (size_t i = 0; i < n; i++) {
+        if (std::tolower(static_cast<unsigned char>(s[off + i])) != std::tolower(static_cast<unsigned char>(suf[i])))
+            return false;
+    }
+    return true;
+}
+
+inline uint16_t cpk_be16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
+inline uint32_t cpk_be32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+inline uint64_t cpk_be64(const uint8_t* p) { return (uint64_t(cpk_be32(p)) << 32) | cpk_be32(p + 4); }
+inline uint32_t cpk_le32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+inline uint64_t cpk_le64(const uint8_t* p) { return uint64_t(cpk_le32(p)) | (uint64_t(cpk_le32(p + 4)) << 32); }
+inline void cpk_put_be32(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v >> 24), p[1] = uint8_t(v >> 16), p[2] = uint8_t(v >> 8), p[3] = uint8_t(v);
+}
+inline void cpk_put_be64(uint8_t* p, uint64_t v) { cpk_put_be32(p, uint32_t(v >> 32)), cpk_put_be32(p + 4, uint32_t(v)); }
+
+void cpk_xor_utf(std::vector<uint8_t>& d) {
+    uint32_t m = 0x655F;
+    for (uint8_t& b : d) b ^= uint8_t(m), m = m * 0x4115u;
+}
+
+uint32_t cpk_crc32(const uint8_t* p, size_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; i++) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+bool cpk_crilayla_decompress(const std::vector<uint8_t>& src, std::vector<uint8_t>& out) {
+    if (src.size() < 0x110 || std::memcmp(src.data(), "CRILAYLA", 8) != 0) return false;
+    const uint32_t usize = cpk_le32(src.data() + 8);
+    const uint32_t hoff = cpk_le32(src.data() + 12);
+    if (0x10 + uint64_t(hoff) + 0x100 > src.size() || usize > (16u << 20)) return false;
+    out.assign(size_t(usize) + 0x100, 0);
+    std::memcpy(out.data(), src.data() + 0x10 + hoff, 0x100);
+    int64_t pos = int64_t(src.size()) - 0x100 - 1;
+    uint32_t bits = 0;
+    int nbits = 0;
+    bool ok = true;
+    auto get = [&](int n) -> uint32_t {
+        uint32_t v = 0;
+        while (n) {
+            if (nbits == 0) {
+                if (pos < 0) {
+                    ok = false;
+                    return 0;
+                }
+                bits = src[size_t(pos--)];
+                nbits = 8;
+            }
+            int take = std::min(n, nbits);
+            v = (v << take) | ((bits >> (nbits - take)) & ((1u << take) - 1));
+            nbits -= take, n -= take;
+        }
+        return v;
+    };
+    int64_t w = int64_t(usize) + 0x100 - 1;
+    while (w >= 0x100 && ok) {
+        if (get(1)) {
+            int64_t back = int64_t(get(13)) + 3;
+            uint32_t length = 3;
+            static const int lbits[4] = {2, 3, 5, 8};
+            bool more = true;
+            for (int lb : lbits) {
+                uint32_t v = get(lb);
+                length += v;
+                if (v != (1u << lb) - 1u) {
+                    more = false;
+                    break;
+                }
+            }
+            while (more && ok) {
+                uint32_t v = get(8);
+                length += v;
+                more = (v == 0xFFu);
+            }
+            for (uint32_t k = 0; k < length && w >= 0x100; k++, w--) {
+                if (w + back >= int64_t(out.size())) return false;
+                out[size_t(w)] = out[size_t(w + back)];
+            }
+        } else {
+            out[size_t(w--)] = uint8_t(get(8));
+        }
+    }
+    return ok;
+}
+
+size_t cpk_utf_type_size(int t) {
+    switch (t) {
+        case 0: case 1: return 1;
+        case 2: case 3: return 2;
+        case 4: case 5: case 8: case 0xA: return 4;
+        case 6: case 7: case 9: case 0xB: return 8;
+        default: return 0;
+    }
+}
+
+uint64_t cpk_utf_read_uint(const uint8_t* p, int t) {
+    switch (t) {
+        case 0: case 1: return p[0];
+        case 2: case 3: return cpk_be16(p);
+        case 4: case 5: case 8: return cpk_be32(p);
+        case 6: case 7: case 9: return cpk_be64(p);
+        default: return 0;
+    }
+}
+
+bool cpk_utf_write_uint(uint8_t* p, int t, uint64_t v) {
+    switch (t) {
+        case 4: case 5: cpk_put_be32(p, uint32_t(v)); return true;
+        case 6: case 7: cpk_put_be64(p, v); return true;
+        default: return false;
+    }
+}
+
+void attach_cpk_crowd_patch(File& file) {
+    const int pct = crowd_density_pct();
+    if (pct >= 100 || !cpk_ends_with_ci(file.path, ".cpk")) return;
+    uint64_t orig_size = 0;
+    if (file.entry) {
+        orig_size = file.entry->size;
+    } else if (file.f) {
+        int64_t cur = plat::ftell64(file.f);
+        plat::fseek64(file.f, 0, SEEK_END);
+        int64_t end = plat::ftell64(file.f);
+        plat::fseek64(file.f, cur, SEEK_SET);
+        if (end > 0) orig_size = uint64_t(end);
+    }
+    if (orig_size < 0x40) return;
+
+    std::string cache_key = file.path + "#" + std::to_string(orig_size) + "#" + std::to_string(pct);
+    for (char& ch : cache_key) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (auto it = g_cpk_patches.find(cache_key); it != g_cpk_patches.end()) {
+        file.cpk_patch = it->second;
+        return;
+    }
+    g_cpk_patches[cache_key] = nullptr;
+
+    auto raw_read = [&](uint64_t off, void* dst, size_t n) -> bool {
+        if (off + n > orig_size) return false;
+        uint64_t got = file.entry ? game_image()->read(*file.entry, off, dst, n)
+                                  : plat::read_at(file.f, int64_t(off), dst, n);
+        return got == n;
+    };
+
+    auto read_block = [&](uint64_t off, const char* magic, std::vector<uint8_t>& out, bool& was_obf) -> bool {
+        uint8_t head[16];
+        if (!raw_read(off, head, 16) || std::memcmp(head, magic, 4) != 0) return false;
+        uint64_t sz = cpk_le64(head + 8);
+        if (sz < 0x20 || sz > (64ull << 20)) return false;
+        out.resize(size_t(sz));
+        if (!raw_read(off + 16, out.data(), out.size())) return false;
+        was_obf = (std::memcmp(out.data(), "@UTF", 4) != 0);
+        if (was_obf) {
+            cpk_xor_utf(out);
+            if (std::memcmp(out.data(), "@UTF", 4) != 0) return false;
+        }
+        return true;
+    };
+
+    std::vector<uint8_t> hdr_buf;
+    bool hdr_obf = false;
+    if (!read_block(0, "CPK ", hdr_buf, hdr_obf)) return;
+
+    auto parse_utf_header = [](const std::vector<uint8_t>& d, size_t& rows_off, size_t& strings_off,
+                               uint16_t& ncols, uint16_t& row_len, uint32_t& nrows) -> bool {
+        if (d.size() < 0x20) return false;
+        const uint8_t* p = d.data();
+        rows_off = 8u + cpk_be16(p + 10);
+        strings_off = 8u + cpk_be32(p + 12);
+        ncols = cpk_be16(p + 24);
+        row_len = cpk_be16(p + 26);
+        nrows = cpk_be32(p + 28);
+        if (strings_off >= d.size()) return false;
+        if (nrows > 0 && (rows_off + uint64_t(nrows) * row_len > d.size())) return false;
+        return true;
+    };
+    auto utf_cstr = [](const std::vector<uint8_t>& d, size_t strings_off, uint32_t o, std::string& out) -> bool {
+        size_t s = strings_off + o;
+        if (s >= d.size()) return false;
+        size_t e = s;
+        while (e < d.size() && d[e] != 0) e++;
+        out.assign(reinterpret_cast<const char*>(d.data() + s), e - s);
+        return true;
+    };
+
+    uint64_t toc_off = 0, content_off = 0;
+    {
+        size_t rows_off = 0, strings_off = 0;
+        uint16_t ncols = 0, row_len = 0;
+        uint32_t nrows = 0;
+        if (!parse_utf_header(hdr_buf, rows_off, strings_off, ncols, row_len, nrows) || nrows < 1) return;
+        size_t pos = 0x20, rpos = rows_off;
+        for (uint16_t i = 0; i < ncols; i++) {
+            if (pos + 5 > hdr_buf.size()) return;
+            uint8_t flags = hdr_buf[pos];
+            std::string cname;
+            if (!utf_cstr(hdr_buf, strings_off, cpk_be32(hdr_buf.data() + pos + 1), cname)) return;
+            pos += 5;
+            int storage = flags & 0xF0, type = flags & 0x0F;
+            size_t tsz = cpk_utf_type_size(type);
+            if (!tsz) return;
+            uint64_t val = 0;
+            bool has_val = false;
+            if (storage == 0x30) {
+                if (pos + tsz > hdr_buf.size()) return;
+                val = cpk_utf_read_uint(hdr_buf.data() + pos, type);
+                pos += tsz;
+                has_val = true;
+            } else if (storage == 0x50) {
+                if (rpos + tsz > hdr_buf.size()) return;
+                val = cpk_utf_read_uint(hdr_buf.data() + rpos, type);
+                rpos += tsz;
+                has_val = true;
+            }
+            if (has_val) {
+                if (cname == "TocOffset") toc_off = val;
+                else if (cname == "ContentOffset") content_off = val;
+            }
+        }
+    }
+    if (!toc_off) return;
+    const uint64_t base = content_off ? std::min(toc_off, content_off) : toc_off;
+
+    std::vector<uint8_t> toc_buf;
+    bool toc_obf = false;
+    if (!read_block(toc_off, "TOC ", toc_buf, toc_obf)) return;
+
+    size_t rows_off = 0, strings_off = 0;
+    uint16_t ncols = 0, row_len = 0;
+    uint32_t nrows = 0;
+    if (!parse_utf_header(toc_buf, rows_off, strings_off, ncols, row_len, nrows) || nrows == 0) return;
+
+    struct ColDesc {
+        std::string name;
+        int storage = 0, type = 0;
+        size_t row_off = 0;
+        uint64_t const_u = 0;
+        std::string const_s;
+    };
+    std::vector<ColDesc> cols;
+    cols.reserve(ncols);
+    size_t pos = 0x20, cur_row_off = 0;
+    for (uint16_t i = 0; i < ncols; i++) {
+        if (pos + 5 > toc_buf.size()) return;
+        uint8_t flags = toc_buf[pos];
+        ColDesc cd;
+        if (!utf_cstr(toc_buf, strings_off, cpk_be32(toc_buf.data() + pos + 1), cd.name)) return;
+        pos += 5;
+        cd.storage = flags & 0xF0;
+        cd.type = flags & 0x0F;
+        size_t tsz = cpk_utf_type_size(cd.type);
+        if (!tsz) return;
+        if (cd.storage == 0x30) {
+            if (pos + tsz > toc_buf.size()) return;
+            if (cd.type == 0xA) {
+                if (!utf_cstr(toc_buf, strings_off, cpk_be32(toc_buf.data() + pos), cd.const_s)) return;
+            } else {
+                cd.const_u = cpk_utf_read_uint(toc_buf.data() + pos, cd.type);
+            }
+            pos += tsz;
+        } else if (cd.storage == 0x50) {
+            cd.row_off = cur_row_off;
+            cur_row_off += tsz;
+        }
+        cols.push_back(std::move(cd));
+    }
+
+    int col_fname = -1, col_off = -1, col_size = -1, col_ext = -1, col_crc = -1;
+    for (size_t i = 0; i < cols.size(); i++) {
+        if (cols[i].name == "FileName") col_fname = int(i);
+        else if (cols[i].name == "FileOffset") col_off = int(i);
+        else if (cols[i].name == "FileSize") col_size = int(i);
+        else if (cols[i].name == "ExtractSize") col_ext = int(i);
+        else if (cols[i].name == "CRC") col_crc = int(i);
+    }
+    if (col_fname < 0 || col_off < 0 || col_size < 0) return;
+
+    auto read_col_u = [&](size_t rbase, int ci) -> uint64_t {
+        if (ci < 0) return 0;
+        const ColDesc& c = cols[size_t(ci)];
+        if (c.storage == 0x30) return c.const_u;
+        if (c.storage == 0x50) return cpk_utf_read_uint(toc_buf.data() + rbase + c.row_off, c.type);
+        return 0;
+    };
+
+    for (uint32_t r = 0; r < nrows; r++) {
+        const size_t rbase = rows_off + size_t(r) * row_len;
+        std::string fname;
+        const ColDesc& cf = cols[size_t(col_fname)];
+        if (cf.storage == 0x30) {
+            fname = cf.const_s;
+        } else if (cf.storage == 0x50 && cf.type == 0xA) {
+            if (!utf_cstr(toc_buf, strings_off, cpk_be32(toc_buf.data() + rbase + cf.row_off), fname)) continue;
+        } else {
+            continue;
+        }
+        if (!cpk_iequals(fname, "RESRCCROWDUNIT.BIN")) continue;
+
+        const uint64_t f_off = base + read_col_u(rbase, col_off);
+        const uint64_t f_size = read_col_u(rbase, col_size);
+        const uint64_t f_crc = read_col_u(rbase, col_crc);
+        if (f_size < 16 || f_size > (4ull << 20)) return;
+
+        std::vector<uint8_t> raw(static_cast<size_t>(f_size));
+        if (!raw_read(f_off, raw.data(), raw.size())) return;
+
+        const bool compressed = (raw.size() >= 0x110 && std::memcmp(raw.data(), "CRILAYLA", 8) == 0);
+        std::vector<uint8_t> bin;
+        if (compressed) {
+            if (!cpk_crilayla_decompress(raw, bin)) {
+                log("fs: crowd density: CRILAYLA decompress failed in %s", file.path.c_str());
+                return;
+            }
+        } else {
+            bin = std::move(raw);
+        }
+
+        if (bin.size() < 16 || cpk_be32(bin.data()) != 0x14052900u) {
+            log("fs: crowd density: unexpected RESRCCROWDUNIT.BIN header in %s (size=%zu)",
+                file.path.c_str(), bin.size());
+            return;
+        }
+        const uint32_t count = cpk_be32(bin.data() + 4);
+        if (16ull + uint64_t(count) * 16ull > bin.size()) return;
+
+        uint32_t active = 0, kept = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint8_t* ent = bin.data() + 16 + size_t(i) * 16;
+            if (cpk_be32(ent + 4) == 0) continue;
+            const bool keep = (pct > 0) && ((uint64_t(active) * uint64_t(pct)) % 100ull < uint64_t(pct));
+            active++;
+            if (keep) {
+                kept++;
+            } else {
+                ent[4] = ent[5] = ent[6] = ent[7] = 0;
+            }
+        }
+
+        auto patch = std::make_shared<CpkPatch>();
+        patch->orig_size = orig_size;
+        const size_t patched_sz = bin.size();
+        bool need_toc_overlay = false;
+        if (!compressed && bin.size() == f_size) {
+            if (col_crc >= 0 && f_crc != 0 && cols[size_t(col_crc)].storage == 0x50) {
+                cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_crc)].row_off,
+                                   cols[size_t(col_crc)].type, cpk_crc32(bin.data(), bin.size()));
+                need_toc_overlay = true;
+            }
+            patch->overlays.push_back({f_off, std::move(bin)});
+        } else {
+            if (cols[size_t(col_off)].storage != 0x50 || cols[size_t(col_size)].storage != 0x50) {
+                log("fs: crowd density: cannot relocate compressed entry in %s (non-per-row TOC)", file.path.c_str());
+                return;
+            }
+            const uint64_t virt_off = (orig_size + 2047ull) & ~2047ull;
+            if (virt_off < base) return;
+            if (!cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_off)].row_off,
+                                    cols[size_t(col_off)].type, virt_off - base) ||
+                !cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_size)].row_off,
+                                    cols[size_t(col_size)].type, bin.size())) {
+                return;
+            }
+            if (col_ext >= 0 && cols[size_t(col_ext)].storage == 0x50) {
+                cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_ext)].row_off,
+                                   cols[size_t(col_ext)].type, bin.size());
+            }
+            if (col_crc >= 0 && f_crc != 0 && cols[size_t(col_crc)].storage == 0x50) {
+                cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_crc)].row_off,
+                                   cols[size_t(col_crc)].type, cpk_crc32(bin.data(), bin.size()));
+            }
+            patch->virtual_size = virt_off + bin.size();
+            patch->overlays.push_back({virt_off, std::move(bin)});
+            need_toc_overlay = true;
+        }
+        if (need_toc_overlay) {
+            if (toc_obf) cpk_xor_utf(toc_buf);
+            patch->overlays.push_back({toc_off + 16, std::move(toc_buf)});
+        }
+
+        g_cpk_patches[cache_key] = patch;
+        file.cpk_patch = patch;
+        log("fs: crowd density %d%% in %s: kept %u/%u active crowd units (%zu B, compressed=%d, toc_patched=%d)",
+            pct, file.path.c_str(), kept, active, patched_sz, int(compressed), int(need_toc_overlay));
+        return;
+    }
+}
 
 std::string virtual_key(const fs::path& p) {
     auto g = p.lexically_normal().generic_u8string();
@@ -258,45 +689,26 @@ void scan_mods() {
     g_mod_roots = std::move(found);
     for (auto& r : g_mod_roots) log("fs: mod active: %s", r.string().c_str());
 
-    // Crowd removal option (NX_NO_CROWD=1): stub RESRCCROWDUNIT.BIN and activate no-crowd assets
-    if (const char* e = std::getenv("NX_NO_CROWD")) {
-        if (e[0] == '1' || std::strcmp(e, "true") == 0) {
-            log("fs: crowd removal active (NX_NO_CROWD=1): activating no-crowd assets");
-            std::string crowd_data;
-            // Check if _NoCrowdsAndroid mod folder exists on disk
+    g_cpk_patches.clear();
+    const int crowd_pct = crowd_density_pct();
+    if (crowd_pct < 100) {
+        log("fs: crowd density set to %d%% (NX_NO_CROWD=%s): native CPK RESRCCROWDUNIT.BIN patching active",
+            crowd_pct, std::getenv("NX_NO_CROWD") ? std::getenv("NX_NO_CROWD") : "");
+        // Optional legacy fallback (NX_NO_CROWD_LEGACY_MOD=1) to mount _NoCrowdsAndroid when crowd_pct == 0.
+        const char* legacy_mod = std::getenv("NX_NO_CROWD_LEGACY_MOD");
+        if (crowd_pct == 0 && legacy_mod && legacy_mod[0] == '1') {
             fs::path nc_dir = root / "_NoCrowdsAndroid";
             if (!fs::is_directory(nc_dir, ec)) nc_dir = root / "NoCrowdsAndroid";
             if (fs::is_directory(nc_dir, ec)) {
                 fs::path nc_romfs = nc_dir / "romfs";
                 if (fs::is_directory(nc_romfs, ec)) {
                     g_mod_roots.push_back(nc_romfs);
-                    log("fs: crowd removal: mounted %s", nc_romfs.string().c_str());
+                    log("fs: crowd removal (legacy mod): mounted %s", nc_romfs.string().c_str());
                 } else {
                     g_mod_roots.push_back(nc_dir);
-                    log("fs: crowd removal: mounted %s", nc_dir.string().c_str());
-                }
-                // Try reading the mod's patched RESRCCROWDUNIT.BIN
-                fs::path bin = find_case_insensitive(nc_romfs, "CPK/PATCH1/BASE/RESOURCE/RESRCCROWDUNIT.BIN");
-                if (bin.empty()) bin = find_case_insensitive(nc_dir, "CPK/PATCH1/BASE/RESOURCE/RESRCCROWDUNIT.BIN");
-                if (!bin.empty() && fs::is_regular_file(bin, ec)) {
-                    if (FILE* f = plat::fopen_utf8(utf8(bin), "rb")) {
-                        char buf[4096];
-                        size_t n;
-                        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) crowd_data.append(buf, n);
-                        std::fclose(f);
-                        log("fs: crowd removal: loaded %zu bytes from %s", crowd_data.size(), bin.string().c_str());
-                    }
+                    log("fs: crowd removal (legacy mod): mounted %s", nc_dir.string().c_str());
                 }
             }
-            if (crowd_data.empty()) {
-                // Minimal valid RESRCCROWDUNIT.BIN header (magic 0x00290514, count 1000, 0 active entries)
-                crowd_data.assign("\x14\x05\x29\x00\x00\x00\x03\xe8\x00\x00\x00\x00\x00\x00\x00\x00", 16);
-            }
-            g_virtual[virtual_key(fs::u8path("resource/resrccrowdunit.bin"))] = crowd_data;
-            g_virtual[virtual_key(fs::u8path("base/resource/resrccrowdunit.bin"))] = crowd_data;
-            g_virtual[virtual_key(fs::u8path("cpk/patch1/base/resource/resrccrowdunit.bin"))] = crowd_data;
-            g_virtual[virtual_key(fs::u8path("patch1/base/resource/resrccrowdunit.bin"))] = crowd_data;
-            g_virtual[virtual_key(fs::u8path("resrccrowdunit.bin"))] = crowd_data;
         }
     }
 }
@@ -493,8 +905,10 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
     if (std::string rel; image_rel(guest, rel)) {  // the game image's RomFS: read only
         if (fs::path mp = mod_file(rel); !mp.empty()) {  // a mod's file replaces (or adds to) the game's
             if (FILE* f = plat::fopen_utf8(utf8(mp), "rb")) {
+                auto fp = std::make_shared<File>(f, guest);
+                attach_cpk_crowd_patch(*fp);
                 uint64_t h = g_next++;
-                g_files[h] = std::make_shared<File>(f, guest);
+                g_files[h] = std::move(fp);
                 st<uint64_t>(c.x[0], h);
                 note_open("OpenFile", guest, "ok (mod)");
                 log("fs: mod file %s", rel.c_str());
@@ -509,8 +923,10 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
             c.x[0] = kPathNotFound;
             return;
         }
+        auto fp = std::make_shared<File>(e, guest);
+        attach_cpk_crowd_patch(*fp);
         uint64_t h = g_next++;
-        g_files[h] = std::make_shared<File>(e, guest);
+        g_files[h] = std::move(fp);
         st<uint64_t>(c.x[0], h);
         note_open("OpenFile", guest, "ok (game file)");
         if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu (game file)", guest.c_str(), mode, (unsigned long long)h);
@@ -531,8 +947,10 @@ void OpenFile(CPU& c) {  // (FileHandle* out, path, int mode: 1 read, 2 write, 4
         c.x[0] = kPathNotFound;
         return;
     }
+    auto fp = std::make_shared<File>(f, guest);
+    if (!(mode & 2)) attach_cpk_crowd_patch(*fp);
     uint64_t h = g_next++;
-    g_files[h] = std::make_shared<File>(f, guest);
+    g_files[h] = std::move(fp);
     st<uint64_t>(c.x[0], h);
     note_open("OpenFile", guest, "ok");
     if (trace_fs()) log("fs: OpenFile(%s, %d) -> %llu", guest.c_str(), mode, (unsigned long long)h);
@@ -561,6 +979,11 @@ void GetFileSize(CPU& c) {  // (s64* out, FileHandle)
         c.x[0] = kOk;
         return;
     }
+    if (file->cpk_patch && file->cpk_patch->virtual_size > 0) {
+        st<int64_t>(c.x[0], int64_t(file->cpk_patch->virtual_size));
+        c.x[0] = kOk;
+        return;
+    }
     if (file->entry) {
         st<int64_t>(c.x[0], int64_t(file->entry->size));
         c.x[0] = kOk;
@@ -585,8 +1008,39 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
         return n;
     }
     uint64_t t0 = plat::monotonic_ns();
-    uint64_t n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
-                            : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
+    uint64_t n = 0;
+    if (file.cpk_patch && file.cpk_patch->virtual_size > 0) {
+        if (off < 0 || uint64_t(off) >= file.cpk_patch->virtual_size) return 0;
+        const uint64_t req = std::min<uint64_t>(size, file.cpk_patch->virtual_size - uint64_t(off));
+        uint8_t* dst = reinterpret_cast<uint8_t*>(buf);
+        if (uint64_t(off) < file.cpk_patch->orig_size) {
+            const uint64_t base_req = std::min<uint64_t>(req, file.cpk_patch->orig_size - uint64_t(off));
+            n = file.entry ? game_image()->read(*file.entry, uint64_t(off), dst, base_req)
+                           : plat::read_at(file.f, off, dst, base_req);
+            if (n < base_req) return n;
+        }
+        if (req > n) {
+            std::memset(dst + n, 0, size_t(req - n));
+            n = req;
+        }
+    } else {
+        n = file.entry ? game_image()->read(*file.entry, uint64_t(off), reinterpret_cast<void*>(buf), size)
+                       : plat::read_at(file.f, off, reinterpret_cast<void*>(buf), size);
+    }
+    if (file.cpk_patch && n > 0 && off >= 0) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(buf);
+        const uint64_t rd_lo = uint64_t(off);
+        const uint64_t rd_hi = rd_lo + n;
+        for (const CpkOverlay& ov : file.cpk_patch->overlays) {
+            const uint64_t ov_lo = ov.offset;
+            const uint64_t ov_hi = ov.offset + ov.data.size();
+            if (rd_hi > ov_lo && rd_lo < ov_hi) {
+                const uint64_t lo = std::max(rd_lo, ov_lo);
+                const uint64_t hi = std::min(rd_hi, ov_hi);
+                std::memcpy(dst + (lo - rd_lo), ov.data.data() + (lo - ov_lo), size_t(hi - lo));
+            }
+        }
+    }
     uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;
     if (g_trace) log("fs: read %s at %lld size %llu -> %llu", file.path.c_str(), (long long)off, (unsigned long long)size,
                      (unsigned long long)n);

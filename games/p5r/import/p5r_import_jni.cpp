@@ -22,6 +22,7 @@
 
 #include "nvn_shader_pak.h"
 #include "nxgame.h"
+#include "p5r_achievements_extract.h"
 #include "p5r_shaders.h"
 
 namespace {
@@ -182,7 +183,42 @@ int run(int nsp_fd, const std::string& nsp_name, const std::string& keys, const 
         std::fprintf(f, "%s\n%s\n%ld shaders\n", nsp_name.c_str(), id, blocks);
         std::fclose(f);
     }
+    // Non-fatal: pre-populate Thieves Den award metadata & icons from the user's NSP.
+    {
+        std::string aerr;
+        if (!p5r::extract_achievements(*game, data_dir + "/achievements", "EN", aerr)) {
+            __android_log_print(ANDROID_LOG_WARN, "p5rimport", "achievements extract skipped: %s", aerr.c_str());
+        }
+    }
     g_phase = 6;
+    return 0;
+}
+
+int extract_achievements_jni(int nsp_fd, const std::string& nsp_name, const std::string& keys,
+                             const std::string& title_keys, const std::string& out_dir, const std::string& lang) {
+    set_error("");
+    std::vector<nxi::InputFile> in;
+    in.push_back({nsp_name, nsp_fd});
+    int kfd = open(keys.c_str(), O_RDONLY | O_CLOEXEC);
+    if (kfd < 0) {
+        set_error("cannot read prod.keys");
+        return 1;
+    }
+    in.push_back({"prod.keys", kfd});
+    int tfd = title_keys.empty() ? -1 : open(title_keys.c_str(), O_RDONLY | O_CLOEXEC);
+    if (tfd >= 0) in.push_back({"title.keys", tfd});
+    std::string err;
+    auto game = nxi::GameImage::open(in, 0, err);
+    close(kfd);
+    if (tfd >= 0) close(tfd);
+    if (!game) {
+        set_error(err);
+        return 1;
+    }
+    if (!p5r::extract_achievements(*game, out_dir, lang, err)) {
+        set_error(err);
+        return 1;
+    }
     return 0;
 }
 
@@ -228,6 +264,14 @@ JNIEXPORT jint JNICALL Java_io_github_p5rrecomp_Importer_run(JNIEnv* env, jclass
 
 JNIEXPORT jint JNICALL Java_io_github_p5rrecomp_Importer_pack(JNIEnv* env, jclass, jstring data_dir, jint jobs) {
     return pack_existing(jstr(env, data_dir), jobs);
+}
+
+JNIEXPORT jint JNICALL Java_io_github_p5rrecomp_Importer_extractAchievements(JNIEnv* env, jclass, jint nsp_fd,
+                                                                             jstring nsp_name, jstring keys,
+                                                                             jstring title_keys, jstring out_dir,
+                                                                             jstring lang) {
+    return extract_achievements_jni(nsp_fd, jstr(env, nsp_name), jstr(env, keys), jstr(env, title_keys),
+                                    jstr(env, out_dir), jstr(env, lang));
 }
 
 JNIEXPORT jintArray JNICALL Java_io_github_p5rrecomp_Importer_progress(JNIEnv* env, jclass) {

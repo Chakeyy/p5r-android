@@ -1029,15 +1029,59 @@ void show_toast_ui(JNIEnv* env, jobject activity, const std::string& msg) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+jclass load_app_class(JNIEnv* env, jobject activity, const char* dotted_name) {
+    if (!env || !activity || !dotted_name) return nullptr;
+    jclass act_cls = env->GetObjectClass(activity);
+    if (!act_cls || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jmethodID get_cl = env->GetMethodID(act_cls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject loader = (get_cl && !env->ExceptionCheck()) ? env->CallObjectMethod(activity, get_cl) : nullptr;
+    jclass out_cls = nullptr;
+    if (loader && !env->ExceptionCheck()) {
+        jclass cl_cls = env->GetObjectClass(loader);
+        jmethodID load_mid = cl_cls ? env->GetMethodID(cl_cls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+        jstring jname = (load_mid && !env->ExceptionCheck()) ? env->NewStringUTF(dotted_name) : nullptr;
+        if (jname && !env->ExceptionCheck()) {
+            out_cls = static_cast<jclass>(env->CallObjectMethod(loader, load_mid, jname));
+        }
+        if (jname) env->DeleteLocalRef(jname);
+        if (cl_cls) env->DeleteLocalRef(cl_cls);
+    }
+    if (loader) env->DeleteLocalRef(loader);
+    env->DeleteLocalRef(act_cls);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        if (out_cls) env->DeleteLocalRef(out_cls);
+        return nullptr;
+    }
+    return out_cls;
+}
+
+void play_achievement_sfx_ui(JNIEnv* env, jobject activity, int kind) {
+    if (!env || !activity) return;
+    jclass fb_cls = load_app_class(env, activity, "io.github.p5rrecomp.P5Feedback");
+    if (!fb_cls) return;
+    jmethodID mid = env->GetStaticMethodID(fb_cls, "playAchievementFromNative", "(Landroid/content/Context;I)V");
+    if (mid && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(fb_cls, mid, activity, jint(kind));
+    }
+    env->DeleteLocalRef(fb_cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
 int on_ui_request(int fd, int, void*) {
     bool do_immersive = false;
     bool do_toast = false;
+    int sfx_mask = 0;
     char buf[16];
     ssize_t n;
     while ((n = read(fd, buf, sizeof buf)) > 0) {
         for (ssize_t i = 0; i < n; i++) {
             if (buf[i] == 1) do_immersive = true;
             else if (buf[i] == 2) do_toast = true;
+            else if (buf[i] >= 3 && buf[i] <= 5) sfx_mask |= (1 << (buf[i] - 3));
         }
     }
     if (g_activity && do_immersive) hide_system_bars(g_activity->env, g_activity->clazz);
@@ -1048,6 +1092,11 @@ int on_ui_request(int fd, int, void*) {
             msg = g_toast_msg;
         }
         show_toast_ui(g_activity->env, g_activity->clazz, msg);
+    }
+    if (g_activity && sfx_mask) {
+        for (int k = 0; k < 3; k++) {
+            if (sfx_mask & (1 << k)) play_achievement_sfx_ui(g_activity->env, g_activity->clazz, k);
+        }
     }
     return 1;
 }
@@ -1068,6 +1117,77 @@ void show_toast(const char* msg) {
     }
     char c = 2;
     (void)write(g_ui_pipe[1], &c, 1);
+}
+
+void play_achievement_sfx(int kind) {
+    if (g_ui_pipe[1] < 0) return;
+    const int k = std::clamp(kind, 0, 2);
+    char c = char(3 + k);
+    (void)write(g_ui_pipe[1], &c, 1);
+}
+
+bool render_achievement_toast(const char* badge, const char* title, const char* subtitle,
+                              uint32_t accent_rgba, bool is_thieves_den, int emblem_kind,
+                              const char* icon_path, uint32_t max_w, uint32_t max_h,
+                              std::vector<uint32_t>& out_pixels, uint32_t& out_w, uint32_t& out_h) {
+    if (!g_activity || !g_activity->vm || !g_activity->clazz || !max_w || !max_h) return false;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint st = g_activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (st == JNI_EDETACHED) {
+        if (g_activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return false;
+        attached = true;
+    } else if (st != JNI_OK || !env) {
+        return false;
+    }
+
+    bool ok = false;
+    jclass views_cls = load_app_class(env, g_activity->clazz, "io.github.p5rrecomp.P5Views");
+    if (views_cls) {
+        jmethodID mid = env->GetStaticMethodID(
+                views_cls, "renderToastPixels",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IZILjava/lang/String;II)[I");
+        if (mid && !env->ExceptionCheck()) {
+            jstring jbadge = env->NewStringUTF(badge ? badge : "");
+            jstring jtitle = env->NewStringUTF(title ? title : "");
+            jstring jsub = env->NewStringUTF(subtitle ? subtitle : "");
+            jstring jicon = env->NewStringUTF(icon_path ? icon_path : "");
+            const uint32_t ar = (accent_rgba >> 24) & 0xFFu;
+            const uint32_t ag = (accent_rgba >> 16) & 0xFFu;
+            const uint32_t ab = (accent_rgba >> 8) & 0xFFu;
+            const jint argb = static_cast<jint>(0xFF000000u | (ar << 16) | (ag << 8) | ab);
+            jintArray arr = static_cast<jintArray>(env->CallStaticObjectMethod(
+                    views_cls, mid, g_activity->clazz, jbadge, jtitle, jsub, argb,
+                    jboolean(is_thieves_den ? JNI_TRUE : JNI_FALSE), jint(emblem_kind), jicon,
+                    jint(max_w), jint(max_h)));
+            if (arr && !env->ExceptionCheck()) {
+                const jsize len = env->GetArrayLength(arr);
+                if (len >= 2) {
+                    jint hdr[2] = {};
+                    env->GetIntArrayRegion(arr, 0, 2, hdr);
+                    const uint32_t w = uint32_t(std::max(0, hdr[0]));
+                    const uint32_t h = uint32_t(std::max(0, hdr[1]));
+                    if (w >= 64u && w <= max_w && h >= 32u && h <= max_h &&
+                        uint64_t(2) + uint64_t(w) * uint64_t(h) <= uint64_t(len)) {
+                        out_pixels.resize(size_t(w) * size_t(h));
+                        env->GetIntArrayRegion(arr, 2, jsize(w * h), reinterpret_cast<jint*>(out_pixels.data()));
+                        out_w = w;
+                        out_h = h;
+                        ok = true;
+                    }
+                }
+            }
+            if (arr) env->DeleteLocalRef(arr);
+            if (jicon) env->DeleteLocalRef(jicon);
+            if (jsub) env->DeleteLocalRef(jsub);
+            if (jtitle) env->DeleteLocalRef(jtitle);
+            if (jbadge) env->DeleteLocalRef(jbadge);
+        }
+        env->DeleteLocalRef(views_cls);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (attached) g_activity->vm->DetachCurrentThread();
+    return ok;
 }
 }  // namespace nx::plat
 
@@ -1753,6 +1873,8 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_TOUCH_SHOW");
         unsetenv("NX_TOUCH_SIZE");
         unsetenv("NX_VIBRATION");
+        unsetenv("NX_ACHIEVEMENTS");
+        unsetenv("NX_ACHIEVEMENT_TOAST");
         std::ifstream f(g_root + "/config.txt");
         std::string line;
         while (std::getline(f, line)) {

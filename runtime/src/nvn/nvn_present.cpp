@@ -7,14 +7,21 @@
 //   final image has no meaningful alpha.
 // On by default on Android. NX_PRESENT_PASS=1 turns it on elsewhere (checking it on the Mac), =0 off (the blit).
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "nvn_vk.h"
 #include "platform.h"
+#if defined(__ANDROID__)
+#include "platform_android.h"
+#endif
 #include "touch_layout.h"
 
 namespace nx::nvn {
@@ -712,11 +719,510 @@ void hud_tick_and_upload(VkCommandBuffer cb) {
     g_hud.has_texture = true;
 }
 
+// ---- Achievement Unlock Toast (lazy GPU image, zero cost when idle) -----------------------------------------------
+
+constexpr uint32_t kToastTexW = 720;
+constexpr uint32_t kToastTexH = 128;
+constexpr uint32_t kToastTexBytes = kToastTexW * kToastTexH * 4;
+constexpr uint64_t kToastTotalNs = 4'200'000'000ull;
+constexpr uint64_t kToastSlideInNs = 350'000'000ull;
+constexpr uint64_t kToastHoldEndNs = 3'850'000'000ull;
+
+struct ToastItem {
+    std::string badge;
+    std::string title;
+    std::string subtitle;
+    uint32_t accent_rgba = 0xE40012FFu;  // R<<24 | G<<16 | B<<8 | A
+    bool is_thieves_den = false;
+    int emblem_kind = 4;
+    std::string icon_path;
+};
+
+enum class ToastSize : uint8_t { Small = 0, Medium = 1, Large = 2 };
+enum class ToastPos : uint8_t { TC = 0, TL = 1, TR = 2, BC = 3 };
+
+struct ToastState {
+    bool cfg_loaded = false;
+    bool enabled = true;
+    ToastSize size = ToastSize::Medium;
+    ToastPos pos = ToastPos::TC;
+    GpuImage img{};
+    bool img_failed = false;
+    bool has_texture = false;
+    uint32_t content_w = kToastTexW;
+    uint32_t content_h = kToastTexH;
+    uint64_t start_ns = 0;
+    uint64_t cur_elapsed_ns = 0;
+    std::vector<uint32_t> pixels;
+} g_toast;
+
+std::mutex g_toast_mtx;
+std::deque<ToastItem> g_toast_queue;
+std::atomic<bool> g_toast_pending{false};
+std::atomic<bool> g_toast_enabled{true};
+bool g_toast_showing = false;
+
+void toast_reload_config_impl() {
+    bool on = true;
+    if (const char* e = std::getenv("NX_ACHIEVEMENT_TOAST"); e && e[0] == '0') on = false;
+    ToastSize sz = ToastSize::Medium;
+    if (const char* s = std::getenv("NX_ACH_TOAST_SIZE"); s && *s) {
+        if (std::strcmp(s, "small") == 0) sz = ToastSize::Small;
+        else if (std::strcmp(s, "large") == 0) sz = ToastSize::Large;
+    }
+    ToastPos pos = ToastPos::TC;
+    if (const char* p = std::getenv("NX_ACH_TOAST_POS"); p && *p) {
+        if (std::strcmp(p, "tl") == 0) pos = ToastPos::TL;
+        else if (std::strcmp(p, "tr") == 0) pos = ToastPos::TR;
+        else if (std::strcmp(p, "bc") == 0) pos = ToastPos::BC;
+    }
+    g_toast.enabled = on;
+    g_toast.size = sz;
+    g_toast.pos = pos;
+    g_toast.cfg_loaded = true;
+    g_toast_enabled.store(on, std::memory_order_release);
+}
+
+const uint8_t* toast_glyph(char raw_c) {
+    static constexpr uint8_t kBlank[7]   = {0, 0, 0, 0, 0, 0, 0};
+    static constexpr uint8_t kExcl[7]    = {0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04};
+    static constexpr uint8_t kQues[7]    = {0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04};
+    static constexpr uint8_t kComma[7]   = {0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08};
+    static constexpr uint8_t kApos[7]    = {0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kQuote[7]   = {0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00};
+    static constexpr uint8_t kLParen[7]  = {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02};
+    static constexpr uint8_t kRParen[7]  = {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08};
+    static constexpr uint8_t kAmp[7]     = {0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D};
+    static constexpr uint8_t kHash[7]    = {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A};
+    static constexpr uint8_t kUndersc[7] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F};
+
+    char c = raw_c;
+    if (c >= 'a' && c <= 'z') c = char(c - ('a' - 'A'));
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        c == '.' || c == '%' || c == '|' || c == '+' || c == '-' || c == ':' || c == '/')
+        return hud_glyph(c);
+    switch (c) {
+        case '!': return kExcl;
+        case '?': return kQues;
+        case ',': return kComma;
+        case '\'': return kApos;
+        case '"': return kQuote;
+        case '(': return kLParen;
+        case ')': return kRParen;
+        case '&': return kAmp;
+        case '#': return kHash;
+        case '_': return kUndersc;
+        default: return kBlank;
+    }
+}
+
+std::string toast_ascii_clean(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        const unsigned char b = static_cast<unsigned char>(in[i]);
+        if (b >= 0x20 && b < 0x7F) {
+            out.push_back(char(b));
+        } else if (b == 0xC3 && i + 1 < in.size()) {
+            const unsigned char c = static_cast<unsigned char>(in[++i]);
+            // Fold common UTF-8 Latin-1 accented letters to crisp ASCII for the 5x7 bitmap font.
+            if (c >= 0x80 && c <= 0x85) out.push_back('A');
+            else if (c == 0x87) out.push_back('C');
+            else if (c >= 0x88 && c <= 0x8B) out.push_back('E');
+            else if (c >= 0x8C && c <= 0x8F) out.push_back('I');
+            else if (c == 0x91) out.push_back('N');
+            else if (c >= 0x92 && c <= 0x96) out.push_back('O');
+            else if (c >= 0x99 && c <= 0x9C) out.push_back('U');
+            else if (c >= 0xA0 && c <= 0xA5) out.push_back('a');
+            else if (c == 0xA7) out.push_back('c');
+            else if (c >= 0xA8 && c <= 0xAB) out.push_back('e');
+            else if (c >= 0xAC && c <= 0xAF) out.push_back('i');
+            else if (c == 0xB1) out.push_back('n');
+            else if (c >= 0xB2 && c <= 0xB6) out.push_back('o');
+            else if (c >= 0xB9 && c <= 0xBC) out.push_back('u');
+            else if (c == 0x9F) { out.push_back('s'); out.push_back('s'); }
+        } else if (b >= 0xC0) {
+            // Skip multi-byte UTF-8 continuation bytes cleanly.
+            while (i + 1 < in.size() && (static_cast<unsigned char>(in[i + 1]) & 0xC0) == 0x80) i++;
+        }
+    }
+    return out;
+}
+
+uint32_t toast_char_advance(char c, int scale) {
+    if (c == ' ') return uint32_t(4 * scale);
+    if (c == '.' || c == ',' || c == '\'' || c == '!' || c == ':') return uint32_t(3 * scale);
+    if (c == 'I' || c == 'i' || c == 'l') return uint32_t(4 * scale);
+    return uint32_t(6 * scale);
+}
+
+void toast_draw_text(uint32_t* px, const std::string& raw, int32_t x0, int32_t y0, int scale, int32_t max_w,
+                     uint8_t r, uint8_t g, uint8_t b) {
+    std::string text = toast_ascii_clean(raw);
+    int32_t total_w = 0;
+    for (char ch : text) total_w += int32_t(toast_char_advance(ch, scale));
+    if (total_w > max_w && max_w > int32_t(12 * scale)) {
+        const int32_t ell_w = int32_t(toast_char_advance('.', scale) * 3);
+        while (!text.empty() && total_w + ell_w > max_w) {
+            total_w -= int32_t(toast_char_advance(text.back(), scale));
+            text.pop_back();
+        }
+        text += "...";
+    }
+    int32_t cx = x0;
+    const uint32_t col_px = pack_premul(r, g, b, 255);
+    const uint32_t sh_px = pack_premul(0, 0, 0, 180);
+    for (char ch : text) {
+        const uint8_t* bits = toast_glyph(ch);
+        const int32_t adv = int32_t(toast_char_advance(ch, scale));
+        for (int row = 0; row < 7; row++) {
+            const uint8_t rb = bits[row];
+            if (!rb) continue;
+            for (int col = 0; col < 5; col++) {
+                if (!(rb & (0x10u >> col))) continue;
+                const int32_t gx = cx + col * scale;
+                const int32_t gy = y0 + row * scale;
+                // Drop shadow + crisp foreground glyph
+                for (int dy = 0; dy < scale; dy++) {
+                    for (int dx = 0; dx < scale; dx++) {
+                        const int32_t sx = gx + dx + 1, sy = gy + dy + 1;
+                        if (sx >= 0 && sy >= 0 && uint32_t(sx) < kToastTexW && uint32_t(sy) < kToastTexH)
+                            px[uint32_t(sy) * kToastTexW + uint32_t(sx)] = sh_px;
+                    }
+                }
+            }
+        }
+        for (int row = 0; row < 7; row++) {
+            const uint8_t rb = bits[row];
+            if (!rb) continue;
+            for (int col = 0; col < 5; col++) {
+                if (!(rb & (0x10u >> col))) continue;
+                const int32_t gx = cx + col * scale;
+                const int32_t gy = y0 + row * scale;
+                for (int dy = 0; dy < scale; dy++) {
+                    for (int dx = 0; dx < scale; dx++) {
+                        const int32_t tx = gx + dx, ty = gy + dy;
+                        if (tx >= 0 && ty >= 0 && uint32_t(tx) < kToastTexW && uint32_t(ty) < kToastTexH)
+                            px[uint32_t(ty) * kToastTexW + uint32_t(tx)] = col_px;
+                    }
+                }
+            }
+        }
+        cx += adv;
+    }
+}
+
+void toast_draw_trophy_icon(uint32_t* px, int32_t ox, int32_t oy, uint8_t ar, uint8_t ag, uint8_t ab) {
+    // Crisp 12x12 pixel trophy emblem drawn at 3x scale (36x36 px).
+    static const char* kCup[12] = {
+        "  ########  ",
+        "  ########  ",
+        "# ######## #",
+        "#  ######  #",
+        "## ###### ##",
+        "   ######   ",
+        "    ####    ",
+        "     ##     ",
+        "     ##     ",
+        "    ####    ",
+        "   ######   ",
+        "  ########  ",
+    };
+    const uint32_t fg = pack_premul(ar, ag, ab, 255);
+    const uint32_t hi = pack_premul(uint8_t(std::min(255, int(ar) + 60)),
+                                    uint8_t(std::min(255, int(ag) + 60)),
+                                    uint8_t(std::min(255, int(ab) + 40)), 255);
+    for (int r = 0; r < 12; r++) {
+        for (int c = 0; c < 12; c++) {
+            if (kCup[r][c] != '#') continue;
+            const uint32_t col = (c == 4 || c == 5) && r < 5 ? hi : fg;
+            for (int dy = 0; dy < 3; dy++) {
+                for (int dx = 0; dx < 3; dx++) {
+                    const int32_t tx = ox + c * 3 + dx;
+                    const int32_t ty = oy + r * 3 + dy;
+                    if (tx >= 0 && ty >= 0 && uint32_t(tx) < kToastTexW && uint32_t(ty) < kToastTexH)
+                        px[uint32_t(ty) * kToastTexW + uint32_t(tx)] = col;
+                }
+            }
+        }
+    }
+}
+
+bool toast_ensure_image() {
+    if (g_toast.img.image) return true;
+    if (g_toast.img_failed) return false;
+    VkDevice d = vk_device();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.extent = {kToastTexW, kToastTexH, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (p_vkCreateImage(d, &ci, nullptr, &g_toast.img.image) != VK_SUCCESS) {
+        g_toast.img_failed = true;
+        return false;
+    }
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(d, g_toast.img.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &g_toast.img.memory) != VK_SUCCESS ||
+        p_vkBindImageMemory(d, g_toast.img.image, g_toast.img.memory, 0) != VK_SUCCESS) {
+        p_vkDestroyImage(d, g_toast.img.image, nullptr);
+        if (g_toast.img.memory) p_vkFreeMemory(d, g_toast.img.memory, nullptr);
+        g_toast.img = {};
+        g_toast.img_failed = true;
+        return false;
+    }
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g_toast.img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (p_vkCreateImageView(d, &vi, nullptr, &g_toast.img.view) != VK_SUCCESS) {
+        p_vkDestroyImage(d, g_toast.img.image, nullptr);
+        p_vkFreeMemory(d, g_toast.img.memory, nullptr);
+        g_toast.img = {};
+        g_toast.img_failed = true;
+        return false;
+    }
+    g_toast.img.format = VK_FORMAT_R8G8B8A8_UNORM;
+    g_toast.img.width = kToastTexW;
+    g_toast.img.height = kToastTexH;
+    g_toast.img.levels = 1;
+    g_toast.img.layers = 1;
+    g_toast.img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    g_toast.img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+float toast_slide_factor() {
+    const uint64_t t = g_toast.cur_elapsed_ns;
+    if (t < kToastSlideInNs) {
+        const float u = float(t) / float(kToastSlideInNs);
+        const float inv = 1.0f - u;
+        return 1.0f - inv * inv * inv;  // ease-out cubic
+    }
+    if (t > kToastHoldEndNs) {
+        const float u = std::clamp(float(t - kToastHoldEndNs) / float(kToastTotalNs - kToastHoldEndNs), 0.0f, 1.0f);
+        return 1.0f - u * u * u;  // ease-in cubic
+    }
+    return 1.0f;
+}
+
+void toast_render_and_upload(VkCommandBuffer cb, const ToastItem& item) {
+    if (!toast_ensure_image()) return;
+    if (g_toast.pixels.size() != kToastTexW * kToastTexH) g_toast.pixels.resize(kToastTexW * kToastTexH);
+    uint32_t* px = g_toast.pixels.data();
+    std::memset(px, 0, kToastTexBytes);
+
+    bool rendered_jni = false;
+#if defined(__ANDROID__)
+    {
+        std::vector<uint32_t> jni_px;
+        uint32_t jw = 0, jh = 0;
+        if (plat::render_achievement_toast(
+                    item.badge.c_str(), item.title.c_str(), item.subtitle.c_str(),
+                    item.accent_rgba, item.is_thieves_den, item.emblem_kind,
+                    item.icon_path.empty() ? nullptr : item.icon_path.c_str(),
+                    kToastTexW, kToastTexH, jni_px, jw, jh) &&
+            jw >= 64u && jw <= kToastTexW && jh >= 32u && jh <= kToastTexH) {
+            for (uint32_t y = 0; y < jh; y++) {
+                std::memcpy(px + size_t(y) * kToastTexW, jni_px.data() + size_t(y) * jw, size_t(jw) * 4);
+            }
+            g_toast.content_w = jw;
+            g_toast.content_h = jh;
+            rendered_jni = true;
+        }
+    }
+#endif
+
+    if (!rendered_jni) {
+        const uint8_t ar = uint8_t((item.accent_rgba >> 24) & 0xFFu);
+        const uint8_t ag = uint8_t((item.accent_rgba >> 16) & 0xFFu);
+        const uint8_t ab = uint8_t((item.accent_rgba >> 8) & 0xFFu);
+
+        const std::string clean_badge = toast_ascii_clean(item.badge);
+        const std::string clean_title = toast_ascii_clean(item.title);
+        const std::string clean_sub = toast_ascii_clean(item.subtitle);
+        int32_t badge_w = 0, title_w3 = 0, title_w2 = 0, sub_w = 0;
+        for (char ch : clean_badge) badge_w += int32_t(toast_char_advance(ch, 2));
+        for (char ch : clean_title) {
+            title_w3 += int32_t(toast_char_advance(ch, 3));
+            title_w2 += int32_t(toast_char_advance(ch, 2));
+        }
+        for (char ch : clean_sub) sub_w += int32_t(toast_char_advance(ch, 2));
+
+        const int32_t tx = 112;
+        const int32_t max_text_cap = 396;
+        const int title_scale = (title_w3 <= max_text_cap) ? 3 : 2;
+        const int32_t used_title_w = (title_scale == 3) ? title_w3 : std::min(title_w2, max_text_cap);
+        const int32_t widest = std::max(badge_w + 18, std::max(used_title_w, sub_w));
+        const uint32_t fb_w = std::clamp<uint32_t>(uint32_t(tx + widest + 42), 340u, 544u);
+        const uint32_t fb_h = 92u;
+
+        constexpr float kTopY = 2.0f;
+        constexpr float kBotY = 84.0f;
+        constexpr float kPlateH = kBotY - kTopY;
+        constexpr float kSkew = 18.0f;
+        const float plate_r_base = float(fb_w) - 12.0f;
+        auto plate_left = [](float y) { return 8.0f + kSkew * (1.0f - (y - kTopY) / kPlateH); };
+        auto plate_right = [plate_r_base](float y) { return plate_r_base - kSkew * ((y - kTopY) / kPlateH); };
+
+        const uint32_t echo_px = pack_premul(ar, ag, ab, 215);
+        const uint32_t shadow_px = pack_premul(10, 10, 12, 232);
+        for (int32_t sy = int32_t(kTopY); sy <= int32_t(kBotY); sy++) {
+            const int32_t ex_y = sy + 7;
+            if (ex_y >= 0 && uint32_t(ex_y) < fb_h) {
+                const int32_t l = std::max(0, int32_t(plate_left(float(sy))) + 9);
+                const int32_t r = std::min(int32_t(fb_w) - 1, int32_t(plate_right(float(sy))) + 9);
+                uint32_t* row = px + uint32_t(ex_y) * kToastTexW;
+                for (int32_t x = l; x <= r; x++) row[x] = echo_px;
+            }
+        }
+        for (int32_t sy = int32_t(kTopY); sy <= int32_t(kBotY); sy++) {
+            const int32_t sh_y = sy + 5;
+            if (sh_y >= 0 && uint32_t(sh_y) < fb_h) {
+                const int32_t l = std::max(0, int32_t(plate_left(float(sy))) + 6);
+                const int32_t r = std::min(int32_t(fb_w) - 1, int32_t(plate_right(float(sy))) + 6);
+                uint32_t* row = px + uint32_t(sh_y) * kToastTexW;
+                for (int32_t x = l; x <= r; x++) row[x] = shadow_px;
+            }
+        }
+
+        const uint32_t border_px = pack_premul(246, 245, 240, 255);
+        const uint32_t blade_px = pack_premul(ar, ag, ab, 255);
+        const uint32_t seam_px = item.is_thieves_den ? pack_premul(255, 230, 0, 255) : border_px;
+        const uint32_t body_px = item.is_thieves_den ? pack_premul(26, 10, 14, 246) : pack_premul(10, 10, 14, 244);
+        const uint32_t band_px = item.is_thieves_den ? pack_premul(110, 10, 20, 244) : pack_premul(24, 24, 32, 244);
+        for (int32_t y = int32_t(kTopY); y <= int32_t(kBotY); y++) {
+            const float fy = float(y);
+            const float fl = plate_left(fy);
+            const float fr = plate_right(fy);
+            const int32_t l = std::max(0, int32_t(std::floor(fl)));
+            const int32_t r = std::min(int32_t(fb_w) - 1, int32_t(std::ceil(fr)));
+            uint32_t* row = px + uint32_t(y) * kToastTexW;
+            const bool h_border = (y < 5 || y >= 82);
+            for (int32_t x = l; x <= r; x++) {
+                const float fx = float(x);
+                const float dl = fx - fl;
+                const float dr = fr - fx;
+                if (dl < 0.0f || dr < 0.0f) continue;
+                if (h_border || dl < 3.2f || dr < 3.2f) row[x] = border_px;
+                else if (dl < 21.0f) row[x] = blade_px;
+                else if (dl < 24.0f) row[x] = seam_px;
+                else if (dr >= 22.0f && dr <= 42.0f) row[x] = band_px;
+                else row[x] = body_px;
+            }
+        }
+
+        const uint32_t tile_fill = pack_premul(22, 22, 28, 255);
+        const uint32_t tile_border = item.is_thieves_den ? pack_premul(255, 230, 0, 255) : blade_px;
+        for (int32_t y = 16; y <= 70; y++) {
+            const float fl = plate_left(float(y));
+            const float tl = fl + 29.0f;
+            const float tr = fl + 79.0f;
+            const int32_t l = std::max(0, int32_t(std::floor(tl)));
+            const int32_t r = std::min(int32_t(fb_w) - 1, int32_t(std::ceil(tr)));
+            uint32_t* row = px + uint32_t(y) * kToastTexW;
+            const bool h_eb = (y < 18 || y > 68);
+            for (int32_t x = l; x <= r; x++) {
+                const float fx = float(x);
+                if (fx < tl || fx > tr) continue;
+                const bool v_eb = (fx - tl < 2.2f || tr - fx < 2.2f);
+                row[x] = (h_eb || v_eb) ? tile_border : tile_fill;
+            }
+        }
+        toast_draw_trophy_icon(px, 52, 25, ar, ag, ab);
+
+        const int32_t max_w = int32_t(fb_w) - tx - 28;
+        const float tag_base_w = float(std::max(40, badge_w + 18));
+        for (int32_t y = 10; y <= 29; y++) {
+            const float shift = kSkew * (1.0f - (float(y) - kTopY) / kPlateH) - kSkew * (1.0f - (19.5f - kTopY) / kPlateH);
+            const float tl = 108.0f + shift;
+            const float tr = std::min(plate_right(float(y)) - 14.0f, tl + tag_base_w);
+            const int32_t l = std::max(0, int32_t(std::floor(tl)));
+            const int32_t r = std::min(int32_t(fb_w) - 1, int32_t(std::ceil(tr)));
+            uint32_t* row = px + uint32_t(y) * kToastTexW;
+            for (int32_t x = l; x <= r; x++) {
+                if (float(x) >= tl && float(x) <= tr) row[x] = blade_px;
+            }
+        }
+        const bool bright_accent = (int(ar) * 299 + int(ag) * 587 + int(ab) * 114) > 110000;
+        const uint8_t btr = bright_accent ? 10 : 246;
+        const uint8_t btg = bright_accent ? 10 : 245;
+        const uint8_t btb = bright_accent ? 14 : 240;
+        toast_draw_text(px, item.badge, tx + 2, 13, 2, max_w, btr, btg, btb);
+        toast_draw_text(px, item.title, tx - 4, title_scale == 3 ? 35 : 39, title_scale, max_w, 246, 245, 240);
+        toast_draw_text(px, item.subtitle, tx - 6, 63, 2, max_w, 255, 230, 0);
+
+        g_toast.content_w = fb_w;
+        g_toast.content_h = fb_h;
+    }
+
+    Upload st = upload_alloc(kToastTexBytes, 256);
+    if (!st.ptr) return;
+    std::memcpy(st.ptr, px, kToastTexBytes);
+
+    transition(cb, g_toast.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy reg{};
+    reg.bufferOffset = st.offset;
+    reg.bufferRowLength = kToastTexW;
+    reg.bufferImageHeight = kToastTexH;
+    reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.imageExtent = {kToastTexW, kToastTexH, 1};
+    p_vkCmdCopyBufferToImage(cb, st.buffer, g_toast.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+    transition(cb, g_toast.img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_toast.has_texture = true;
+}
+
+void toast_tick_and_upload(VkCommandBuffer cb) {
+    if (!g_toast.cfg_loaded) toast_reload_config_impl();
+    if (!g_toast.enabled) {
+        g_toast_showing = false;
+        return;
+    }
+    if (!g_toast_showing && !g_toast_pending.load(std::memory_order_acquire)) return;
+    if (!g.hud) return;
+
+    const uint64_t now = plat::monotonic_ns();
+    if (g_toast_showing) {
+        g_toast.cur_elapsed_ns = (now >= g_toast.start_ns) ? (now - g_toast.start_ns) : 0;
+        if (g_toast.cur_elapsed_ns < kToastTotalNs) return;
+        g_toast_showing = false;
+    }
+
+    ToastItem next;
+    bool have = false;
+    {
+        std::lock_guard<std::mutex> lk(g_toast_mtx);
+        if (!g_toast_queue.empty()) {
+            next = std::move(g_toast_queue.front());
+            g_toast_queue.pop_front();
+            have = true;
+        }
+        g_toast_pending.store(!g_toast_queue.empty(), std::memory_order_release);
+    }
+    if (!have) return;
+
+    toast_render_and_upload(cb, next);
+    if (g_toast.has_texture) {
+        g_toast.start_ns = now;
+        g_toast.cur_elapsed_ns = 0;
+        g_toast_showing = true;
+    }
+}
+
 void refresh_present_config() {
     g.cfg_fsr = read_fsr_env();
     g.cfg_cas = read_cas_env();
     g.cfg_fxaa = read_fxaa_env();
     hud_reload_config();
+    toast_reload_config_impl();
     g.cfg_color = read_color_profile_env();
     g.cfg_cas_strength = read_cas_strength_env();
     g.cfg_fsr_sharp = read_fsr_sharpness_env();
@@ -893,6 +1399,27 @@ bool make_pipeline(VkFormat format) {
 
 }  // namespace
 
+void toast_reload_config() {
+    toast_reload_config_impl();
+}
+
+void push_achievement_toast(const char* badge, const char* title, const char* subtitle, uint32_t accent_rgba,
+                            bool is_thieves_den, int emblem_kind, const char* icon_path) {
+    if (!g_toast_enabled.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lk(g_toast_mtx);
+    if (g_toast_queue.size() >= 16) return;
+    g_toast_queue.push_back({
+        badge ? badge : "ACHIEVEMENT UNLOCKED",
+        title ? title : "",
+        subtitle ? subtitle : "",
+        accent_rgba ? accent_rgba : 0xE40012FFu,
+        is_thieves_den,
+        emblem_kind,
+        icon_path ? icon_path : "",
+    });
+    g_toast_pending.store(true, std::memory_order_release);
+}
+
 bool present_pass_wanted() {
     static const bool on = [] {
         const char* e = std::getenv("NX_PRESENT_PASS");
@@ -961,6 +1488,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
         return false;
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     hud_tick_and_upload(cb);
+    toast_tick_and_upload(cb);
 
     Push p{};
     // Host uv -> upright uv, undoing the clockwise turn the display applies (as vk_present.cpp).
@@ -1085,6 +1613,53 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
             p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.hud);
             p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &hud_set, 1, &dyn_off);
             p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof hp, &hp);
+            p_vkCmdDraw(cb, 4, 1, 0, 0);
+        }
+    }
+    if (g_toast_showing && g_toast.has_texture && g.hud && g_toast.img.view && g_toast.content_w > 1 && g_toast.content_h > 1) {
+        VkDescriptorSet toast_set = get_present_set(g_toast.img.view, ubo.buffer);
+        if (toast_set) {
+            const float target_h = g_toast.size == ToastSize::Small   ? 0.072f
+                                 : g_toast.size == ToastSize::Large   ? 0.106f
+                                                                      : 0.088f;
+            const float px_per_tex = (target_h * th) / float(g_toast.content_h);
+            float qw = (float(g_toast.content_w) * px_per_tex) / tw;
+            float qh = target_h;
+            if (qw > 0.48f) {
+                const float s = 0.48f / qw;
+                qw *= s;
+                qh *= s;
+            }
+            const bool hud_on = (g_hud.mode != HudMode::Off);
+            const float slide = toast_slide_factor();
+            float qx = 0.5f - qw * 0.5f;
+            float qy = 0.0f;
+            if (g_toast.pos == ToastPos::TL) {
+                qx = 0.032f;
+                const float target_y = (hud_on && g_hud.pos == HudPos::TL) ? 0.095f : 0.028f;
+                qy = -qh + (target_y + qh) * slide;
+            } else if (g_toast.pos == ToastPos::TR) {
+                qx = 1.0f - 0.032f - qw;
+                const float target_y = (hud_on && g_hud.pos == HudPos::TR) ? 0.095f : 0.028f;
+                qy = -qh + (target_y + qh) * slide;
+            } else if (g_toast.pos == ToastPos::BC) {
+                const float target_y = (hud_on && g_hud.pos == HudPos::BC) ? (1.0f - 0.095f - qh) : (1.0f - 0.030f - qh);
+                qy = 1.0f - (1.0f - target_y) * slide;
+            } else {
+                const float target_y = (hud_on && g_hud.pos == HudPos::TC) ? 0.095f : 0.028f;
+                qy = -qh + (target_y + qh) * slide;
+            }
+
+            Push tp = p;
+            tp.box[0] = qx, tp.box[1] = qy, tp.box[2] = qw, tp.box[3] = qh;
+            tp.crop[0] = 0.5f / float(kToastTexW);
+            tp.crop[1] = 0.5f / float(kToastTexH);
+            tp.crop[2] = float(g_toast.content_w - 1u) / float(kToastTexW);
+            tp.crop[3] = float(g_toast.content_h - 1u) / float(kToastTexH);
+
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.hud);
+            p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &toast_set, 1, &dyn_off);
+            p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof tp, &tp);
             p_vkCmdDraw(cb, 4, 1, 0, 0);
         }
     }

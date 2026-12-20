@@ -205,7 +205,8 @@ bool written_separate() {
 uint64_t written_bind_count() { return g_binds; }
 void written_count_bind() { g_binds++; }
 
-Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded) {
+Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded,
+                    uint64_t skip_copy_bytes) {
     g_binds++;
     if (p && size && !g_regions.empty() && p < g_regions_hi && p + size > g_regions_lo) {
         It upper = g_regions.upper_bound(p);
@@ -251,8 +252,13 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     r.size = n;
     r.cap = std::max(n + kTail, off + padded);
     r.up = alloc_anchored(r.cap, off);
-    frame_guest_read(lo, n);  // deferred write-backs over these bytes land first (nvn_frames.cpp)
-    plat::fast_memcpy(r.up.ptr, lo, n);
+    const uint64_t skip_n = (exp_no_write_backs() && current_old.empty() && skip_copy_bytes)
+                                ? std::min<uint64_t>(n, skip_copy_bytes)
+                                : 0;
+    if (skip_n < n) {
+        frame_guest_read(lo + skip_n, n - skip_n);  // deferred write-backs over these bytes land first (nvn_frames.cpp)
+        plat::fast_memcpy(r.up.ptr + skip_n, lo + skip_n, n - skip_n);
+    }
     std::memset(r.up.ptr + n, 0, r.cap - n);
     // CRITICAL: Snapshot from cached guest RAM (lo), NEVER from r.up.ptr
     // which is uncached write-combined Vulkan memory (0:DVC)!

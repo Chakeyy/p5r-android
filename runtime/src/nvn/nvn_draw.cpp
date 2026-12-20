@@ -856,7 +856,15 @@ void dispatch(VkCommandBuffer cb, const Cmd& c) {
     }
     bind_sets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout);
     if (gpu_profile_on()) gpu_profile_mark(cb, "compute " + cs->hash);
-    flush_compute_barrier(cb);
+    // Disjoint SSBO writes run in parallel on the GPU; real RAW/WAR/WAW/merge hazards are barriered by
+    // nvn_written.cpp (written_read / write_after_read / copy_regions), indirect args above, and draw()/pass_end_only().
+    // Keep per-dispatch barrier only for NX_COMPUTE_SEPARATE, storage-image dispatches, or NX_COMPUTE_BARRIER_EACH=1.
+    static const bool barrier_each_dispatch = [] {
+        const char* e = std::getenv("NX_COMPUTE_BARRIER_EACH");
+        return e && e[0] == '1';
+    }();
+    if (barrier_each_dispatch || written_separate() || layout.sets[3] != VK_NULL_HANDLE)
+        flush_compute_barrier(cb);
     uint64_t cs_tag = 0;
     if (gpu_busy_on() && cs->hash.size() >= 8) {
         for (int i = 0; i < 8; i++) {
@@ -1844,7 +1852,23 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         fs = nullptr;
         s_vs_only_shaders.assign(1, vs);
         shaders = &s_vs_only_shaders;
-        layout_ptr = &program_layout(*shaders);
+        struct VsOnlyLayoutSlot {
+            const ShaderInfo* vs = nullptr;
+            uint64_t epoch = 0;
+            const ProgramLayout* layout = nullptr;
+        };
+        constexpr size_t kVsOnlyLayoutSlots = 64;
+        static thread_local VsOnlyLayoutSlot s_vs_only_layouts[kVsOnlyLayoutSlots];
+        const uint64_t sh_ep = shader_epoch();
+        const size_t vs_slot = ((reinterpret_cast<uintptr_t>(vs) >> 4) ^ (reinterpret_cast<uintptr_t>(vs) >> 12)) &
+                               (kVsOnlyLayoutSlots - 1);
+        VsOnlyLayoutSlot& entry = s_vs_only_layouts[vs_slot];
+        if (entry.vs == vs && entry.epoch == sh_ep && entry.layout) {
+            layout_ptr = entry.layout;
+        } else {
+            layout_ptr = &program_layout(*shaders);
+            entry = {vs, sh_ep, layout_ptr};
+        }
     }
     const ProgramLayout& layout = (shaders == s_cached_shaders || shaders == &s_vs_only_shaders) ? *layout_ptr : program_layout(*shaders);
 

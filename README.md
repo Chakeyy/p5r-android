@@ -18,8 +18,9 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 
 ### Graphics and Performance
 - **Wider GPU compatibility**: Hardware-specific fixes improve stability on **ARM Mali**, **Adreno / Turnip**, **Xclipse**, and **PowerVR** GPUs.
-- **Faster graphics on Mali GPUs**: The renderer converts compressed textures to native `ASTC` format. This cuts texture memory use and memory traffic by up to 4x. It also uses fast `FP16` math on tested shaders and skips unused render passes.
+- **Faster graphics on Mali GPUs**: The renderer converts compressed textures to native `ASTC` format. This cuts texture memory use and memory traffic by up to 4x. It also uses fast `FP16` math on 761 audited shaders, batches parallel compute skinning, and skips unused render passes.
 - **Lower CPU overhead**: The Vulkan backend uses push descriptors and faster memory caches. An optional second CPU thread replays graphics commands in parallel with the game.
+- **Native Crowd Density scaling**: Choose `OFF`, `25%`, `50%`, or `100%` background pedestrians in busy cities like Shibuya directly in the launcher with no external mod required.
 - **One compact shader file**: An internal shader optimizer shrinks compiled shaders by about 30%. The app packs all ~29,500 shader files into one `shaders.pak` file to speed up area loads.
 - **Flexible resolution and scaling**: You can scale 3D graphics from `360p` to `1080p` while the HUD stays sharp at `720p` or `1080p`. Optional adaptive scaling lowers 3D resolution in heavy scenes to keep a steady frame rate. You can also turn on `CAS` sharpening, `FSR`, `FXAA`, and color profiles.
 - **True Hor+ ultrawide support**: The renderer widens the 3D camera view for wide screens. It keeps menus in a `16:9` frame and stretches screen fades to fill the display.
@@ -28,10 +29,11 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 ### Memory, Heat, Loading, and Audio
 - **Lower memory use**: The app sets a memory limit from your device RAM and clears unused textures automatically. This helps 6 GB and 8 GB phones avoid crashes.
 - **Cooler device operation**: The app compiles background shaders on efficiency CPU cores. Thermal checks run in the background so the phone stays cooler and throttles less.
-- **Faster loading and cleaner audio**: A block cache and hardware `SHA` checks speed up game reads. A lock-free audio path stops sound crackles during heavy loads.
+- **Faster loading and resilient audio**: A block cache and hardware `SHA` checks speed up game reads. A lock-free AAudio path stops crackles during heavy loads and automatically recovers audio when plugging or unplugging wired, USB-C, or Bluetooth headsets.
 
-### Launcher and Controls
+### Launcher, Achievements, and Controls
 - **Redesigned Android launcher**: The landscape launcher has five tabs (`PLAY`, `DISPLAY`, `PERFORMANCE`, `CONTROLS`, `FILES`). It supports full gamepad navigation and custom wallpapers.
+- **Built-in Achievements & Thieves Den**: Tracks all 53 trophies and 44 Thieves Den awards natively from your game dump and saves, with in-game slanted unlock popups, 48 kHz unlock chimes, a spoiler shield, search/sorting, and full controller navigation.
 - **Improved touch controls**: The touch overlay supports multi-touch, a floating right camera stick, smooth stick filtering, and optional vibration. A visual editor lets you move, resize, and snap buttons.
 - **Built-in tools**: You can back up or restore saves, pack loose shaders into `shaders.pak`, and clear the shader cache. You can also show a performance overlay and export crash logs in one tap.
 
@@ -76,9 +78,9 @@ Keep your `.nsp`/`.xci` file where it is - the game reads directly from it on ev
 
 ## Tested Baseline
 
-| Hardware Class | Typical Performance (`v0.6.1`) |
+| Hardware Class | Typical Performance (`v1.0.0`) |
 |---|---|
-| MediaTek Helio G99 / ARM Mali-G57 MC2 (Vulkan 1.3, 8 GB RAM) | Locked 30 FPS in menus, Leblanc, towns, and battles; 28-30 FPS at native `720p` in heaviest corridors (locked 30 FPS with `540p` or Adaptive DRS) |
+| MediaTek Helio G99 / ARM Mali-G57 MC2 (Vulkan 1.3, 8 GB RAM) | Locked 30 FPS in menus, Leblanc, Yongen-Jaya, Shujin, Station Square, and battles; 26-30 FPS at native `720p` in heaviest Shibuya crowd corridors (locked 30 FPS with `25%`/`50%` Crowd Density, `540p`, or Adaptive DRS) |
 
 Faster Mali, Adreno (especially with Turnip), and Xclipse devices have more headroom for native `720p`/`1080p`, shadows, and `60 FPS`.
 

@@ -225,6 +225,13 @@ void gpu_busy_compute_end(VkCommandBuffer cb) {
 }
 
 void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay) {
+    if (!gpu_busy_passes_on() && !g_trace_pass_gpu.empty() && !replay::draw_trace_active() &&
+        (slot >= kSlots || !g_slot_traced[slot])) {
+        const double div = std::max<double>(1.0, double(g_trace_frames));
+        log("td: gpu pass-ms (avg/%.0ff): %s", div, format_pass_stats(g_trace_pass_gpu, div, 22).c_str());
+        g_trace_pass_gpu.clear();
+        g_trace_frames = 0;
+    }
     if (slot >= kSlots || !g_pools[slot] || !queued || (!gpu_busy_on() && !g_slot_traced[slot])) return;
     uint64_t first = UINT64_MAX, last = 0;
     double slot_parts_ms = 0.0;

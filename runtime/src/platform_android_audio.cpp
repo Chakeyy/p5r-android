@@ -92,7 +92,15 @@ std::atomic<int32_t> g_cb_min_frames{1 << 30}, g_cb_max_frames{0};
 uint64_t g_cb_last_ns = 0;  // audio_cb thread only
 AudioDone g_done = nullptr;
 AAudioStream* g_stream = nullptr;
+std::atomic<AAudioStream*> g_active_stream{nullptr};
 std::atomic<bool> g_done_thread_started{false};
+std::atomic<bool> g_audio_opened{false};
+std::atomic<bool> g_need_reopen{false};
+std::atomic<bool> g_audio_paused{false};
+std::atomic<uint64_t> g_next_reopen_ns{0};
+std::atomic<uint64_t> g_cb_heartbeat_ns{0};
+
+void audio_reopen_if_disconnected(bool force_now = false);
 
 void audio_done_thread() {
     set_thread_name("audio-done");
@@ -100,6 +108,7 @@ void audio_done_thread() {
     set_thread_priority(-2);
     static const bool log_always = std::getenv("NX_AUDIO_STATS") != nullptr;
     uint64_t stats_from = monotonic_ns();
+    uint64_t state_check_from = stats_from;
     for (;;) {
         uint32_t dhead = g_done_head.load(std::memory_order_relaxed);
         const uint32_t dtail = g_done_tail.load(std::memory_order_acquire);
@@ -113,6 +122,17 @@ void audio_done_thread() {
             continue;
         }
         const uint64_t now = monotonic_ns();
+        const bool paused = g_audio_paused.load(std::memory_order_acquire);
+        const bool want_reopen = !paused && g_need_reopen.load(std::memory_order_acquire);
+        const uint64_t retry_at = g_next_reopen_ns.load(std::memory_order_relaxed);
+        if ((want_reopen && now >= retry_at) || (!paused && now - state_check_from >= 500'000'000ull)) {
+            state_check_from = now;
+            {
+                std::lock_guard lk(g_prod_lock);
+                audio_reopen_if_disconnected(false);
+            }
+            if (g_done_head.load(std::memory_order_relaxed) != g_done_tail.load(std::memory_order_acquire)) continue;
+        }
         if (now - stats_from >= 2'000'000'000ull) {
             const uint64_t calls = g_cb_calls.exchange(0, std::memory_order_relaxed);
             const uint64_t underruns = g_cb_underruns.exchange(0, std::memory_order_relaxed);
@@ -129,15 +149,22 @@ void audio_done_thread() {
         }
         const uint32_t seq = g_done_futex.load(std::memory_order_acquire);
         if (g_done_head.load(std::memory_order_relaxed) != g_done_tail.load(std::memory_order_acquire)) continue;
-        timespec ts{0, 500'000'000};
+        const bool pending_retry = !g_audio_paused.load(std::memory_order_acquire) &&
+                                   g_need_reopen.load(std::memory_order_acquire);
+        if (pending_retry && monotonic_ns() >= g_next_reopen_ns.load(std::memory_order_relaxed)) continue;
+        timespec ts{0, pending_retry ? 80'000'000 : 500'000'000};
         syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAIT, seq, &ts, nullptr, 0);
     }
 }
 
 // Lock-free, allocation-free, log-free real-time AAudio callback.
-aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t frames) {
-    const uint64_t now = monotonic_ns();
+aaudio_data_callback_result_t audio_cb(AAudioStream* stream, void*, void* out, int32_t frames) {
     auto* dst = static_cast<uint32_t*>(out);
+    if (stream != g_active_stream.load(std::memory_order_acquire)) {
+        if (frames > 0) std::memset(dst, 0, size_t(frames) * 4);
+        return AAUDIO_CALLBACK_RESULT_STOP;
+    }
+    const uint64_t now = monotonic_ns();
     const uint64_t r = g_read.load(std::memory_order_relaxed);
     const uint64_t w = g_written.load(std::memory_order_acquire);
     const uint64_t occupancy = w >= r ? (w - r) : 0;
@@ -179,12 +206,13 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
         syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAKE, 1, nullptr, nullptr, 0);
     }
 
-    if (g_cb_last_ns) {
+    if (g_cb_last_ns && now > g_cb_last_ns) {
         const uint64_t gap = now - g_cb_last_ns;
         const uint64_t mg = g_cb_max_gap_ns.load(std::memory_order_relaxed);
         if (gap > mg) g_cb_max_gap_ns.store(gap, std::memory_order_relaxed);
     }
     g_cb_last_ns = now;
+    g_cb_heartbeat_ns.store(now, std::memory_order_relaxed);
     g_cb_calls.fetch_add(1, std::memory_order_relaxed);
     if (frames < g_cb_min_frames.load(std::memory_order_relaxed)) g_cb_min_frames.store(frames, std::memory_order_relaxed);
     if (frames > g_cb_max_frames.load(std::memory_order_relaxed)) g_cb_max_frames.store(frames, std::memory_order_relaxed);
@@ -197,37 +225,115 @@ aaudio_data_callback_result_t audio_cb(AAudioStream*, void*, void* out, int32_t 
 #endif
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
-void audio_error_cb(AAudioStream*, void*, aaudio_result_t error) {
-    if (error == AAUDIO_ERROR_DISCONNECTED) {
-        nx::log("audio: AAudio stream disconnected (error %d)", int(error));
+void audio_error_cb(AAudioStream* stream, void*, aaudio_result_t error) {
+    if (stream != g_active_stream.load(std::memory_order_acquire)) return;
+    nx::log("audio: AAudio stream error %d -> scheduling reopen", int(error));
+    g_need_reopen.store(true, std::memory_order_release);
+    g_next_reopen_ns.store(0, std::memory_order_relaxed);
+    g_done_futex.fetch_add(1, std::memory_order_release);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAKE, 1, nullptr, nullptr, 0);
+}
+
+void flush_pending_while_stopped_locked() {
+    // Caller holds g_prod_lock and g_stream == nullptr (old audio_cb thread already joined by AAudioStream_close).
+    const uint64_t w = g_written.load(std::memory_order_relaxed);
+    g_read.store(w, std::memory_order_release);
+    uint32_t phead = g_pend_head.load(std::memory_order_relaxed);
+    const uint32_t ptail = g_pend_tail.load(std::memory_order_relaxed);
+    uint32_t dtail = g_done_tail.load(std::memory_order_relaxed);
+    const uint32_t dhead = g_done_head.load(std::memory_order_acquire);
+    uint32_t pushed = 0;
+    while (phead != ptail && (dtail - dhead) < kDoneCap) {
+        g_done_q[dtail & kDoneMask] = g_pending[phead & kPendMask].ctx;
+        dtail++;
+        phead++;
+        pushed++;
+    }
+    if (pushed) {
+        g_pend_head.store(phead, std::memory_order_release);
+        g_done_tail.store(dtail, std::memory_order_release);
+        g_done_futex.fetch_add(1, std::memory_order_release);
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_done_futex), FUTEX_WAKE, 1, nullptr, nullptr, 0);
     }
 }
 
-bool audio_stream_create() {
+bool audio_stream_create_mode(aaudio_performance_mode_t perf_mode) {
+    if (g_stream) {
+        g_active_stream.store(nullptr, std::memory_order_release);
+        AAudioStream_close(g_stream);
+        g_stream = nullptr;
+    }
     AAudioStreamBuilder* b = nullptr;
     if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return false;
+    AAudioStreamBuilder_setDeviceId(b, AAUDIO_UNSPECIFIED);
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_OUTPUT);
     AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
     AAudioStreamBuilder_setChannelCount(b, 2);
     AAudioStreamBuilder_setSampleRate(b, 48000);
-    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setPerformanceMode(b, perf_mode);
     AAudioStreamBuilder_setDataCallback(b, audio_cb, nullptr);
     AAudioStreamBuilder_setErrorCallback(b, audio_error_cb, nullptr);
-    bool ok = AAudioStreamBuilder_openStream(b, &g_stream) == AAUDIO_OK && AAudioStream_requestStart(g_stream) == AAUDIO_OK;
+    AAudioStream* s = nullptr;
+    const aaudio_result_t open_res = AAudioStreamBuilder_openStream(b, &s);
     AAudioStreamBuilder_delete(b);
-    if (ok)
-        nx::log("audio: AAudio stream: %d frames per burst, buffer %d of %d frames, performance mode %d",
-                int(AAudioStream_getFramesPerBurst(g_stream)), int(AAudioStream_getBufferSizeInFrames(g_stream)),
-                int(AAudioStream_getBufferCapacityInFrames(g_stream)), int(AAudioStream_getPerformanceMode(g_stream)));
-    return ok;
+    if (open_res != AAUDIO_OK || !s) return false;
+    g_device.store(0, std::memory_order_relaxed);
+    g_latency_ns.store(0, std::memory_order_relaxed);
+    g_cb_last_ns = 0;
+    g_cb_heartbeat_ns.store(monotonic_ns(), std::memory_order_relaxed);
+    g_active_stream.store(s, std::memory_order_release);
+    if (AAudioStream_requestStart(s) != AAUDIO_OK) {
+        g_active_stream.store(nullptr, std::memory_order_release);
+        AAudioStream_close(s);
+        return false;
+    }
+    g_stream = s;
+    nx::log("audio: AAudio stream: %d frames per burst, buffer %d of %d frames, performance mode %d, device %d",
+            int(AAudioStream_getFramesPerBurst(g_stream)), int(AAudioStream_getBufferSizeInFrames(g_stream)),
+            int(AAudioStream_getBufferCapacityInFrames(g_stream)), int(AAudioStream_getPerformanceMode(g_stream)),
+            int(AAudioStream_getDeviceId(g_stream)));
+    return true;
 }
 
-void audio_reopen_if_disconnected() {
-    if (!g_stream || AAudioStream_getState(g_stream) == AAUDIO_STREAM_STATE_DISCONNECTED) {
-        if (g_stream) {
-            AAudioStream_close(g_stream);
-            g_stream = nullptr;
+bool audio_stream_create() {
+    if (audio_stream_create_mode(AAUDIO_PERFORMANCE_MODE_LOW_LATENCY)) return true;
+    return audio_stream_create_mode(AAUDIO_PERFORMANCE_MODE_NONE);
+}
+
+void audio_reopen_if_disconnected(bool force_now) {
+    if (!g_audio_opened.load(std::memory_order_acquire) || g_audio_paused.load(std::memory_order_acquire)) return;
+    const uint64_t now = monotonic_ns();
+    if (!force_now && !g_stream && now < g_next_reopen_ns.load(std::memory_order_relaxed)) return;
+    const bool flagged = g_need_reopen.load(std::memory_order_acquire);
+    bool broken = (g_stream == nullptr);
+    if (g_stream) {
+        const aaudio_stream_state_t st = AAudioStream_getState(g_stream);
+        broken = (st != AAUDIO_STREAM_STATE_STARTED && st != AAUDIO_STREAM_STATE_STARTING);
+        if (!broken && (g_pend_tail.load(std::memory_order_acquire) != g_pend_head.load(std::memory_order_acquire))) {
+            const uint64_t hb = g_cb_heartbeat_ns.load(std::memory_order_relaxed);
+            if (hb && now > hb && (now - hb) >= 1'000'000'000ull) {
+                nx::log("audio: AAudio callback stalled for %.0f ms (state %d) -> reopening",
+                        double(now - hb) / 1e6, int(st));
+                broken = true;
+            }
         }
-        audio_stream_create();
+    }
+    if (!flagged && !broken) return;
+    if (g_stream) {
+        g_active_stream.store(nullptr, std::memory_order_release);
+        AAudioStream_close(g_stream);
+        g_stream = nullptr;
+    }
+    g_need_reopen.store(false, std::memory_order_release);
+    if (audio_stream_create()) {
+        g_next_reopen_ns.store(0, std::memory_order_relaxed);
+    } else {
+        // Release in-flight buffers so hle_audio falls back to timer pacing while BT/USB-C settles.
+        flush_pending_while_stopped_locked();
+        g_need_reopen.store(true, std::memory_order_release);
+        g_next_reopen_ns.store(monotonic_ns() + 80'000'000ull, std::memory_order_relaxed);
     }
 }
 }  // namespace
@@ -237,25 +343,40 @@ bool audio_open(AudioDone done) {
     // NX_MUTE=1 (and headless test runs): no device, the callers pace themselves with a timer (as on Windows and macOS).
     if (headless() || std::getenv("NX_MUTE")) return false;
     std::lock_guard lk(g_prod_lock);
+    g_audio_opened.store(true, std::memory_order_release);
     if (!g_done_thread_started.exchange(true, std::memory_order_acq_rel)) {
         std::thread(audio_done_thread).detach();
     }
-    return audio_stream_create();
+    if (!g_audio_paused.load(std::memory_order_acquire) && !audio_stream_create()) {
+        g_need_reopen.store(true, std::memory_order_release);
+        g_next_reopen_ns.store(monotonic_ns() + 80'000'000ull, std::memory_order_relaxed);
+    }
+    return true;
 }
 
 void audio_pause(bool paused) {
     std::lock_guard lk(g_prod_lock);
-    if (!g_stream) return;
+    g_audio_paused.store(paused, std::memory_order_release);
+    if (!g_audio_opened.load(std::memory_order_acquire)) return;
     if (paused) {
-        AAudioStream_requestPause(g_stream);
+        if (g_stream) AAudioStream_requestPause(g_stream);
     } else {
-        audio_reopen_if_disconnected();
-        if (g_stream) {
-            aaudio_result_t res = AAudioStream_requestStart(g_stream);
-            if (res == AAUDIO_ERROR_DISCONNECTED) {
-                audio_reopen_if_disconnected();
+        if (g_stream && !g_need_reopen.load(std::memory_order_acquire)) {
+            const aaudio_stream_state_t st = AAudioStream_getState(g_stream);
+            if (st == AAUDIO_STREAM_STATE_STARTED || st == AAUDIO_STREAM_STATE_STARTING) {
+                g_cb_heartbeat_ns.store(monotonic_ns(), std::memory_order_relaxed);
+                return;
+            }
+            if (st == AAUDIO_STREAM_STATE_PAUSED || st == AAUDIO_STREAM_STATE_PAUSING ||
+                st == AAUDIO_STREAM_STATE_OPEN || st == AAUDIO_STREAM_STATE_STOPPED) {
+                if (AAudioStream_requestStart(g_stream) == AAUDIO_OK) {
+                    g_cb_heartbeat_ns.store(monotonic_ns(), std::memory_order_relaxed);
+                    return;
+                }
+                g_need_reopen.store(true, std::memory_order_release);
             }
         }
+        audio_reopen_if_disconnected(true);
     }
 }
 
@@ -311,6 +432,7 @@ bool audio_submit(const void* data, size_t bytes, void* ctx) {
 
         const uint32_t ptail = g_pend_tail.load(std::memory_order_relaxed);
         const uint32_t phead = g_pend_head.load(std::memory_order_acquire);
+        if (ptail == phead) g_cb_heartbeat_ns.store(monotonic_ns(), std::memory_order_relaxed);
         if (ptail - phead < kPendCap) {
             g_pending[ptail & kPendMask] = {new_w, ctx};
             g_pend_tail.store(ptail + 1, std::memory_order_release);

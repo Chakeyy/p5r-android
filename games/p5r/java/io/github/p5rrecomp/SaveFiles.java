@@ -100,12 +100,17 @@ final class SaveFiles {
         return false;
     }
 
-    /** The current saves, copied aside; the folder's name, or null when there are none. */
+    /** The current saves (and achievements/progress.json if present), copied aside; folder name, or null. */
     static String backup() throws IOException {
         File src = saveDir();
-        if (!hasFiles(src)) return null;
+        File achProg = AchievementsData.progressFile();
+        boolean hasAch = achProg.isFile();
+        if (!hasFiles(src) && !hasAch) return null;
         String name = "save_backup_" + stamp();
-        copyTree(src, new File(Launcher.dataDir(), "user/" + name));
+        File dstDir = new File(Launcher.dataDir(), "user/" + name);
+        if (hasFiles(src)) copyTree(src, dstDir);
+        else if (!dstDir.isDirectory() && !dstDir.mkdirs()) throw new IOException("cannot make " + dstDir);
+        if (hasAch) copyTree(achProg, new File(dstDir, "achievements_progress.json"));
         return name;
     }
 
@@ -143,6 +148,7 @@ final class SaveFiles {
         File[] kids = from.listFiles();
         if (kids == null) return;
         for (File k : kids) {
+            if (relPrefix.isEmpty() && "achievements_progress.json".equals(k.getName())) continue;
             String rel = relPrefix.isEmpty() ? k.getName() : (relPrefix + "/" + k.getName());
             if (k.isDirectory()) {
                 restoreTree(k, rel, r);
@@ -154,12 +160,19 @@ final class SaveFiles {
         }
     }
 
-    /** Restores a local user/save_backup_* snapshot into user/save after backing up current saves first. */
+    /** Restores a local user/save_backup_* snapshot into user/save (plus achievements/progress.json if bundled). */
     static Result restoreBackup(File backupDir) throws IOException {
         if (backupDir == null || !backupDir.isDirectory() || !hasFiles(backupDir)) return null;
         Result r = new Result();
         r.backup = backup();
         restoreTree(backupDir, "", r);
+        File achBackup = new File(backupDir, "achievements_progress.json");
+        if (achBackup.isFile()) {
+            File dst = AchievementsData.progressFile();
+            File parent = dst.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            copyTree(achBackup, dst);
+        }
         return r;
     }
 
@@ -193,7 +206,17 @@ final class SaveFiles {
         try (ZipInputStream z = new ZipInputStream(cr.openInputStream(uri))) {
             for (ZipEntry e; (e = z.getNextEntry()) != null; ) {
                 if (e.isDirectory()) continue;
-                String rel = target(e.getName().replace('\\', '/'), pre);
+                String ename = e.getName().replace('\\', '/');
+                if (ename.endsWith("achievements/progress.json") || ename.equals("achievements_progress.json")) {
+                    File dst = AchievementsData.progressFile();
+                    File parent = dst.getParentFile();
+                    if (parent != null && !parent.isDirectory()) parent.mkdirs();
+                    try (OutputStream o = new FileOutputStream(dst)) {
+                        copy(z, o);
+                    }
+                    continue;
+                }
+                String rel = target(ename, pre);
                 if (rel != null) write(r, rel, z);
             }
         }
@@ -263,6 +286,14 @@ final class SaveFiles {
         File out = new File(dir, "P5R-saves-" + stamp() + ".zip");
         try (ZipOutputStream z = new ZipOutputStream(new FileOutputStream(out))) {
             zipTree(z, saveDir(), "save/");
+            File achProg = AchievementsData.progressFile();
+            if (achProg.isFile()) {
+                z.putNextEntry(new ZipEntry("achievements/progress.json"));
+                try (InputStream in = new FileInputStream(achProg)) {
+                    copy(in, z);
+                }
+                z.closeEntry();
+            }
         }
         return out;
     }

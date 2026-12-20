@@ -13,6 +13,10 @@ final class Importer {
     /** Blocking: optimizes, deduplicates, and packs existing loose dataDir/spirv/*.spv into shaders.pak. */
     static native int pack(String dataDir, int jobs);
 
+    /** Blocking: extracts localized Thieves Den award metadata & icons_96.bin from the player's NSP into outDir. */
+    static native int extractAchievements(int nspFd, String nspName, String keysPath, String titleKeysPath,
+                                          String outDir, String lang);
+
     /** {phase, done, total}: 1 opening, 2 extracting, 3 translating, 4 optimizing/packing, 5 cleaning, 6 done. */
     static native int[] progress();
 

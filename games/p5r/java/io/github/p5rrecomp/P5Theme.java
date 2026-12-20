@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Path;
 import android.graphics.Typeface;
+import android.os.Build;
 
 /**
  * Visual design tokens and geometry helpers for the P5R Launcher rework.
@@ -28,6 +29,31 @@ final class P5Theme {
     private static Typeface sCondensedBold;
     private static Typeface sBodyRegular;
     private static Typeface sMonoBold;
+    private static Typeface sPosterDisplay;
+    private static Typeface sTitleCondensed;
+    private static boolean sFontsLoaded = false;
+
+    static void initFonts(Context ctx) {
+        if (sFontsLoaded || ctx == null) return;
+        sFontsLoaded = true;
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                int idPoster = ctx.getResources().getIdentifier("bebas_neue", "font", ctx.getPackageName());
+                if (idPoster != 0) sPosterDisplay = ctx.getResources().getFont(idPoster);
+                int idTitle = ctx.getResources().getIdentifier("barlow_condensed_extrabold", "font", ctx.getPackageName());
+                if (idTitle != 0) sTitleCondensed = ctx.getResources().getFont(idTitle);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static Typeface posterDisplay() {
+        return sPosterDisplay != null ? sPosterDisplay : condensedBold();
+    }
+
+    static Typeface titleCondensed() {
+        return sTitleCondensed != null ? sTitleCondensed : displayBold();
+    }
 
     static Typeface displayBold() {
         if (sDisplayBold == null) {
