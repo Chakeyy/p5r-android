@@ -4,6 +4,7 @@
 #include "touch_layout.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -252,27 +253,53 @@ const std::vector<TouchButton>& buttons() {
 
 }  // namespace
 
+std::atomic<int> g_touch_enabled_live{-1};
+std::atomic<int> g_touch_hidden_live{-1};
+std::atomic<int> g_touch_opacity_live{-1};
+
+bool compute_touch_enabled() {
+    const char* e = std::getenv("NX_TOUCH_SHOW");
+    return !(e && e[0] == '0');
+}
+
+bool compute_touch_hidden() {
+    const char* e_hide = std::getenv("NX_TOUCH_HIDE");
+    if (e_hide && e_hide[0] == '1') return true;
+    const char* e_show = std::getenv("NX_TOUCH_SHOW");
+    if (e_show && (e_show[0] == '2' || std::strcmp(e_show, "hide") == 0 || std::strcmp(e_show, "hidden") == 0)) return true;
+    const char* e_op = std::getenv("NX_TOUCH_OPACITY");
+    if (e_op && std::strcmp(e_op, "0") == 0) return true;
+    return false;
+}
+
+int compute_touch_opacity_pct() {
+    return std::clamp(env_int("NX_TOUCH_OPACITY", 85), 10, 100);
+}
+
+void touch_reload_live_settings() {
+    g_touch_enabled_live.store(compute_touch_enabled() ? 1 : 0, std::memory_order_relaxed);
+    g_touch_hidden_live.store(compute_touch_hidden() ? 1 : 0, std::memory_order_relaxed);
+    g_touch_opacity_live.store(compute_touch_opacity_pct(), std::memory_order_relaxed);
+}
+
 // NX_TOUCH_SHOW=0 (launcher: On-screen buttons off): nothing is drawn and touches are ignored.
 bool touch_enabled() {
-    static const bool on = [] {
-        const char* e = std::getenv("NX_TOUCH_SHOW");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+    int v = g_touch_enabled_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = compute_touch_enabled() ? 1 : 0;
+        g_touch_enabled_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 // NX_TOUCH_HIDE=1: on-screen controls are invisible (not drawn), but touch inputs continue to register.
 bool touch_hidden() {
-    static const bool h = [] {
-        const char* e_hide = std::getenv("NX_TOUCH_HIDE");
-        if (e_hide && e_hide[0] == '1') return true;
-        const char* e_show = std::getenv("NX_TOUCH_SHOW");
-        if (e_show && (e_show[0] == '2' || std::strcmp(e_show, "hide") == 0 || std::strcmp(e_show, "hidden") == 0)) return true;
-        const char* e_op = std::getenv("NX_TOUCH_OPACITY");
-        if (e_op && std::strcmp(e_op, "0") == 0) return true;
-        return false;
-    }();
-    return h;
+    int v = g_touch_hidden_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = compute_touch_hidden() ? 1 : 0;
+        g_touch_hidden_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 // NX_TOUCH_MIRROR=1 (left-handed): the stick takes the right half of the screen instead of the left.
@@ -299,8 +326,12 @@ bool touch_rstick_visible() {
 
 // NX_TOUCH_OPACITY (10..100, default 85): the drawn buttons' brightness relative to the original look.
 float touch_opacity_scale() {
-    static const float s = float(std::clamp(env_int("NX_TOUCH_OPACITY", 85), 10, 100)) / 85.0f;
-    return s;
+    int v = g_touch_opacity_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = compute_touch_opacity_pct();
+        g_touch_opacity_live.store(v, std::memory_order_relaxed);
+    }
+    return float(v) / 85.0f;
 }
 
 const TouchButton* touch_buttons(size_t& count) {

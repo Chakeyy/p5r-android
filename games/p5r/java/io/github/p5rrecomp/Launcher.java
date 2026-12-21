@@ -13,6 +13,7 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
@@ -975,6 +976,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NO", "SÍ"},
                 new String[] {"OFF", "ON"}, 1, false));
+        options.add(new Option(TAB_CONTROLS, "NX_STICK_RECENTER",
+                "Recentrado de palanca táctil", "Touch Stick Drag-Recenter",
+                "La palanca izquierda tactil te sigue si deslizas el pulgar demasiado lejos",
+                "Follows your thumb if you drag past the edge of the virtual left stick",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
         options.add(new Option(TAB_CONTROLS, "NX_TOUCH_HAPTICS",
                 "Vibración táctil de botones", "Touch Button Haptics",
                 "Vibracion breve del telefono cada vez que tocas un boton virtual",
@@ -989,6 +997,20 @@ public class Launcher extends Activity {
                 new String[] {"0", "50", "100"},
                 new String[] {"NO", "50%", "100%"},
                 new String[] {"OFF", "50%", "100%"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_GYRO",
+                "Controles de movimiento (Dardos)", "Motion Controls (Darts)",
+                "Usa las palancas, el giroscopio del telefono o ambos para apuntar en los dardos",
+                "Use sticks, your phone's gyroscope, or both to aim in the Darts minigame",
+                new String[] {"0", "1", "2"},
+                new String[] {"PALANCA", "GIROSCOPIO", "AMBOS"},
+                new String[] {"STICK", "GYRO", "BOTH"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_GYRO_SENS",
+                "Sensibilidad de giroscopio", "Gyro Sensitivity",
+                "Ajusta que tan rapido responde el giroscopio al apuntar en los dardos",
+                "Adjusts how fast gyroscope tilting moves your aim in Darts",
+                new String[] {"50", "100", "150"},
+                new String[] {"BAJA", "MEDIA", "ALTA"},
+                new String[] {"LOW", "MED", "HIGH"}, 1, false));
         options.add(new Option(TAB_CONTROLS, "NX_STICK_SENSITIVITY",
                 "Sensibilidad palanca táctil", "Touch Stick Sensitivity",
                 "Que tan rapido responde la palanca izquierda tactil al moverte",
@@ -1010,6 +1032,13 @@ public class Launcher extends Activity {
                 new String[] {"0", "1"},
                 new String[] {"NINTENDO", "XBOX / PC"},
                 new String[] {"NINTENDO", "XBOX / PC"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_STICK_DEADZONE",
+                "Zona muerta del mando", "Physical Stick Deadzone",
+                "Ignora pequenos movimientos de palanca en mandos con desgaste o drift",
+                "Ignores tiny thumbstick drift on worn physical controllers",
+                new String[] {"5", "10", "15", "20"},
+                new String[] {"5%", "10%", "15%", "20%"},
+                new String[] {"5%", "10%", "15%", "20%"}, 1, false));
     }
 
     // ---- UI construction (Direction A: P5 Pause / Calling Card) ----
@@ -1351,6 +1380,21 @@ public class Launcher extends Activity {
         list.setPadding(0, dp(4), 0, dp(16));
 
         int curSub = 0;
+        if (tab == TAB_PERFORMANCE) {
+            int pBefore = list.getChildCount();
+            addActionRow(list,
+                    t("Ajuste recomendado", "Recommended Preset"),
+                    t("Aplica ajustes ideales segun la memoria RAM de tu telefono",
+                            "Apply tuned settings matched to your device RAM tier"),
+                    t("APLICAR", "APPLY"),
+                    new View.OnClickListener() {
+                        @Override
+                        public void onClick(View v) {
+                            showPresetPicker();
+                        }
+                    }, null, null, true);
+            tagSubTabFrom(list, pBefore, 0);
+        }
         for (Option o : options) {
             if (o.tab != tab) continue;
             if (tab == TAB_DISPLAY) {
@@ -1412,7 +1456,7 @@ public class Launcher extends Activity {
 
         for (Option o : options) {
             if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key)) continue;
-            int sub = "NX_GAMEPAD_LAYOUT".equals(o.key) ? 1 : 0;
+            int sub = ("NX_GAMEPAD_LAYOUT".equals(o.key) || "NX_STICK_DEADZONE".equals(o.key)) ? 1 : 0;
             int b = list.getChildCount();
             addOptionRow(list, o);
             tagSubTabFrom(list, b, sub);
@@ -1422,6 +1466,35 @@ public class Launcher extends Activity {
         scroll.addView(list);
         col.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout qmTip = new LinearLayout(this);
+        qmTip.setOrientation(LinearLayout.HORIZONTAL);
+        qmTip.setGravity(Gravity.CENTER_VERTICAL);
+        qmTip.setFocusable(false);
+        GradientDrawable tipBg = new GradientDrawable();
+        tipBg.setColor(Color.argb(215, 16, 16, 22));
+        tipBg.setCornerRadius(dp(4));
+        tipBg.setStroke(dp(1), Color.argb(120, 90, 90, 108));
+        qmTip.setBackground(tipBg);
+        View tipBar = new View(this);
+        tipBar.setBackgroundColor(P5Theme.P5_RED);
+        qmTip.addView(tipBar, new LinearLayout.LayoutParams(dp(3), LinearLayout.LayoutParams.MATCH_PARENT));
+        TextView tipTv = new TextView(this);
+        tipTv.setText(t(
+                "MENU RAPIDO  -  Desliza desde el borde izquierdo (tactil) o pulsa - y + juntos (mando)",
+                "QUICK MENU  -  Swipe from the left edge (touch) or press - and + together (controller)"));
+        tipTv.setTextColor(P5Theme.PAPER_WHITE);
+        tipTv.setTextSize(11.5f);
+        tipTv.setTypeface(P5Theme.condensedBold());
+        tipTv.setSingleLine(true);
+        tipTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        tipTv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        qmTip.addView(tipTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams tipLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tipLp.topMargin = dp(4);
+        col.addView(qmTip, tipLp);
+
         applySubTabVisibility(TAB_CONTROLS, 0);
         return col;
     }
@@ -2683,11 +2756,23 @@ public class Launcher extends Activity {
             if ("NX_STICK_SMOOTH".equals(o.key) && v == null) {
                 v = "1";
             }
+            if ("NX_STICK_RECENTER".equals(o.key) && v == null) {
+                v = "0";
+            }
             if ("NX_TOUCH_HAPTICS".equals(o.key) && v == null) {
                 v = "0";
             }
             if ("NX_VIBRATION".equals(o.key) && v == null) {
                 v = "0";
+            }
+            if ("NX_GYRO".equals(o.key) && v == null) {
+                v = "0";
+            }
+            if ("NX_GYRO_SENS".equals(o.key) && v == null) {
+                v = "100";
+            }
+            if ("NX_STICK_DEADZONE".equals(o.key) && v == null) {
+                v = "10";
             }
             if ("NX_ACHIEVEMENT_TOAST".equals(o.key) && v == null) {
                 v = "1";
@@ -2731,6 +2816,8 @@ public class Launcher extends Activity {
         if (uwOn && stretchOpt != null) stretchOpt.pick = 0;
         Option touchShow = findOption("NX_TOUCH_SHOW");
         boolean touchOn = touchShow == null || "1".equals(touchShow.values[touchShow.pick]);
+        Option gyroOpt = findOption("NX_GYRO");
+        boolean gyroOn = gyroOpt != null && !"0".equals(gyroOpt.values[gyroOpt.pick]);
         Option sharpModeOpt = findOption("SHARPEN_MODE");
         boolean sharpenOn = sharpModeOpt != null && !"off".equals(sharpModeOpt.values[sharpModeOpt.pick]);
         Option fpsModeOpt = findOption("NX_FPS_MODE");
@@ -2772,9 +2859,11 @@ public class Launcher extends Activity {
                     || "NX_TOUCH_SIZE".equals(o.key)
                     || "NX_TOUCH_OPACITY".equals(o.key)
                     || "NX_STICK_SMOOTH".equals(o.key)
+                    || "NX_STICK_RECENTER".equals(o.key)
                     || "NX_TOUCH_HAPTICS".equals(o.key)
                     || "NX_STICK_SENSITIVITY".equals(o.key)
                     || "NX_CAMERA_SENSITIVITY".equals(o.key)) enabled = touchOn;
+            else if ("NX_GYRO_SENS".equals(o.key)) enabled = gyroOn;
 
             if (o.rowView != null) {
                 float alpha = enabled ? 1.0f : 0.36f;
@@ -2855,6 +2944,75 @@ public class Launcher extends Activity {
                 },
                 null, null,
                 t("CANCELAR", "CANCEL"));
+    }
+
+    private void setOptionValue(String key, String value) {
+        Option o = findOption(key);
+        if (o == null) return;
+        for (int i = 0; i < o.values.length; i++) {
+            if (o.values[i].equals(value)) {
+                o.pick = i;
+                break;
+            }
+        }
+    }
+
+    private void showPresetPicker() {
+        String[] labels = new String[] {
+                t("RAM Baja (4 GB) - Maxima estabilidad", "Low RAM (4 GB) - Max Stability"),
+                t("Equilibrado (6-8 GB) - Recomendado", "Balanced (6-8 GB) - Recommended"),
+                t("Alta Calidad (8+ GB) - 60 FPS / Visual", "High Quality (8+ GB) - 60 FPS / Visual")
+        };
+        P5Views.showPickerDialog(this, t("Ajuste recomendado", "Recommended Preset"), labels, 1,
+                new P5Views.OnModalPick() {
+                    @Override
+                    public void onPick(int index) {
+                        if (index == 0) {
+                            setOptionValue("RESOLUTION", "720p");
+                            setOptionValue("GRAPHICS", "low");
+                            setOptionValue("NX_FPS_CAP", "30");
+                            setOptionValue("NX_REPLAY_THREAD", "0");
+                            setOptionValue("NX_ASYNC_PIPELINES", "2");
+                            setOptionValue("NX_SHADOWS", "0");
+                            setOptionValue("NX_DISABLE_BLOOM", "1");
+                            setOptionValue("NX_NO_CROWD", "1");
+                            setOptionValue("NX_FXAA", "0");
+                            setOptionValue("SHARPEN_MODE", "off");
+                            setOptionValue("NX_DRS", "1");
+                        } else if (index == 1) {
+                            setOptionValue("RESOLUTION", "720p");
+                            setOptionValue("GRAPHICS", "high");
+                            setOptionValue("NX_FPS_CAP", "30");
+                            setOptionValue("NX_REPLAY_THREAD", "0");
+                            setOptionValue("NX_ASYNC_PIPELINES", "2");
+                            setOptionValue("NX_SHADOWS", "1");
+                            setOptionValue("NX_MALI_LOW_SHADOWS", "1");
+                            setOptionValue("NX_DISABLE_BLOOM", "1");
+                            setOptionValue("NX_NO_CROWD", "25");
+                            setOptionValue("NX_FXAA", "0");
+                            setOptionValue("SHARPEN_MODE", "cas");
+                            setOptionValue("NX_DRS", "0");
+                        } else if (index == 2) {
+                            setOptionValue("RESOLUTION", "720p");
+                            setOptionValue("GRAPHICS", "high");
+                            setOptionValue("NX_FPS_CAP", "60");
+                            setOptionValue("NX_REPLAY_THREAD", "1");
+                            setOptionValue("NX_ASYNC_PIPELINES", "2");
+                            setOptionValue("NX_SHADOWS", "1");
+                            setOptionValue("NX_MALI_LOW_SHADOWS", "0");
+                            setOptionValue("NX_DISABLE_BLOOM", "0");
+                            setOptionValue("NX_NO_CROWD", "0");
+                            setOptionValue("NX_FXAA", "1");
+                            setOptionValue("SHARPEN_MODE", "fsr");
+                            setOptionValue("NX_DRS", "0");
+                        }
+                        syncOptionViews();
+                        save();
+                        Toast.makeText(Launcher.this,
+                                t("Ajuste aplicado: ", "Preset applied: ") + labels[index],
+                                Toast.LENGTH_SHORT).show();
+                    }
+                });
     }
 
     private void askClearAchievementIcons() {
@@ -3421,7 +3579,7 @@ public class Launcher extends Activity {
             config.put("NX_RENDER_RES", "720p");
             config.put("NX_RES", "720p");
         }
-        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS", "NX_STICK_RECENTER", "NX_TOUCH_CAM_MODE", "NX_SKIP_INTRO"}) config.remove(k);
+        for (String k : new String[] {"RENDER_SCALE", "NX_ANISO_MAX", "NX_LOD_BIAS", "NX_SHOW_FPS", "NX_VOLUME", "NX_TOUCH_CAM_MODE", "NX_SKIP_INTRO"}) config.remove(k);
         if ("auto".equals(config.get("NX_MAX_ANISO"))) config.remove("NX_MAX_ANISO");
         if ("auto".equals(config.get("NX_MALI_TRILINEAR"))) config.remove("NX_MALI_TRILINEAR");
         if ("auto".equals(config.get("NX_PUSH_DESCRIPTORS"))) config.remove("NX_PUSH_DESCRIPTORS");

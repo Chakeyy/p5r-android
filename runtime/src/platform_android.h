@@ -21,5 +21,12 @@ bool render_achievement_toast(const char* badge, const char* title, const char* 
 // platform_android.cpp: the input device the player's buttons and sticks came from (rumble goes to its motors when it
 // is an external controller that has some).
 void note_controller(int32_t device_id);
+void input_reload_live_settings();                 // platform_android_input.cpp: refresh NX_* live atomics
+void clear_held_inputs();                          // platform_android_input.cpp: release sticks/buttons
+void request_quick_menu();                         // platform_android.cpp: toggle QuickMenuOverlay on UI thread
+void request_quick_menu_drag(float x_px);          // platform_android.cpp: update left-edge swipe position
+void request_quick_menu_release(float x_px, float vx_px_s);  // platform_android.cpp: finish left-edge swipe
+void set_touch_active_from_menu();                 // platform_android_input.cpp: clear g_gamepad on ON
+void maybe_show_controller_toast();                // platform_android.cpp: one-time controller shortcut hint
 
 }  // namespace nx::plat

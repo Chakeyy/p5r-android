@@ -564,5 +564,6 @@ void trace_nan_write_back(const uint8_t* from, const uint8_t* to, uint64_t size)
 void push_achievement_toast(const char* badge, const char* title, const char* subtitle, uint32_t accent_rgba,
                             bool is_thieves_den = false, int emblem_kind = 4, const char* icon_path = nullptr);
 void toast_reload_config();
+void present_reload_live_settings();
 
 }  // namespace nx::nvn

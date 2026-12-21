@@ -46,6 +46,7 @@ bool touch_mirrored();
 bool touch_stick_visible();
 bool touch_rstick_visible();
 float touch_opacity_scale();
+void touch_reload_live_settings();
 // The button under (x, y) (0..1 across the screen; aspect = width / height), or 0.
 uint64_t touch_hit(float x, float y, float aspect);
 // Smooth D-pad slide query while a finger is already steering the D-pad (extended capture radius).

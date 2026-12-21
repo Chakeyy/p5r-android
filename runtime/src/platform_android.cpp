@@ -10,6 +10,7 @@
 #include <android/api-level.h>
 #include <android/log.h>
 #include <android/native_window.h>
+#include <android/sensor.h>
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <dlfcn.h>
@@ -51,12 +52,14 @@
 #include "kernel.h"
 #include "platform.h"
 #include "platform_android.h"
+#include "touch_layout.h"
 #if NX_NCE
 #include "nce/nce.h"
 #endif
 
 namespace nx::nvn {
 void pipeline_cache_save();
+void present_reload_live_settings();
 }
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -878,6 +881,7 @@ void game_thread(void*) {
 }
 
 void request_immersive();  // below: runs on the UI thread
+void maybe_check_initial_controller();  // below: runs on the UI thread
 
 // The panel's refresh while the game shows (Android 11+): 60 Hz, the rate of our vsync event (hle_vi.cpp) and the
 // most the game presents. A 90 Hz panel (Lenovo Tab M11) showed a 30 fps frame for 3 refreshes or, when a present
@@ -935,6 +939,7 @@ void on_cmd(android_app* app, int32_t cmd) {
         case APP_CMD_GAINED_FOCUS:
             g_visible = g_window != nullptr;
             request_immersive();  // bars shown by a swipe hide again
+            maybe_check_initial_controller();
             break;
         case APP_CMD_LOST_FOCUS:
             break;
@@ -959,6 +964,14 @@ void on_cmd(android_app* app, int32_t cmd) {
 // the UI thread) registers a pipe with the UI thread's looper: writing a byte to it runs the request there.
 
 extern "C" void glue_ANativeActivity_onCreate(ANativeActivity* activity, void* saved, size_t size);
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeApplySetting(
+        JNIEnv* env, jclass, jstring jkey, jstring jval);
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeGetTelemetry(
+        JNIEnv* env, jclass);
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeSaveAndExit(
+        JNIEnv*, jclass);
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed(
+        JNIEnv*, jclass);
 
 namespace {
 
@@ -1071,9 +1084,162 @@ void play_achievement_sfx_ui(JNIEnv* env, jobject activity, int kind) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
+std::atomic<float> g_qm_drag_x{0.f};
+std::atomic<float> g_qm_release_vx{0.f};
+
+jclass ensure_quick_menu_class(JNIEnv* env, jobject activity) {
+    if (!env || !activity) return nullptr;
+    jclass cls = load_app_class(env, activity, "io.github.p5rrecomp.QuickMenuOverlay");
+    if (!cls) return nullptr;
+    static bool s_qm_natives_registered = false;
+    if (!s_qm_natives_registered) {
+        static const JNINativeMethod kMethods[] = {
+            {"nativeApplySetting", "(Ljava/lang/String;Ljava/lang/String;)V",
+             reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeApplySetting)},
+            {"nativeGetTelemetry", "()Ljava/lang/String;",
+             reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeGetTelemetry)},
+            {"nativeSaveAndExit", "()V",
+             reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeSaveAndExit)},
+            {"nativeOnClosed", "()V",
+             reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed)},
+        };
+        const jint rc = env->RegisterNatives(cls, kMethods, jint(sizeof(kMethods) / sizeof(kMethods[0])));
+        if (rc == JNI_OK && !env->ExceptionCheck()) {
+            s_qm_natives_registered = true;
+            nx::log("quickmenu: registered %zu JNI native methods", sizeof(kMethods) / sizeof(kMethods[0]));
+        } else {
+            nx::log("quickmenu: RegisterNatives failed (rc=%d)", int(rc));
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    }
+    return cls;
+}
+
+void install_edge_exclusion_ui(JNIEnv* env, jobject activity) {
+    jclass cls = ensure_quick_menu_class(env, activity);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "installEdgeExclusion", "(Landroid/app/Activity;)V");
+    if (mid && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(cls, mid, activity);
+    }
+    env->DeleteLocalRef(cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void toggle_quick_menu_ui(JNIEnv* env, jobject activity) {
+    jclass cls = ensure_quick_menu_class(env, activity);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "toggle", "(Landroid/app/Activity;Ljava/lang/String;)V");
+    jstring jroot = (mid && !env->ExceptionCheck()) ? env->NewStringUTF(nx::plat::data_root().c_str()) : nullptr;
+    if (mid && jroot && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(cls, mid, activity, jroot);
+    }
+    if (jroot) env->DeleteLocalRef(jroot);
+    env->DeleteLocalRef(cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void quick_menu_drag_ui(JNIEnv* env, jobject activity, float x_px) {
+    jclass cls = ensure_quick_menu_class(env, activity);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "onEdgeDrag", "(Landroid/app/Activity;Ljava/lang/String;F)V");
+    jstring jroot = (mid && !env->ExceptionCheck()) ? env->NewStringUTF(nx::plat::data_root().c_str()) : nullptr;
+    if (mid && jroot && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(cls, mid, activity, jroot, jfloat(x_px));
+    }
+    if (jroot) env->DeleteLocalRef(jroot);
+    env->DeleteLocalRef(cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+void quick_menu_release_ui(JNIEnv* env, jobject activity, float x_px, float vx_px_s) {
+    jclass cls = ensure_quick_menu_class(env, activity);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "onEdgeRelease", "(Landroid/app/Activity;FF)V");
+    if (mid && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(cls, mid, activity, jfloat(x_px), jfloat(vx_px_s));
+    }
+    env->DeleteLocalRef(cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+bool is_spanish_ui() {
+    const std::string cfg = nx::plat::setting("language");
+    if (cfg.rfind("es", 0) == 0) return true;
+    if (cfg.rfind("en", 0) == 0) return false;
+    return nx::plat::system_language().rfind("es", 0) == 0;
+}
+
+void maybe_show_first_run_peek_ui(JNIEnv* env, jobject activity) {
+    jclass cls = ensure_quick_menu_class(env, activity);
+    if (!cls) return;
+    jmethodID mid = env->GetStaticMethodID(cls, "maybeShowFirstRunPeek", "(Landroid/app/Activity;Ljava/lang/String;)V");
+    jstring jroot = (mid && !env->ExceptionCheck()) ? env->NewStringUTF(nx::plat::data_root().c_str()) : nullptr;
+    if (mid && jroot && !env->ExceptionCheck()) {
+        env->CallStaticVoidMethod(cls, mid, activity, jroot);
+    }
+    if (jroot) env->DeleteLocalRef(jroot);
+    env->DeleteLocalRef(cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+}
+
+std::atomic<bool> g_ctrl_toast_shown{false};
+std::atomic<bool> g_initial_ctrl_checked{false};
+
+void check_initial_controller_ui(JNIEnv* env) {
+    if (!env || g_initial_ctrl_checked.exchange(true, std::memory_order_relaxed)) return;
+    jclass dev_cls = env->FindClass("android/view/InputDevice");
+    if (!dev_cls || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
+    jmethodID get_ids = env->GetStaticMethodID(dev_cls, "getDeviceIds", "()[I");
+    jmethodID get_dev = env->GetStaticMethodID(dev_cls, "getDevice", "(I)Landroid/view/InputDevice;");
+    jmethodID get_src = env->GetMethodID(dev_cls, "getSources", "()I");
+    jmethodID is_virt = env->GetMethodID(dev_cls, "isVirtual", "()Z");
+    bool found = false;
+    if (get_ids && get_dev && get_src && is_virt && !env->ExceptionCheck()) {
+        auto ids = static_cast<jintArray>(env->CallStaticObjectMethod(dev_cls, get_ids));
+        if (ids && !env->ExceptionCheck()) {
+            const jsize n = env->GetArrayLength(ids);
+            if (n > 0) {
+                std::vector<jint> buf(static_cast<size_t>(n));
+                env->GetIntArrayRegion(ids, 0, n, buf.data());
+                for (jint id : buf) {
+                    jobject dev = env->CallStaticObjectMethod(dev_cls, get_dev, id);
+                    if (!dev || env->ExceptionCheck()) {
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                        continue;
+                    }
+                    const jboolean virt = env->CallBooleanMethod(dev, is_virt);
+                    const jint srcs = env->CallIntMethod(dev, get_src);
+                    env->DeleteLocalRef(dev);
+                    if (env->ExceptionCheck()) {
+                        env->ExceptionClear();
+                        continue;
+                    }
+                    if (!virt && ((srcs & 0x00000401) == 0x00000401 || (srcs & 0x01000010) == 0x01000010)) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            env->DeleteLocalRef(ids);
+        }
+    }
+    env->DeleteLocalRef(dev_cls);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (found) nx::plat::maybe_show_controller_toast();
+    else if (g_activity) maybe_show_first_run_peek_ui(env, g_activity->clazz);
+}
+
 int on_ui_request(int fd, int, void*) {
     bool do_immersive = false;
     bool do_toast = false;
+    bool do_quick_menu = false;
+    bool do_check_ctrl = false;
+    bool do_qm_drag = false;
+    bool do_qm_release = false;
     int sfx_mask = 0;
     char buf[16];
     ssize_t n;
@@ -1082,9 +1248,17 @@ int on_ui_request(int fd, int, void*) {
             if (buf[i] == 1) do_immersive = true;
             else if (buf[i] == 2) do_toast = true;
             else if (buf[i] >= 3 && buf[i] <= 5) sfx_mask |= (1 << (buf[i] - 3));
+            else if (buf[i] == 6) do_quick_menu = true;
+            else if (buf[i] == 7) do_check_ctrl = true;
+            else if (buf[i] == 8) do_qm_drag = true;
+            else if (buf[i] == 9) do_qm_release = true;
         }
     }
-    if (g_activity && do_immersive) hide_system_bars(g_activity->env, g_activity->clazz);
+    if (g_activity && do_immersive) {
+        hide_system_bars(g_activity->env, g_activity->clazz);
+        install_edge_exclusion_ui(g_activity->env, g_activity->clazz);
+    }
+    if (g_activity && do_check_ctrl) check_initial_controller_ui(g_activity->env);
     if (g_activity && do_toast) {
         std::string msg;
         {
@@ -1098,7 +1272,22 @@ int on_ui_request(int fd, int, void*) {
             if (sfx_mask & (1 << k)) play_achievement_sfx_ui(g_activity->env, g_activity->clazz, k);
         }
     }
+    if (g_activity && do_quick_menu) toggle_quick_menu_ui(g_activity->env, g_activity->clazz);
+    if (g_activity && do_qm_drag && !do_qm_release) {
+        quick_menu_drag_ui(g_activity->env, g_activity->clazz, g_qm_drag_x.load(std::memory_order_relaxed));
+    }
+    if (g_activity && do_qm_release) {
+        quick_menu_release_ui(g_activity->env, g_activity->clazz,
+                              g_qm_drag_x.load(std::memory_order_relaxed),
+                              g_qm_release_vx.load(std::memory_order_relaxed));
+    }
     return 1;
+}
+
+void maybe_check_initial_controller() {
+    if (g_initial_ctrl_checked.load(std::memory_order_relaxed)) return;
+    char c = 7;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
 }
 
 void request_immersive() {
@@ -1124,6 +1313,31 @@ void play_achievement_sfx(int kind) {
     const int k = std::clamp(kind, 0, 2);
     char c = char(3 + k);
     (void)write(g_ui_pipe[1], &c, 1);
+}
+
+void request_quick_menu() {
+    char c = 6;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+
+void request_quick_menu_drag(float x_px) {
+    g_qm_drag_x.store(x_px, std::memory_order_relaxed);
+    char c = 8;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+
+void request_quick_menu_release(float x_px, float vx_px_s) {
+    g_qm_drag_x.store(x_px, std::memory_order_relaxed);
+    g_qm_release_vx.store(vx_px_s, std::memory_order_relaxed);
+    char c = 9;
+    if (g_ui_pipe[1] >= 0) (void)write(g_ui_pipe[1], &c, 1);
+}
+
+void maybe_show_controller_toast() {
+    if (g_ctrl_toast_shown.exchange(true, std::memory_order_relaxed)) return;
+    show_toast(is_spanish_ui()
+                   ? "Mando conectado - Pulsa - y + juntos para el Menu Rapido"
+                   : "Controller connected - Press - and + together for Quick Menu");
 }
 
 bool render_achievement_toast(const char* badge, const char* title, const char* subtitle,
@@ -1548,6 +1762,333 @@ void nx::plat::touch_haptic(uint32_t ms, int amp) {
 
 namespace {
 
+struct MotionShared {
+    std::mutex m;
+    std::condition_variable cv;
+    uint64_t last_req_ns = 0;
+    bool active = false;
+    bool has_gyro = false;
+    float sum_gx = 0.0f, sum_gy = 0.0f, sum_gz = 0.0f;
+    int gyro_samples = 0;
+    float last_gx = 0.0f, last_gy = 0.0f, last_gz = 0.0f;
+    float peak_ax = 0.0f, peak_ay = 0.0f, peak_az = -1.0f;
+    float peak_acc_sq = 0.0f;
+    float last_ax = 0.0f, last_ay = 0.0f, last_az = -1.0f;
+};
+
+MotionShared g_motion;
+
+std::string query_package_name(JNIEnv* env, jobject act) {
+    if (!env || !act) return nx::game::kInfo.android_package;
+    std::string pkg = nx::game::kInfo.android_package;
+    jclass actc = env->GetObjectClass(act);
+    if (actc && !env->ExceptionCheck()) {
+        jmethodID get_pkg = env->GetMethodID(actc, "getPackageName", "()Ljava/lang/String;");
+        if (get_pkg && !env->ExceptionCheck()) {
+            auto jpkg = static_cast<jstring>(env->CallObjectMethod(act, get_pkg));
+            if (jpkg && !env->ExceptionCheck()) {
+                const char* chars = env->GetStringUTFChars(jpkg, nullptr);
+                if (chars && *chars) pkg = chars;
+                if (chars) env->ReleaseStringUTFChars(jpkg, chars);
+                env->DeleteLocalRef(jpkg);
+            }
+        }
+        env->DeleteLocalRef(actc);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return pkg;
+}
+
+int query_display_rotation(JNIEnv* env, jobject act) {
+    if (!env || !act) return 1;  // default ROTATION_90 (standard landscape)
+    int rot = 1;
+    bool got = false;
+    jclass actc = env->GetObjectClass(act);
+    if (actc && !env->ExceptionCheck()) {
+        jobject display = nullptr;
+        if (android_get_device_api_level() >= 30) {
+            jmethodID get_disp = env->GetMethodID(actc, "getDisplay", "()Landroid/view/Display;");
+            if (get_disp && !env->ExceptionCheck()) {
+                display = env->CallObjectMethod(act, get_disp);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    display = nullptr;
+                }
+            }
+        }
+        if (!display) {
+            jmethodID get_wm = env->GetMethodID(actc, "getWindowManager", "()Landroid/view/WindowManager;");
+            if (get_wm && !env->ExceptionCheck()) {
+                jobject wm = env->CallObjectMethod(act, get_wm);
+                if (wm && !env->ExceptionCheck()) {
+                    jclass wmc = env->GetObjectClass(wm);
+                    if (wmc && !env->ExceptionCheck()) {
+                        jmethodID def_disp = env->GetMethodID(wmc, "getDefaultDisplay", "()Landroid/view/Display;");
+                        if (def_disp && !env->ExceptionCheck()) {
+                            display = env->CallObjectMethod(wm, def_disp);
+                            if (env->ExceptionCheck()) {
+                                env->ExceptionClear();
+                                display = nullptr;
+                            }
+                        }
+                        env->DeleteLocalRef(wmc);
+                    }
+                    env->DeleteLocalRef(wm);
+                }
+            }
+        }
+        if (display) {
+            jclass dc = env->GetObjectClass(display);
+            if (dc && !env->ExceptionCheck()) {
+                jmethodID get_rot = env->GetMethodID(dc, "getRotation", "()I");
+                if (get_rot && !env->ExceptionCheck()) {
+                    jint r = env->CallIntMethod(display, get_rot);
+                    if (!env->ExceptionCheck() && r >= 0 && r <= 3) {
+                        rot = int(r);
+                        got = true;
+                    }
+                }
+                env->DeleteLocalRef(dc);
+            }
+            env->DeleteLocalRef(display);
+        }
+        env->DeleteLocalRef(actc);
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return got ? rot : 1;
+}
+
+void remap_to_screen(int rot, float dx, float dy, float dz, float& sx, float& sy, float& sz) {
+    switch (rot) {
+        case 0:  sx = dx;  sy = dy;  sz = dz; break;
+        case 1:  sx = -dy; sy = dx;  sz = dz; break;  // ROTATION_90
+        case 2:  sx = -dx; sy = -dy; sz = dz; break;  // ROTATION_180
+        case 3:  sx = dy;  sy = -dx; sz = dz; break;  // ROTATION_270
+        default: sx = -dy; sy = dx;  sz = dz; break;
+    }
+}
+
+void motion_thread(void*) {
+    nx::plat::set_thread_name("p5r-motion");
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    std::string pkg = nx::game::kInfo.android_package;
+    if (g_activity && g_activity->vm) {
+        if (g_activity->vm->AttachCurrentThread(&env, nullptr) == JNI_OK && env) {
+            attached = true;
+            pkg = query_package_name(env, g_activity->clazz);
+        }
+    }
+    ASensorManager* sm = ASensorManager_getInstanceForPackage(pkg.c_str());
+    if (!sm) sm = ASensorManager_getInstanceForPackage(nullptr);
+    const ASensor* gyro = sm ? ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_GYROSCOPE) : nullptr;
+    const ASensor* accel = sm ? ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_ACCELEROMETER) : nullptr;
+    if (!sm || !gyro) {
+        static std::once_flag once_no_gyro;
+        std::call_once(once_no_gyro, [] {
+            nx::log("motion: no hardware gyroscope available; using stick fallback");
+        });
+        if (attached) g_activity->vm->DetachCurrentThread();
+        return;
+    }
+    ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    ASensorEventQueue* q = looper ? ASensorManager_createEventQueue(sm, looper, 1, nullptr, nullptr) : nullptr;
+    if (!q) {
+        nx::log("motion: failed to create ASensorEventQueue; using stick fallback");
+        if (attached) g_activity->vm->DetachCurrentThread();
+        return;
+    }
+
+    constexpr float kGravity = 9.80665f;
+    constexpr float kInvTwoPi = 1.0f / 6.283185307f;
+    constexpr float kDeadzoneRad = 0.015f;
+    constexpr uint64_t kIdleTimeoutNs = 500'000'000ull;
+
+    bool sensors_enabled = false;
+    uint64_t last_disable_ns = 0;
+    uint64_t last_rot_ns = 0;
+    int rot = 1;
+    float up_x = 0.0f, up_y = 0.7071f, up_z = 0.7071f;
+    bool logged_enable = false;
+
+    auto is_idle = [] {
+        const uint64_t req = g_motion.last_req_ns;
+        const uint64_t now = nx::plat::monotonic_ns();
+        return nx::plat::window_minimized() || req == 0 || (now >= req && now - req >= kIdleTimeoutNs);
+    };
+
+    auto enable_sensor = [&](const ASensor* s) {
+        if (!s) return;
+        ASensorEventQueue_enableSensor(q, s);
+        const int min_delay = ASensor_getMinDelay(s);
+        const int rate_us = min_delay > 0 ? std::max(10000, min_delay) : 10000;
+        ASensorEventQueue_setEventRate(q, s, rate_us);
+    };
+
+    for (;;) {
+        {
+            std::unique_lock lk(g_motion.m);
+            if (is_idle()) {
+                if (sensors_enabled) {
+                    ASensorEventQueue_disableSensor(q, gyro);
+                    if (accel) ASensorEventQueue_disableSensor(q, accel);
+                    sensors_enabled = false;
+                    last_disable_ns = nx::plat::monotonic_ns();
+                    g_motion.active = false;
+                    g_motion.sum_gx = g_motion.sum_gy = g_motion.sum_gz = 0.0f;
+                    g_motion.gyro_samples = 0;
+                    g_motion.last_gx = g_motion.last_gy = g_motion.last_gz = 0.0f;
+                    g_motion.peak_acc_sq = 0.0f;
+                }
+                g_motion.cv.wait(lk, [&] { return !is_idle(); });
+            }
+            g_motion.active = true;
+        }
+
+        const uint64_t now = nx::plat::monotonic_ns();
+        if (!sensors_enabled) {
+            if (last_disable_ns == 0 || now - last_disable_ns > 2'000'000'000ull) {
+                up_x = 0.0f;
+                up_y = 0.7071f;
+                up_z = 0.7071f;
+            }
+            if (attached && g_activity && g_activity->clazz) {
+                rot = query_display_rotation(env, g_activity->clazz);
+                last_rot_ns = now;
+            }
+            enable_sensor(gyro);
+            enable_sensor(accel);
+            sensors_enabled = true;
+            if (!logged_enable) {
+                nx::log("motion: Android gyroscope enabled (rot=%d)", rot);
+                logged_enable = true;
+            }
+        } else if (attached && g_activity && g_activity->clazz && now - last_rot_ns >= 250'000'000ull) {
+            rot = query_display_rotation(env, g_activity->clazz);
+            last_rot_ns = now;
+        }
+
+        ALooper_pollOnce(20, nullptr, nullptr, nullptr);
+        ASensorEvent ev[16];
+        ssize_t n = 0;
+        while ((n = ASensorEventQueue_getEvents(q, ev, 16)) > 0) {
+            std::lock_guard lk(g_motion.m);
+            for (ssize_t i = 0; i < n; i++) {
+                float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+                if (ev[i].type == ASENSOR_TYPE_ACCELEROMETER) {
+                    remap_to_screen(rot, ev[i].acceleration.x, ev[i].acceleration.y, ev[i].acceleration.z,
+                                    sx, sy, sz);
+                    const float gx = sx / kGravity;
+                    const float gy = sy / kGravity;
+                    const float gz = sz / kGravity;
+                    const float mag_sq = gx * gx + gy * gy + gz * gz;
+                    const float mag = std::sqrt(mag_sq);
+                    if (mag > 0.5f && mag < 1.5f) {
+                        const float nx_ = up_x * 0.92f + (gx / mag) * 0.08f;
+                        const float ny_ = up_y * 0.92f + (gy / mag) * 0.08f;
+                        const float nz_ = up_z * 0.92f + (gz / mag) * 0.08f;
+                        const float norm = std::sqrt(nx_ * nx_ + ny_ * ny_ + nz_ * nz_);
+                        if (norm > 1e-4f) {
+                            up_x = nx_ / norm;
+                            up_y = ny_ / norm;
+                            up_z = nz_ / norm;
+                        }
+                    }
+                    const float sw_ax = gx;
+                    const float sw_ay = -gy;
+                    const float sw_az = -gz;
+                    g_motion.last_ax = sw_ax;
+                    g_motion.last_ay = sw_ay;
+                    g_motion.last_az = sw_az;
+                    if (mag_sq >= g_motion.peak_acc_sq) {
+                        g_motion.peak_acc_sq = mag_sq;
+                        g_motion.peak_ax = sw_ax;
+                        g_motion.peak_ay = sw_ay;
+                        g_motion.peak_az = sw_az;
+                    }
+                } else if (ev[i].type == ASENSOR_TYPE_GYROSCOPE) {
+                    remap_to_screen(rot, ev[i].vector.x, ev[i].vector.y, ev[i].vector.z, sx, sy, sz);
+                    float pitch_rad = sx;
+                    float yaw_rad = sx * up_x + sy * up_y + sz * up_z;
+                    float fwd_y = up_z;
+                    float fwd_z = -up_y;
+                    const float fwd_len = std::hypot(fwd_y, fwd_z);
+                    if (fwd_len >= 0.05f) {
+                        fwd_y /= fwd_len;
+                        fwd_z /= fwd_len;
+                    } else {
+                        fwd_y = 0.7071f;
+                        fwd_z = -0.7071f;
+                    }
+                    float roll_rad = sy * fwd_y + sz * fwd_z;
+                    if (std::fabs(pitch_rad) < kDeadzoneRad) pitch_rad = 0.0f;
+                    if (std::fabs(yaw_rad) < kDeadzoneRad) yaw_rad = 0.0f;
+                    if (std::fabs(roll_rad) < kDeadzoneRad) roll_rad = 0.0f;
+
+                    const float sw_gx = pitch_rad * kInvTwoPi;
+                    const float sw_gy = roll_rad * kInvTwoPi;
+                    const float sw_gz = yaw_rad * kInvTwoPi;
+                    g_motion.sum_gx += sw_gx;
+                    g_motion.sum_gy += sw_gy;
+                    g_motion.sum_gz += sw_gz;
+                    g_motion.gyro_samples++;
+                    g_motion.last_gx = sw_gx;
+                    g_motion.last_gy = sw_gy;
+                    g_motion.last_gz = sw_gz;
+                    g_motion.has_gyro = true;
+                }
+            }
+        }
+    }
+}
+
+void ensure_motion_thread() {
+    static std::once_flag started;
+    std::call_once(started, [] { nx::plat::start_thread(motion_thread, nullptr, 256u << 10); });
+}
+
+}  // namespace
+
+void nx::plat::read_motion(MotionState& m) {
+    bool wake = false;
+    {
+        std::lock_guard lk(g_motion.m);
+        g_motion.last_req_ns = nx::plat::monotonic_ns();
+        wake = !g_motion.active;
+        if (g_motion.has_gyro) {
+            m.valid = true;
+            if (g_motion.gyro_samples > 0) {
+                const float inv = 1.0f / float(g_motion.gyro_samples);
+                m.gyro_x = g_motion.sum_gx * inv;
+                m.gyro_y = g_motion.sum_gy * inv;
+                m.gyro_z = g_motion.sum_gz * inv;
+                g_motion.sum_gx = g_motion.sum_gy = g_motion.sum_gz = 0.0f;
+                g_motion.gyro_samples = 0;
+            } else {
+                m.gyro_x = g_motion.last_gx;
+                m.gyro_y = g_motion.last_gy;
+                m.gyro_z = g_motion.last_gz;
+            }
+            if (g_motion.peak_acc_sq > 0.0f) {
+                m.acc_x = g_motion.peak_ax;
+                m.acc_y = g_motion.peak_ay;
+                m.acc_z = g_motion.peak_az;
+                g_motion.peak_acc_sq = 0.0f;
+            } else {
+                m.acc_x = g_motion.last_ax;
+                m.acc_y = g_motion.last_ay;
+                m.acc_z = g_motion.last_az;
+            }
+        } else {
+            m = {};
+        }
+    }
+    ensure_motion_thread();
+    if (wake) g_motion.cv.notify_one();
+}
+
+namespace {
+
 // Lock-free 64-bit packed snapshot written once per second by metrics_thread and read by the present pass:
 //   [0..11]  temp_tenths  (0 = N/A, else 0.1 C)
 //   [12..23] power_tenths (0 = N/A, else 0.1 W)
@@ -1749,6 +2290,77 @@ nx::plat::SystemMetrics nx::plat::read_system_metrics() {
     return m;
 }
 
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeApplySetting(
+        JNIEnv* env, jclass, jstring jkey, jstring jval) {
+    if (!env || !jkey || !jval) return;
+    const char* kc = env->GetStringUTFChars(jkey, nullptr);
+    const char* vc = env->GetStringUTFChars(jval, nullptr);
+    if (kc && vc) {
+        setenv(kc, vc, 1);
+        nx::log("quickmenu: apply %s=%s", kc, vc);
+        if (std::strcmp(kc, "NX_TOUCH_SHOW") == 0 ||
+            std::strcmp(kc, "NX_TOUCH_HIDE") == 0 ||
+            std::strcmp(kc, "NX_TOUCH_OPACITY") == 0) {
+            nx::plat::touch_reload_live_settings();
+            if ((std::strcmp(kc, "NX_TOUCH_SHOW") == 0 || std::strcmp(kc, "NX_TOUCH_HIDE") == 0) &&
+                nx::plat::touch_enabled() && !nx::plat::touch_hidden()) {
+                nx::plat::set_touch_active_from_menu();
+            }
+        } else if (std::strcmp(kc, "NX_TOUCH_HAPTICS") == 0 ||
+                   std::strcmp(kc, "NX_GAMEPAD_LAYOUT") == 0 ||
+                   std::strcmp(kc, "NX_STICK_SMOOTH") == 0 ||
+                   std::strcmp(kc, "NX_STICK_DEADZONE") == 0 ||
+                   std::strcmp(kc, "NX_STICK_RECENTER") == 0) {
+            nx::plat::input_reload_live_settings();
+        } else if (std::strcmp(kc, "NX_VIBRATION") == 0) {
+            g_rumble_pct.store(-1, std::memory_order_relaxed);
+        } else if (std::strcmp(kc, "NX_FPS_MODE") == 0 ||
+                   std::strcmp(kc, "NX_COLOR_PROFILE") == 0 ||
+                   std::strcmp(kc, "NX_STRETCH") == 0 ||
+                   std::strcmp(kc, "NX_ACHIEVEMENT_TOAST") == 0) {
+            nx::nvn::present_reload_live_settings();
+        }
+    }
+    if (kc) env->ReleaseStringUTFChars(jkey, kc);
+    if (vc) env->ReleaseStringUTFChars(jval, vc);
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeGetTelemetry(
+        JNIEnv* env, jclass) {
+    if (!env) return nullptr;
+    const auto m = nx::plat::read_system_metrics();
+    char buf[128] = "";
+    if (!m.valid) {
+        return env->NewStringUTF("");
+    }
+    std::string s;
+    if (m.ram_mb > 0) {
+        std::snprintf(buf, sizeof buf, "%u MB", m.ram_mb);
+        s += buf;
+    }
+    if (m.battery_pct >= 0) {
+        std::snprintf(buf, sizeof buf, "%s%d%%", s.empty() ? "" : " | ", m.battery_pct);
+        s += buf;
+    }
+    if (m.temp_c > 0.0f) {
+        std::snprintf(buf, sizeof buf, "%s%.1f C", s.empty() ? "" : " | ", m.temp_c);
+        s += buf;
+    }
+    return env->NewStringUTF(s.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeSaveAndExit(
+        JNIEnv*, jclass) {
+    nx::plat::clear_held_inputs();
+    nx::plat::audio_pause(true);
+    nx::nvn::pipeline_cache_save();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed(
+        JNIEnv*, jclass) {
+    request_immersive();
+}
+
 // All-files access (Android 11+): needed to read Internal storage/<game title>. Asks for it by opening the system page.
 static bool has_all_files_access(android_app* app) {
     if (!app || !app->activity || !app->activity->vm) return true;
@@ -1873,6 +2485,10 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_TOUCH_SHOW");
         unsetenv("NX_TOUCH_SIZE");
         unsetenv("NX_VIBRATION");
+        unsetenv("NX_GYRO");
+        unsetenv("NX_GYRO_SENS");
+        unsetenv("NX_STICK_DEADZONE");
+        unsetenv("NX_STICK_RECENTER");
         unsetenv("NX_ACHIEVEMENTS");
         unsetenv("NX_ACHIEVEMENT_TOAST");
         std::ifstream f(g_root + "/config.txt");
@@ -1888,6 +2504,11 @@ extern "C" void android_main(android_app* app) {
             }
         }
         g_rumble_pct.store(-1, std::memory_order_relaxed);
+        touch_reload_live_settings();
+        input_reload_live_settings();
+        nx::nvn::present_reload_live_settings();
+        g_ctrl_toast_shown.store(false, std::memory_order_relaxed);
+        g_initial_ctrl_checked.store(false, std::memory_order_relaxed);
         // NX_HANDHELD=0 in config.txt (the launcher's TV mode): docked, 1080p. svc_am.cpp tests only whether the variable
         // exists, so "0" must remove it.
         if (const char* h = getenv("NX_HANDHELD"); h && h[0] == '0')

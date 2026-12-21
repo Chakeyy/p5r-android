@@ -761,6 +761,9 @@ std::deque<ToastItem> g_toast_queue;
 std::atomic<bool> g_toast_pending{false};
 std::atomic<bool> g_toast_enabled{true};
 bool g_toast_showing = false;
+std::atomic<uint32_t> g_present_cfg_gen{1};
+uint32_t g_present_cfg_seen = 0;
+bool g_cfg_stretch = false;
 
 void toast_reload_config_impl() {
     bool on = true;
@@ -1399,6 +1402,10 @@ bool make_pipeline(VkFormat format) {
 
 }  // namespace
 
+void present_reload_live_settings() {
+    g_present_cfg_gen.fetch_add(1, std::memory_order_release);
+}
+
 void toast_reload_config() {
     toast_reload_config_impl();
 }
@@ -1486,6 +1493,15 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     if (!g.pipeline || index >= g.framebuffers.size() || !src.view || src.levels != 1 || src.layers != 1 ||
         src.view_type != VK_IMAGE_VIEW_TYPE_2D || !(src.aspect & VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
+    const uint32_t cfg_gen = g_present_cfg_gen.load(std::memory_order_acquire);
+    if (cfg_gen != g_present_cfg_seen) {
+        g_present_cfg_seen = cfg_gen;
+        g.cfg_color = read_color_profile_env();
+        const char* stretch_e = std::getenv("NX_STRETCH");
+        g_cfg_stretch = stretch_e && (stretch_e[0] == '1' || std::strcmp(stretch_e, "true") == 0);
+        hud_reload_config();
+        toast_reload_config_impl();
+    }
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     hud_tick_and_upload(cb);
     toast_tick_and_upload(cb);
@@ -1509,9 +1525,7 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     bool sideways = r == 1 || r == 3;
     float tw = float(sideways ? g.extent.height : g.extent.width), th = float(sideways ? g.extent.width : g.extent.height);
     float bw = 1.0f, bh = 1.0f;
-    const char* stretch_env = std::getenv("NX_STRETCH");
-    bool stretch = stretch_env && (stretch_env[0] == '1' || std::strcmp(stretch_env, "true") == 0);
-    if (stretch) {
+    if (g_cfg_stretch) {
         p.box[0] = 0.0f, p.box[1] = 0.0f, p.box[2] = 1.0f, p.box[3] = 1.0f;
     } else {
         float scale = std::min(tw / cw, th / ch);

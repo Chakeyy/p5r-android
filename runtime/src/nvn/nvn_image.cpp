@@ -703,6 +703,7 @@ void trim_idle_images() {
             return uint64_t(std::max(0, std::atoi(e))) << 20;
 #if defined(__ANDROID__)
         const double ram_gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
+        if (ram_gb <= 4.5) return uint64_t(256) << 20;
         if (ram_gb <= 6.5) return uint64_t(384) << 20;
         if (ram_gb <= 9.0) return uint64_t(512) << 20;
         return uint64_t(768) << 20;

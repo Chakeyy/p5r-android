@@ -4,6 +4,7 @@
 //   cache: -> private/user/cache<index>
 #include <cctype>
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -76,6 +77,9 @@ struct CpkOverlay {
 struct CpkPatch {
     uint64_t orig_size = 0;
     uint64_t virtual_size = 0;  // 0 = in-place overlay (file size unchanged); >0 = virtual tail appended
+    uint64_t data_offset = 0;
+    uint64_t data_size = 0;
+    mutable std::atomic<bool> logged_data_read{false};
     std::vector<CpkOverlay> overlays;
 };
 
@@ -316,7 +320,9 @@ void attach_cpk_crowd_patch(File& file) {
         return true;
     };
 
-    uint64_t toc_off = 0, content_off = 0;
+    uint64_t toc_off = 0, content_off = 0, content_size = 0;
+    size_t content_size_pos = 0;
+    int content_size_type = 0;
     {
         size_t rows_off = 0, strings_off = 0;
         uint16_t ncols = 0, row_len = 0;
@@ -333,14 +339,17 @@ void attach_cpk_crowd_patch(File& file) {
             size_t tsz = cpk_utf_type_size(type);
             if (!tsz) return;
             uint64_t val = 0;
+            size_t vpos = 0;
             bool has_val = false;
             if (storage == 0x30) {
                 if (pos + tsz > hdr_buf.size()) return;
+                vpos = pos;
                 val = cpk_utf_read_uint(hdr_buf.data() + pos, type);
                 pos += tsz;
                 has_val = true;
             } else if (storage == 0x50) {
                 if (rpos + tsz > hdr_buf.size()) return;
+                vpos = rpos;
                 val = cpk_utf_read_uint(hdr_buf.data() + rpos, type);
                 rpos += tsz;
                 has_val = true;
@@ -348,6 +357,11 @@ void attach_cpk_crowd_patch(File& file) {
             if (has_val) {
                 if (cname == "TocOffset") toc_off = val;
                 else if (cname == "ContentOffset") content_off = val;
+                else if (cname == "ContentSize") {
+                    content_size = val;
+                    content_size_pos = vpos;
+                    content_size_type = type;
+                }
             }
         }
     }
@@ -453,36 +467,113 @@ void attach_cpk_crowd_patch(File& file) {
                 file.path.c_str(), bin.size());
             return;
         }
-        const uint32_t count = cpk_be32(bin.data() + 4);
-        if (16ull + uint64_t(count) * 16ull > bin.size()) return;
+        const uint32_t unit_count = cpk_be32(bin.data() + 4);
+        if (unit_count == 0 || unit_count > 100000u) return;
 
-        uint32_t active = 0, kept = 0;
-        for (uint32_t i = 0; i < count; i++) {
-            uint8_t* ent = bin.data() + 16 + size_t(i) * 16;
-            if (cpk_be32(ent + 4) == 0) continue;
-            const bool keep = (pct > 0) && ((uint64_t(active) * uint64_t(pct)) % 100ull < uint64_t(pct));
-            active++;
-            if (keep) {
-                kept++;
-            } else {
-                ent[4] = ent[5] = ent[6] = ent[7] = 0;
+        // RESRCCROWDUNIT.BIN layout (big-endian):
+        //   16-byte file header: magic (0x14052900), unit_count, 0, 0
+        //   unit_count variable-length units:
+        //     16-byte unit header: be16 unit_id, u8 npc_count, u8 param_b, be32 f0, be32 scale, be16 flags, be16 pad
+        //     npc_count child NPC records of 0xB0 (176) bytes each
+        std::vector<uint8_t> rebuilt;
+        rebuilt.reserve(pct == 0 ? (16u + size_t(unit_count) * 16u) : bin.size());
+        rebuilt.insert(rebuilt.end(), bin.data(), bin.data() + 16);
+
+        uint32_t total_npcs = 0, kept_npcs = 0;
+        size_t uoff = 16;
+        std::vector<uint8_t> kept_idx;
+        for (uint32_t i = 0; i < unit_count; i++) {
+            if (uoff + 16u > bin.size()) {
+                log("fs: crowd density: truncated unit %u header in %s (off=%zu size=%zu)",
+                    i, file.path.c_str(), uoff, bin.size());
+                return;
             }
+            const uint8_t* hdr = bin.data() + uoff;
+            const uint8_t n_npc = hdr[2];
+            const size_t children_bytes = size_t(n_npc) * 0xB0u;
+            if (uoff + 16u + children_bytes > bin.size()) {
+                log("fs: crowd density: truncated unit %u children in %s (off=%zu n=%u size=%zu)",
+                    i, file.path.c_str(), uoff, unsigned(n_npc), bin.size());
+                return;
+            }
+
+            uint8_t out_hdr[16];
+            std::memcpy(out_hdr, hdr, 16);
+            if (pct == 0) {
+                out_hdr[2] = 0;
+                out_hdr[3] = 0;
+                out_hdr[4] = out_hdr[5] = out_hdr[6] = out_hdr[7] = 0;
+                out_hdr[8] = 0x3F;
+                out_hdr[9] = 0x80;
+                out_hdr[10] = 0x00;
+                out_hdr[11] = 0x00;
+                rebuilt.insert(rebuilt.end(), out_hdr, out_hdr + 16);
+                total_npcs += n_npc;
+            } else {
+                kept_idx.clear();
+                kept_idx.reserve(n_npc);
+                for (uint8_t k = 0; k < n_npc; k++) {
+                    const bool keep = ((uint64_t(total_npcs) * uint64_t(pct)) % 100ull) < uint64_t(pct);
+                    total_npcs++;
+                    if (keep) kept_idx.push_back(k);
+                }
+                if (kept_idx.empty()) {
+                    out_hdr[2] = 0;
+                    out_hdr[3] = 0;
+                    out_hdr[4] = out_hdr[5] = out_hdr[6] = out_hdr[7] = 0;
+                    out_hdr[8] = 0x3F;
+                    out_hdr[9] = 0x80;
+                    out_hdr[10] = 0x00;
+                    out_hdr[11] = 0x00;
+                    rebuilt.insert(rebuilt.end(), out_hdr, out_hdr + 16);
+                } else {
+                    out_hdr[2] = uint8_t(kept_idx.size());
+                    rebuilt.insert(rebuilt.end(), out_hdr, out_hdr + 16);
+                    for (uint8_t k : kept_idx) {
+                        const uint8_t* rec = bin.data() + uoff + 16u + size_t(k) * 0xB0u;
+                        rebuilt.insert(rebuilt.end(), rec, rec + 0xB0u);
+                    }
+                    kept_npcs += uint32_t(kept_idx.size());
+                }
+            }
+            uoff += 16u + children_bytes;
+        }
+        if (uoff != bin.size()) {
+            log("fs: crowd density: RESRCCROWDUNIT.BIN size mismatch in %s (walked=%zu size=%zu); skipping patch",
+                file.path.c_str(), uoff, bin.size());
+            return;
         }
 
         auto patch = std::make_shared<CpkPatch>();
         patch->orig_size = orig_size;
-        const size_t patched_sz = bin.size();
+        const size_t patched_sz = rebuilt.size();
+        const bool in_place = (patched_sz <= f_size);
+        bool hdr_patched = false;
         bool need_toc_overlay = false;
-        if (!compressed && bin.size() == f_size) {
+        if (in_place) {
+            if (cols[size_t(col_size)].storage != 0x50) {
+                log("fs: crowd density: cannot patch in-place size in %s (non-per-row TOC)", file.path.c_str());
+                return;
+            }
+            if (!cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_size)].row_off,
+                                    cols[size_t(col_size)].type, patched_sz)) {
+                return;
+            }
+            if (col_ext >= 0 && cols[size_t(col_ext)].storage == 0x50) {
+                cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_ext)].row_off,
+                                   cols[size_t(col_ext)].type, patched_sz);
+            }
             if (col_crc >= 0 && f_crc != 0 && cols[size_t(col_crc)].storage == 0x50) {
                 cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_crc)].row_off,
-                                   cols[size_t(col_crc)].type, cpk_crc32(bin.data(), bin.size()));
-                need_toc_overlay = true;
+                                   cols[size_t(col_crc)].type, cpk_crc32(rebuilt.data(), patched_sz));
             }
-            patch->overlays.push_back({f_off, std::move(bin)});
+            patch->data_offset = f_off;
+            patch->data_size = patched_sz;
+            patch->overlays.push_back({f_off, std::move(rebuilt)});
+            need_toc_overlay = true;
         } else {
             if (cols[size_t(col_off)].storage != 0x50 || cols[size_t(col_size)].storage != 0x50) {
-                log("fs: crowd density: cannot relocate compressed entry in %s (non-per-row TOC)", file.path.c_str());
+                log("fs: crowd density: cannot relocate entry in %s (non-per-row TOC)", file.path.c_str());
                 return;
             }
             const uint64_t virt_off = (orig_size + 2047ull) & ~2047ull;
@@ -490,19 +581,29 @@ void attach_cpk_crowd_patch(File& file) {
             if (!cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_off)].row_off,
                                     cols[size_t(col_off)].type, virt_off - base) ||
                 !cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_size)].row_off,
-                                    cols[size_t(col_size)].type, bin.size())) {
+                                    cols[size_t(col_size)].type, patched_sz)) {
                 return;
             }
             if (col_ext >= 0 && cols[size_t(col_ext)].storage == 0x50) {
                 cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_ext)].row_off,
-                                   cols[size_t(col_ext)].type, bin.size());
+                                   cols[size_t(col_ext)].type, patched_sz);
             }
             if (col_crc >= 0 && f_crc != 0 && cols[size_t(col_crc)].storage == 0x50) {
                 cpk_utf_write_uint(toc_buf.data() + rbase + cols[size_t(col_crc)].row_off,
-                                   cols[size_t(col_crc)].type, cpk_crc32(bin.data(), bin.size()));
+                                   cols[size_t(col_crc)].type, cpk_crc32(rebuilt.data(), patched_sz));
             }
-            patch->virtual_size = virt_off + bin.size();
-            patch->overlays.push_back({virt_off, std::move(bin)});
+            patch->virtual_size = virt_off + patched_sz;
+            patch->data_offset = virt_off;
+            patch->data_size = patched_sz;
+            patch->overlays.push_back({virt_off, std::move(rebuilt)});
+            if (content_off > 0 && content_size_pos > 0 && patch->virtual_size > content_off + content_size) {
+                if (cpk_utf_write_uint(hdr_buf.data() + content_size_pos, content_size_type,
+                                       patch->virtual_size - content_off)) {
+                    if (hdr_obf) cpk_xor_utf(hdr_buf);
+                    patch->overlays.push_back({16ull, std::move(hdr_buf)});
+                    hdr_patched = true;
+                }
+            }
             need_toc_overlay = true;
         }
         if (need_toc_overlay) {
@@ -512,8 +613,8 @@ void attach_cpk_crowd_patch(File& file) {
 
         g_cpk_patches[cache_key] = patch;
         file.cpk_patch = patch;
-        log("fs: crowd density %d%% in %s: kept %u/%u active crowd units (%zu B, compressed=%d, toc_patched=%d)",
-            pct, file.path.c_str(), kept, active, patched_sz, int(compressed), int(need_toc_overlay));
+        log("fs: crowd density %d%% in %s: kept %u/%u crowd NPCs across %u units (%zu B, in_place=%d, hdr_patched=%d)",
+            pct, file.path.c_str(), kept_npcs, total_npcs, unit_count, patched_sz, int(in_place), int(hdr_patched));
         return;
     }
 }
@@ -1039,6 +1140,13 @@ uint64_t read_at(const File& file, int64_t off, uint64_t buf, uint64_t size) {
                 const uint64_t hi = std::min(rd_hi, ov_hi);
                 std::memcpy(dst + (lo - rd_lo), ov.data.data() + (lo - ov_lo), size_t(hi - lo));
             }
+        }
+        if (file.cpk_patch->data_size > 0 &&
+            rd_hi > file.cpk_patch->data_offset &&
+            rd_lo < file.cpk_patch->data_offset + file.cpk_patch->data_size &&
+            !file.cpk_patch->logged_data_read.exchange(true, std::memory_order_relaxed)) {
+            log("fs: crowd density: game read patched RESRCCROWDUNIT.BIN (%llu B at %llu in %s)",
+                (unsigned long long)n, (unsigned long long)rd_lo, file.path.c_str());
         }
     }
     uint64_t ms = (plat::monotonic_ns() - t0) / 1'000'000;

@@ -256,6 +256,7 @@ inline void record_page_churn(PageChurn& pc) {
 struct {
     uint64_t hits = 0, hit_bytes = 0, misses = 0, miss_bytes = 0, hash_ns = 0, full = 0, evicted = 0, wrong = 0;
     uint64_t unstable = 0;  // asked for, not stable yet: copied into the ring
+    uint64_t paced = 0;     // deferred past live per-frame promotion cap
 } g_stats_cache;
 
 bool on() {
@@ -651,6 +652,28 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
         g_stats_cache.unstable++;
         return false;  // the ring
     }
+    // Pace live BufferCache promotions during active play (cur_frame >= 600) so area-gate bursts spread
+    // smoothly across frames via the upload ring with zero spikes. NX_BUF_PROMOTE_MB=0 disables; 1..64 overrides.
+    static const uint64_t promote_cap_bytes = []() -> uint64_t {
+        const char* e = std::getenv("NX_BUF_PROMOTE_MB");
+        if (!e || !*e) return 8ull << 20;
+        const int v = std::atoi(e);
+        if (v <= 0) return 0ull;
+        return uint64_t(std::clamp(v, 1, 64)) << 20;
+    }();
+    static uint64_t s_promote_frame = 0, s_promote_bytes = 0;
+    static uint32_t s_promote_count = 0;
+    if (cur_frame != s_promote_frame) {
+        s_promote_frame = cur_frame;
+        s_promote_bytes = 0;
+        s_promote_count = 0;
+    }
+    if (promote_cap_bytes > 0 && cur_frame >= 600 && s_promote_count > 0 &&
+        (s_promote_count >= 20u || s_promote_bytes + padded > promote_cap_bytes)) {
+        seen.submit = g_submits;
+        g_stats_cache.paced++;
+        return false;  // keep seen.count >= kStableSeen so it promotes on the next frame
+    }
     const uint32_t c = size_class(padded);
     Slot slot;
     if (c >= kClasses || !alloc(c, slot)) {
@@ -665,6 +688,8 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     const uint64_t sample_h = use_sample_cand ? sh : ((size > 512) ? fast_sample_hash(p, size) : h);
     const uint64_t cbytes = class_bytes(c);
     g_used += cbytes;
+    s_promote_bytes += padded;
+    s_promote_count++;
     g_blocks[slot.block].live_bytes += cbytes;
     uint8_t* dst = g_blocks[slot.block].ptr + slot.offset;
     frame_guest_read(p, size);
@@ -691,10 +716,10 @@ void cache_log() {
     auto& s = g_stats_cache;
     if (s.hits + s.misses + s.full + s.unstable)
         log("nvn: buffer cache: %llu hits (%.1f MB not copied), %llu copies (%.1f MB), %llu not stable, %llu full, "
-            "%llu evicted; hashing %.1f ms; %zu copies kept in %.1f of %zu MB%s",
+            "%llu evicted (paced=%llu); hashing %.1f ms; %zu copies kept in %.1f of %zu MB%s",
             (unsigned long long)s.hits, double(s.hit_bytes) / 1e6, (unsigned long long)s.misses,
             double(s.miss_bytes) / 1e6, (unsigned long long)s.unstable, (unsigned long long)s.full,
-            (unsigned long long)s.evicted,
+            (unsigned long long)s.evicted, (unsigned long long)s.paced,
             ticks_to_ms(s.hash_ns), g_entries.size(), double(g_used) / 1e6, size_t(g_blocks.size() * kBlock >> 20),
             s.wrong ? "; HITS THAT DIFFER (NX_BUFFER_CACHE_VERIFY)" : "");
     s = {};

@@ -12,6 +12,8 @@
 //   ab               alternates smaps and statm every 160 reads (~40 s), for an A/B inside one run.
 //   off              no guard.
 // Each read is timed; memguard_overlap_ns tells how much of a time window a read covered (the hitch lines).
+#include <android/log.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -101,7 +103,7 @@ void start_memory_guard() {
         return;
     }
     log("memory: guard at %.1f GB (the phone has %.1f GB), source %s", gb, ram, mode.c_str());
-    std::thread([limit, gb, mode] {
+    std::thread([limit, gb, ram, mode] {
         uint64_t ticks = 0, peak = 0, read_ns = 0, read_max = 0;
         bool smaps = mode == "smaps" || mode == "ab";
         for (;;) {
@@ -131,8 +133,31 @@ void start_memory_guard() {
                     (unsigned long long)(kb_field("/proc/meminfo", "SwapFree:") >> 10));
             }
             if (f > limit) {
+                const uint64_t anon_mb = kb_field("/proc/self/status", "RssAnon:") >> 10;
+                const uint64_t file_mb = kb_field("/proc/self/status", "RssFile:") >> 10;
+                const uint64_t swap_mb = kb_field("/proc/self/status", "VmSwap:") >> 10;
+                const uint64_t avail_mb = kb_field("/proc/meminfo", "MemAvailable:") >> 10;
+                const uint64_t swap_free_mb = kb_field("/proc/meminfo", "SwapFree:") >> 10;
+                char msg[768];
+                std::snprintf(msg, sizeof msg,
+                              "MEMGUARD EXIT: %.2f GB resident exceeded %.1f GB limit (phone RAM %.1f GB).\n"
+                              "RssAnon: %llu MB | RssFile: %llu MB | VmSwap: %llu MB\n"
+                              "System MemAvailable: %llu MB | SwapFree: %llu MB\n"
+                              "Tip: On <=4 GB RAM phones, set Replay Thread OFF (NX_REPLAY_THREAD=0), lower "
+                              "Resolution, and turn OFF Shadows, Bloom, FXAA, and Crowds (or set NX_MEM_LIMIT_GB).\n",
+                              double(f) / double(1ull << 30), gb, ram,
+                              (unsigned long long)anon_mb, (unsigned long long)file_mb,
+                              (unsigned long long)swap_mb, (unsigned long long)avail_mb,
+                              (unsigned long long)swap_free_mb);
+                __android_log_print(ANDROID_LOG_ERROR, "P5R-MEM", "%s", msg);
                 log("memory: %.2f GB is over the %.1f GB limit (NX_MEM_LIMIT_GB): stopping",
                     double(f) / double(1ull << 30), gb);
+                const std::string crash_path = data_root() + "/nx_crash.log";
+                int fd = open(crash_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd >= 0) {
+                    (void)write(fd, msg, std::strlen(msg));
+                    close(fd);
+                }
                 _exit(3);
             }
         }

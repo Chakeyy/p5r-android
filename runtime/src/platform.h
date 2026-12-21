@@ -100,6 +100,12 @@ void read_pad(PadState& p);  // player 1
 // Android: an external controller's motors, else the device's own; nothing elsewhere.
 // NX_VIBRATION=<0..100>: the strength in percent, 0 off.
 void rumble(float strength);
+struct MotionState {
+    bool valid = false;  // true when a real hardware gyroscope is active and providing samples
+    float acc_x = 0.0f, acc_y = 0.0f, acc_z = -1.0f;    // Switch axes, in G (flat rest = (0, 0, -1))
+    float gyro_x = 0.0f, gyro_y = 0.0f, gyro_z = 0.0f;  // Switch axes, in revolutions/sec (turns/s)
+};
+void read_motion(MotionState& m);
 // Touch controls to draw over the picture (touch_layout.cpp, platform_android_input.cpp): circles at x, y (0..1
 // across the landscape screen), radius r (a fraction of its height), opacity alpha, and a label drawn in the middle
 // (touch_label(): up to two glyphs of kFont in nvn/nvn_present.cpp; 0 none). 0 where nothing is drawn.

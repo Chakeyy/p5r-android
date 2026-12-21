@@ -40,6 +40,8 @@ namespace nx::nvn {
 
 extern std::atomic<uint64_t> g_linear_uploads;  // nvn_upload.cpp
 int64_t gpu_busy_last_frame_ns();               // nvn_gpu_busy.cpp
+int64_t gpu_busy_last_present_ns();             // nvn_gpu_busy.cpp
+bool is_mali();                                 // nvn_vk.cpp
 
 // A film's cadence as shown: per present, whether a new picture went up (a large pitch-linear upload since the last
 // present). Every 60 presents while pictures come: how many presents showed a new one, and for how many presents in
@@ -667,16 +669,30 @@ void QueuePresentTexture(CPU& c) {
         if (work_from) {
             int64_t dur = int64_t(plat::monotonic_ns() - work_from);
             const int64_t gpu_ns = gpu_busy_last_frame_ns();
+            const int64_t pres_ns = gpu_busy_last_present_ns();
             if (gpu_ns > dur) dur = gpu_ns;
             // Hold a brief 60-frame post-menu/light-to-heavy ramp floor (24 ms > 22 ms light target) so
             // stepping out of Pause Menu or dialogue into Shibuya/Palaces wakes MediaTek DVFS on frame 1.
             static bool s_was_light_gpu = false;
             static uint32_t s_post_menu_boost = 0;
+            static uint32_t s_clock_drop_boost = 0;
+            static const bool present_boost_on = [] {
+                const char* e = std::getenv("NX_ADPF_PRESENT_BOOST");
+                return !(e && e[0] == '0');
+            }();
+            if (present_boost_on && is_mali() && w->interval <= 1 && pres_ns >= 900'000LL &&
+                plat::thermal_headroom() < 0.68f) {
+                s_clock_drop_boost = 30u;
+            }
             if (s_was_light_gpu && gpu_ns >= 18'000'000LL) s_post_menu_boost = 60u;
             s_was_light_gpu = (gpu_ns > 0 && gpu_ns < 13'000'000LL);
             if (s_post_menu_boost > 0) {
                 s_post_menu_boost--;
                 if (dur < 24'000'000LL) dur = 24'000'000LL;
+            }
+            if (s_clock_drop_boost > 0) {
+                s_clock_drop_boost--;
+                if (dur < 32'000'000LL) dur = 32'000'000LL;
             }
             plat::perf_hint_frame(dur);
         }

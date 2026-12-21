@@ -32,6 +32,7 @@ int32_t g_open_compute = -1;
 double g_period_ns = 1.0;
 double g_busy_ns = 0, g_span_ns = 0, g_present_ns = 0;  // present: the parts of submits that replay nothing
 std::atomic<int64_t> g_last_gpu_frame_ns{0};
+std::atomic<int64_t> g_last_gpu_present_ns{0};
 std::atomic<bool> g_hud_gpu_busy{false};
 uint64_t g_parts = 0, g_not_ready = 0;
 
@@ -257,8 +258,10 @@ void gpu_busy_retired(uint32_t slot, uint32_t queued, bool replay) {
         if (replay) {
             s_cur_frame_gpu_ns += int64_t(slot_parts_ms * 1e6);
         } else {
-            const int64_t total_ns = s_cur_frame_gpu_ns + int64_t(slot_parts_ms * 1e6);
+            const int64_t pres_only_ns = int64_t(slot_parts_ms * 1e6);
+            const int64_t total_ns = s_cur_frame_gpu_ns + pres_only_ns;
             s_cur_frame_gpu_ns = 0;
+            g_last_gpu_present_ns.store(pres_only_ns, std::memory_order_relaxed);
             g_last_gpu_frame_ns.store(total_ns, std::memory_order_relaxed);
         }
     }
@@ -353,6 +356,10 @@ void gpu_busy_log(uint64_t frames) {
 
 int64_t gpu_busy_last_frame_ns() {
     return g_last_gpu_frame_ns.load(std::memory_order_relaxed);
+}
+
+int64_t gpu_busy_last_present_ns() {
+    return g_last_gpu_present_ns.load(std::memory_order_relaxed);
 }
 
 }  // namespace nx::nvn

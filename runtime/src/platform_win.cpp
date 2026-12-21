@@ -249,6 +249,7 @@ bool headless() {  // NX_HEADLESS (platform.h)
 }
 
 void rumble(float) {}  // no vibration here
+void read_motion(MotionState& m) { m = {}; }
 
 void read_pad(PadState& p) {
     XINPUT_STATE xs{};

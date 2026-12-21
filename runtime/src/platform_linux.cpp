@@ -358,6 +358,7 @@ static void sample_input() {
 }
 
 void rumble(float) {}  // no vibration here
+void read_motion(MotionState& m) { m = {}; }
 
 void read_pad(PadState& p) {
     {

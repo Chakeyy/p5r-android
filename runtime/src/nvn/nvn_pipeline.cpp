@@ -886,6 +886,20 @@ void pipeline_warm_step() {
     static size_t scan_budget = 0;
     if (!loaded) {
         loaded = true;
+#if defined(__ANDROID__)
+        static const bool skip_low_ram = [] {
+            const char* e = std::getenv("NX_PREWARM");
+            if (e && e[0] == '1') return false;
+            if (e && e[0] == '0') return true;
+            const double ram_gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
+            return ram_gb > 0.0 && ram_gb <= 4.5;
+        }();
+        if (skip_low_ram) {
+            remaining = 0;
+            log("nvn/vk: prewarm: skipped on <=4.5 GB RAM device (on-demand pipeline load active; NX_PREWARM=1 to force)");
+            return;
+        }
+#endif
         warm_load(recs);
         done.assign(recs.size(), false);
         remaining = recs.size();

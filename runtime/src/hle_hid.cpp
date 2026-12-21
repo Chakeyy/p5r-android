@@ -5,6 +5,7 @@
 #include <atomic>
 #include <deque>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -351,61 +352,194 @@ void GetTouchScreenState(CPU& c) {
     st<int32_t>(c.x[0] + 8, 0);
 }
 
+struct SixAxisSnapshot {
+    int64_t delta_ns = 16666666;
+    int64_t sampling = 0;
+    float acc[3] = {0.0f, 0.0f, -1.0f};
+    float ang_vel[3] = {0.0f, 0.0f, 0.0f};
+    float angle[3] = {0.0f, 0.0f, 0.0f};
+    float dir[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+};
+
+std::mutex g_sixaxis_m;
+SixAxisSnapshot g_sixaxis_snap;
+uint64_t g_sixaxis_last_frame = UINT64_MAX;
+uint64_t g_sixaxis_last_ns = 0;
+int64_t g_sixaxis_sampling = 0;
+float g_sixaxis_qx = 0.0f, g_sixaxis_qy = 0.0f, g_sixaxis_qz = 0.0f, g_sixaxis_qw = 1.0f;
+float g_sixaxis_ang_x = 0.0f, g_sixaxis_ang_y = 0.0f, g_sixaxis_ang_z = 0.0f;
+
+void write_sixaxis_dir(float out[9], float qx, float qy, float qz, float qw) {
+    const float xx = qx * qx, yy = qy * qy, zz = qz * qz;
+    const float xy = qx * qy, xz = qx * qz, yz = qy * qz;
+    const float wx = qw * qx, wy = qw * qy, wz = qw * qz;
+    out[0] = 1.0f - 2.0f * (yy + zz);
+    out[1] = 2.0f * (xy + wz);
+    out[2] = 2.0f * (xz - wy);
+    out[3] = 2.0f * (xy - wz);
+    out[4] = 1.0f - 2.0f * (xx + zz);
+    out[5] = 2.0f * (yz + wx);
+    out[6] = 2.0f * (xz + wy);
+    out[7] = 2.0f * (yz - wx);
+    out[8] = 1.0f - 2.0f * (xx + yy);
+}
+
+void ResetSixAxisSensorFusionParameters(CPU& c) {
+    {
+        std::lock_guard lk(g_sixaxis_m);
+        g_sixaxis_qx = 0.0f;
+        g_sixaxis_qy = 0.0f;
+        g_sixaxis_qz = 0.0f;
+        g_sixaxis_qw = 1.0f;
+        g_sixaxis_ang_x = 0.0f;
+        g_sixaxis_ang_y = 0.0f;
+        g_sixaxis_ang_z = 0.0f;
+        g_sixaxis_snap.angle[0] = 0.0f;
+        g_sixaxis_snap.angle[1] = 0.0f;
+        g_sixaxis_snap.angle[2] = 0.0f;
+        write_sixaxis_dir(g_sixaxis_snap.dir, 0.0f, 0.0f, 0.0f, 1.0f);
+    }
+    c.x[0] = 0;
+}
+
 void populate_sixaxis(uint64_t s) {
+    SixAxisSnapshot snap;
+    {
+        std::lock_guard lk(g_sixaxis_m);
+        const uint64_t cur_frame = g_frame.load(std::memory_order_relaxed);
+        const uint64_t now = monotonic_ns();
+        if (cur_frame != g_sixaxis_last_frame || !g_sixaxis_last_ns || (now - g_sixaxis_last_ns) >= 16'000'000ull) {
+            const float dt = (g_sixaxis_last_ns && now > g_sixaxis_last_ns && (now - g_sixaxis_last_ns) < 200'000'000ull)
+                                 ? std::clamp(float(now - g_sixaxis_last_ns) * 1e-9f, 1.0f / 120.0f, 1.0f / 15.0f)
+                                 : (1.0f / 30.0f);
+            const float frame_scale = std::clamp(dt * 30.0f, 0.35f, 1.5f);
+            g_sixaxis_last_frame = cur_frame;
+            g_sixaxis_last_ns = now;
+            g_sixaxis_sampling++;
+
+            int mode = 0;
+            if (const char* e = std::getenv("NX_GYRO")) mode = std::clamp(std::atoi(e), 0, 2);
+
+            MotionState ms{};
+            if (mode == 1 || mode == 2) read_motion(ms);
+
+            float stick_wx = 0.0f, stick_wy = 0.0f, stick_wz = 0.0f;
+            if (mode == 0 || mode == 2 || (mode == 1 && !ms.valid)) {
+                PadState p{};
+                read_pad(p);
+                float sx = std::clamp((float(p.lx) + float(p.rx)) / float(kStickMax), -1.0f, 1.0f);
+                float sy = std::clamp((float(p.ly) + float(p.ry)) / float(kStickMax), -1.0f, 1.0f);
+                const float mag = std::hypot(sx, sy);
+                constexpr float kDeadzone = 0.08f;
+                if (mag > kDeadzone) {
+                    const float m = std::min(1.0f, (mag - kDeadzone) / (1.0f - kDeadzone));
+                    const float curved = m * (0.4f + 0.6f * m);  // precise center, brisk outer rim
+                    const float scale = curved / mag;
+                    sx *= scale;
+                    sy *= scale;
+                } else {
+                    sx = 0.0f;
+                    sy = 0.0f;
+                }
+                constexpr float kStickMaxRevPerSec = 0.06f;  // ~360 px/s normal, ~180 px/s focused
+                stick_wx = +sy * kStickMaxRevPerSec * frame_scale;  // +Y stick -> +angVel.x -> aim UP
+                stick_wy = 0.0f;
+                stick_wz = -sx * kStickMaxRevPerSec * frame_scale;  // +X stick -> -angVel.z -> aim RIGHT
+            }
+
+            float gyro_wx = 0.0f, gyro_wy = 0.0f, gyro_wz = 0.0f;
+            if ((mode == 1 || mode == 2) && ms.valid) {
+                int gsens = 100;
+                if (const char* gs = std::getenv("NX_GYRO_SENS")) gsens = std::clamp(std::atoi(gs), 25, 250);
+                const float gs_scale = float(gsens) / 100.0f;
+                gyro_wx = ms.gyro_x * gs_scale * frame_scale;
+                gyro_wy = ms.gyro_y * gs_scale * frame_scale;
+                gyro_wz = ms.gyro_z * gs_scale * frame_scale;
+                g_sixaxis_snap.acc[0] = ms.acc_x;
+                g_sixaxis_snap.acc[1] = ms.acc_y;
+                g_sixaxis_snap.acc[2] = ms.acc_z;
+            } else {
+                g_sixaxis_snap.acc[0] = 0.0f;
+                g_sixaxis_snap.acc[1] = 0.0f;
+                g_sixaxis_snap.acc[2] = -1.0f;
+            }
+
+            const float wx = stick_wx + gyro_wx;
+            const float wy = stick_wy + gyro_wy;
+            const float wz = stick_wz + gyro_wz;
+
+            constexpr float kTwoPi = 6.283185307f;
+            const float hx = 0.5f * (wx * kTwoPi) * dt;
+            const float hy = 0.5f * (wy * kTwoPi) * dt;
+            const float hz = 0.5f * (wz * kTwoPi) * dt;
+            const float nqx = g_sixaxis_qx + (g_sixaxis_qw * hx + g_sixaxis_qy * hz - g_sixaxis_qz * hy);
+            const float nqy = g_sixaxis_qy + (g_sixaxis_qw * hy + g_sixaxis_qz * hx - g_sixaxis_qx * hz);
+            const float nqz = g_sixaxis_qz + (g_sixaxis_qw * hz + g_sixaxis_qx * hy - g_sixaxis_qy * hx);
+            const float nqw = g_sixaxis_qw + (-g_sixaxis_qx * hx - g_sixaxis_qy * hy - g_sixaxis_qz * hz);
+            const float qlen = std::sqrt(nqx * nqx + nqy * nqy + nqz * nqz + nqw * nqw);
+            if (qlen > 1e-6f) {
+                g_sixaxis_qx = nqx / qlen;
+                g_sixaxis_qy = nqy / qlen;
+                g_sixaxis_qz = nqz / qlen;
+                g_sixaxis_qw = nqw / qlen;
+            } else {
+                g_sixaxis_qx = g_sixaxis_qy = g_sixaxis_qz = 0.0f;
+                g_sixaxis_qw = 1.0f;
+            }
+
+            g_sixaxis_ang_x += wx * dt;
+            g_sixaxis_ang_y += wy * dt;
+            g_sixaxis_ang_z += wz * dt;
+
+            g_sixaxis_snap.delta_ns = int64_t(dt * 1e9f);
+            g_sixaxis_snap.sampling = g_sixaxis_sampling;
+            g_sixaxis_snap.ang_vel[0] = wx;
+            g_sixaxis_snap.ang_vel[1] = wy;
+            g_sixaxis_snap.ang_vel[2] = wz;
+            g_sixaxis_snap.angle[0] = g_sixaxis_ang_x;
+            g_sixaxis_snap.angle[1] = g_sixaxis_ang_y;
+            g_sixaxis_snap.angle[2] = g_sixaxis_ang_z;
+            write_sixaxis_dir(g_sixaxis_snap.dir, g_sixaxis_qx, g_sixaxis_qy, g_sixaxis_qz, g_sixaxis_qw);
+        }
+        snap = g_sixaxis_snap;
+    }
+
     for (uint64_t k = 0; k < 0x5c; k += 4) st<uint32_t>(s + k, 0);
-    st<int64_t>(s, 16666666);           // deltaTime: ~16.6ms
-    st<int64_t>(s + 8, int64_t(g_sampling));
-    // Acceleration: 1G downwards on Y axis (rest state)
-    st<float>(s + 0x10, 0.0f);          // acc.x
-    st<float>(s + 0x14, -1.0f);         // acc.y (-1G)
-    st<float>(s + 0x18, 0.0f);          // acc.z
-
-    // Read current right-stick / gyro inputs to simulate motion aiming (e.g. Darts minigame)
-    PadState p{};
-    read_pad(p);
-    float rx = float(p.rx) / float(kStickMax);
-    float ry = float(p.ry) / float(kStickMax);
-
-    static float angle_x = 0.0f, angle_y = 0.0f;
-    static uint64_t last_time = 0;
-    uint64_t now = monotonic_ns();
-    float dt = (last_time && now > last_time) ? float(now - last_time) * 1e-9f : 0.016f;
-    if (dt > 0.1f) dt = 0.016f;
-    last_time = now;
-
-    float ang_vel_x = rx * 3.14159f;   // rad/s
-    float ang_vel_y = ry * 3.14159f;
-    angle_x = std::clamp(angle_x + ang_vel_x * dt, -1.57f, 1.57f);
-    angle_y = std::clamp(angle_y + ang_vel_y * dt, -1.57f, 1.57f);
-    if (std::abs(rx) < 0.05f) angle_x *= 0.95f;
-    if (std::abs(ry) < 0.05f) angle_y *= 0.95f;
-
-    st<float>(s + 0x1c, ang_vel_x);     // angularVelocity.x
-    st<float>(s + 0x20, ang_vel_y);     // angularVelocity.y
-    st<float>(s + 0x24, 0.0f);          // angularVelocity.z
-
-    st<float>(s + 0x28, angle_x);       // angle.x
-    st<float>(s + 0x2c, angle_y);       // angle.y
-    st<float>(s + 0x30, 0.0f);          // angle.z
-
-    // Rotation direction matrix (3x3 float matrix at 0x34..0x54)
-    st<float>(s + 0x34, 1.0f);          // direction.x = (1, 0, 0)
-    st<float>(s + 0x44, 1.0f);          // direction.y = (0, 1, 0)
-    st<float>(s + 0x54, 1.0f);          // direction.z = (0, 0, 1)
-
-    // Attributes at 0x58: bit 0 = IsConnected, bit 1 = IsInterpolated
+    st<int64_t>(s + 0x00, snap.delta_ns);
+    st<int64_t>(s + 0x08, snap.sampling);
+    st<float>(s + 0x10, snap.acc[0]);
+    st<float>(s + 0x14, snap.acc[1]);
+    st<float>(s + 0x18, snap.acc[2]);
+    st<float>(s + 0x1c, snap.ang_vel[0]);
+    st<float>(s + 0x20, snap.ang_vel[1]);
+    st<float>(s + 0x24, snap.ang_vel[2]);
+    st<float>(s + 0x28, snap.angle[0]);
+    st<float>(s + 0x2c, snap.angle[1]);
+    st<float>(s + 0x30, snap.angle[2]);
+    for (int i = 0; i < 9; i++) st<float>(s + 0x34 + uint64_t(i) * 4ull, snap.dir[i]);
+    // Attributes at 0x58: bit 0 = IsConnected
     st<uint32_t>(s + 0x58, 1);
 }
 
 void GetSixAxisSensorHandles(CPU& c) {
-    uint64_t out = c.x[0];
-    int32_t count = int32_t(c.x[1]);
-    if (out && count > 0) {
-        for (int32_t i = 0; i < count; i++) {
-            st<uint32_t>(out + i * 4, uint32_t(i + 1));
-        }
+    const uint64_t out = c.x[0];
+    const int32_t count = int32_t(c.x[1]);
+    const uint32_t id = c.x[2] ? ld<uint32_t>(c.x[2]) : 0;
+    const uint32_t style = uint32_t(c.x[3]);
+    if (!out || count < 1 || (id != 0 && id != 0x20)) {
+        c.x[0] = 0;
+        return;
     }
-    c.x[0] = 0;  // nn::Result: 0 is ResultSuccess
+    const int32_t max_handles = (style & (1u << 2)) ? 2 : 1;  // JoyDual has 2 sensors; FullKey/Handheld/Single have 1
+    const int32_t n = std::min(count, max_handles);
+    for (int32_t i = 0; i < n; i++) {
+        st<uint32_t>(out + uint64_t(i) * 4ull, uint32_t(i + 1));
+    }
+    static std::once_flag once;
+    std::call_once(once, [id, style, n] {
+        log("hid: GetSixAxisSensorHandles id %#x style %#x -> %d handle(s)", id, style, n);
+    });
+    c.x[0] = uint64_t(n);  // returns int handle count written, NOT nn::Result
 }
 
 void GetSixAxisSensorState(CPU& c) {
@@ -467,7 +601,7 @@ NX_HLE("_ZN2nn3hid21InitializeTouchScreenEv", noop);
 NX_HLE("_ZN2nn3hid19GetTouchScreenStateILm16EEEvPNS0_16TouchScreenStateIXT_EEE", GetTouchScreenState);
 NX_HLE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", GetSixAxisSensorState);
 NX_HLE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", noop);
-NX_HLE("_ZN2nn3hid34ResetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleE", noop);
+NX_HLE("_ZN2nn3hid34ResetSixAxisSensorFusionParametersERKNS0_19SixAxisSensorHandleE", ResetSixAxisSensorFusionParameters);
 NX_HLE("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", noop);
 
 }  // namespace nx

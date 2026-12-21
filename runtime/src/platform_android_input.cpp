@@ -95,6 +95,19 @@ constexpr float kDebugTraceBtnX = 0.500f;
 constexpr float kDebugTraceBtnY = 0.055f;
 constexpr float kDebugTraceBtnR = 0.030f;
 std::atomic<uint64_t> g_debug_trace_flash_until_ns{0};
+std::atomic<uint64_t> g_last_qm_ns{0};
+
+int32_t g_edge_id = -1;
+bool g_edge_active = false;
+float g_edge_x0 = 0.f, g_edge_y0 = 0.f;
+float g_edge_prev_x = 0.f, g_edge_vx = 0.f;
+uint64_t g_edge_prev_ns = 0;
+
+std::atomic<int> g_swap_abxy_live{-1};
+std::atomic<int> g_stick_smooth_live{-1};
+std::atomic<int> g_touch_haptics_live{-1};
+std::atomic<int> g_stick_deadzone_live{-1};
+std::atomic<int> g_stick_recenter_live{-1};
 
 bool debug_trace_button_enabled() {
     static const bool on = [] {
@@ -109,6 +122,17 @@ bool hit_debug_trace_button(float nx, float ny, float aspect) {
     const float dy = ny - kDebugTraceBtnY;
     const float r = kDebugTraceBtnR * 1.45f;
     return dx * dx + dy * dy <= r * r;
+}
+
+void clear_held_inputs_locked() {
+    g_touches.clear();
+    g_latched.clear();
+    g_key_buttons = 0;
+    g_axis_buttons = 0;
+    g_pad_buttons.lx = 0;
+    g_pad_buttons.ly = 0;
+    g_pad_buttons.rx = 0;
+    g_pad_buttons.ry = 0;
 }
 
 void trigger_debug_trace() {
@@ -126,11 +150,13 @@ void trigger_debug_trace() {
 }
 
 bool gamepad_swap_abxy() {
-    static const bool swap = [] {
+    int v = g_swap_abxy_live.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("NX_GAMEPAD_LAYOUT");
-        return e && std::strcmp(e, "1") == 0;
-    }();
-    return swap;
+        v = (e && std::strcmp(e, "1") == 0) ? 1 : 0;
+        g_swap_abxy_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 float stick_sens() {
@@ -156,19 +182,43 @@ float camera_sens() {
 }
 
 bool stick_smooth_enabled() {
-    static const bool on = [] {
+    int v = g_stick_smooth_live.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("NX_STICK_SMOOTH");
-        return !(e && e[0] == '0');
-    }();
-    return on;
+        v = (e && e[0] == '0') ? 0 : 1;
+        g_stick_smooth_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 int touch_haptics_level() {
-    static const int lvl = [] {
+    int v = g_touch_haptics_live.load(std::memory_order_relaxed);
+    if (v < 0) {
         const char* e = std::getenv("NX_TOUCH_HAPTICS");
-        return e ? std::clamp(std::atoi(e), 0, 2) : 0;
-    }();
-    return lvl;
+        v = e ? std::clamp(std::atoi(e), 0, 2) : 0;
+        g_touch_haptics_live.store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+
+float gamepad_deadzone() {
+    int v = g_stick_deadzone_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("NX_STICK_DEADZONE");
+        v = e ? std::clamp(std::atoi(e), 2, 35) : 10;
+        g_stick_deadzone_live.store(v, std::memory_order_relaxed);
+    }
+    return float(v) / 100.0f;
+}
+
+bool stick_recenter_enabled() {
+    int v = g_stick_recenter_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* e = std::getenv("NX_STICK_RECENTER");
+        v = (e && e[0] == '1') ? 1 : 0;
+        g_stick_recenter_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
 }
 
 void fire_touch_haptic(bool subtle) {
@@ -297,25 +347,45 @@ int32_t on_input(android_app*, AInputEvent* e) {
     int32_t type = AInputEvent_getType(e);
     int32_t src = AInputEvent_getSource(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
-        uint64_t b = key_to_button(AKeyEvent_getKeyCode(e));
+        const int32_t code = AKeyEvent_getKeyCode(e);
+        uint64_t b = key_to_button(code);
         if (!b) return 0;
         g_gamepad = true;
-        note_controller(AInputEvent_getDeviceId(e));
-        if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN)
+        const bool real_gamepad =
+            code != AKEYCODE_BACK &&
+            ((src & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD ||
+             (src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK);
+        if (real_gamepad) {
+            note_controller(AInputEvent_getDeviceId(e));
+            maybe_show_controller_toast();
+        }
+        if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN) {
             g_key_buttons |= b;
-        else if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP)
+            if ((b == kMinus || b == kPlus) && (g_key_buttons & (kMinus | kPlus)) == (kMinus | kPlus)) {
+                const uint64_t now = monotonic_ns();
+                const uint64_t prev = g_last_qm_ns.load(std::memory_order_relaxed);
+                if (now >= prev + 400'000'000ull) {
+                    g_last_qm_ns.store(now, std::memory_order_relaxed);
+                    clear_held_inputs_locked();
+                    request_quick_menu();
+                    return 1;
+                }
+            }
+        } else if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP) {
             g_key_buttons &= ~b;
+        }
         return 1;
     }
     if (type != AINPUT_EVENT_TYPE_MOTION) return 0;
     if ((src & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
         g_gamepad = true;
         note_controller(AInputEvent_getDeviceId(e));
+        maybe_show_controller_toast();
+        const float kDeadzone = gamepad_deadzone();
         // Radial 2D deadzone so circular physical sticks still reach 100% magnitude on diagonals.
         auto stick_axes = [&](int32_t ax, int32_t ay, int32_t& out_x, int32_t& out_y) {
             float x = AMotionEvent_getAxisValue(e, ax, 0);
             float y = -AMotionEvent_getAxisValue(e, ay, 0);
-            constexpr float kDeadzone = 0.12f;
             constexpr float kOuter = 0.95f;
             float mag = std::hypot(x, y);
             if (mag <= kDeadzone) {
@@ -355,15 +425,100 @@ int32_t on_input(android_app*, AInputEvent* e) {
         return 1;
     }
     if ((src & AINPUT_SOURCE_TOUCHSCREEN) != AINPUT_SOURCE_TOUCHSCREEN) return 0;
+    const uint64_t now = monotonic_ns();
+    if (ANativeWindow* w = android_window()) {
+        g_w = float(ANativeWindow_getWidth(w));
+        g_h = float(ANativeWindow_getHeight(w));
+    }
     int32_t action = AMotionEvent_getAction(e);
     int32_t kind = action & AMOTION_EVENT_ACTION_MASK;
     size_t index = size_t((action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT);
+    // Eden-style interactive left-edge swipe works even when controls are INVIS or OFF (prevents softlock).
+    if (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN) {
+        if (g_edge_id < 0 && g_w > 0.f && g_h > 0.f) {
+            const float x = AMotionEvent_getX(e, index);
+            const float y = AMotionEvent_getY(e, index);
+            const float edge_slop = std::clamp(g_w * 0.048f, 36.0f, 120.0f);
+            if (x <= edge_slop && y >= 0.05f * g_h && y <= 0.95f * g_h) {
+                g_edge_id = AMotionEvent_getPointerId(e, index);
+                g_edge_active = false;
+                g_edge_x0 = g_edge_prev_x = x;
+                g_edge_y0 = y;
+                g_edge_vx = 0.f;
+                g_edge_prev_ns = now;
+                if (!touch_enabled()) return 1;
+            }
+        }
+    } else if (kind == AMOTION_EVENT_ACTION_MOVE) {
+        if (g_edge_id >= 0) {
+            const size_t count = AMotionEvent_getPointerCount(e);
+            bool found = false;
+            float ex = 0.f, ey = 0.f;
+            for (size_t k = 0; k < count; k++) {
+                if (AMotionEvent_getPointerId(e, k) == g_edge_id) {
+                    ex = AMotionEvent_getX(e, k);
+                    ey = AMotionEvent_getY(e, k);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                const bool was_active = g_edge_active;
+                const float final_x = g_edge_prev_x;
+                const float final_vx = g_edge_vx;
+                g_edge_id = -1;
+                g_edge_active = false;
+                if (was_active) {
+                    request_quick_menu_release(final_x, final_vx);
+                    return 1;
+                }
+            } else {
+                const float dx = ex - g_edge_x0;
+                const float dy = ey - g_edge_y0;
+                if (!g_edge_active) {
+                    if (std::abs(dy) > 36.f && std::abs(dy) > dx * 1.2f) {
+                        g_edge_id = -1;
+                    } else if (dx > 22.f && dx > std::abs(dy) * 1.35f) {
+                        g_edge_active = true;
+                        clear_held_inputs_locked();
+                        g_edge_prev_x = ex;
+                        g_edge_prev_ns = now;
+                        g_edge_vx = 0.f;
+                        request_quick_menu_drag(ex);
+                        return 1;
+                    }
+                    if (!touch_enabled()) return 1;
+                } else {
+                    const double dt = double(now - g_edge_prev_ns) * 1e-9;
+                    if (dt > 1e-4) {
+                        g_edge_vx = 0.65f * g_edge_vx + 0.35f * float((ex - g_edge_prev_x) / dt);
+                    }
+                    g_edge_prev_x = ex;
+                    g_edge_prev_ns = now;
+                    request_quick_menu_drag(ex);
+                    return 1;
+                }
+            }
+        }
+    } else if (kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_POINTER_UP ||
+               kind == AMOTION_EVENT_ACTION_CANCEL) {
+        if (g_edge_id >= 0 &&
+            (kind == AMOTION_EVENT_ACTION_UP || kind == AMOTION_EVENT_ACTION_CANCEL ||
+             AMotionEvent_getPointerId(e, index) == g_edge_id)) {
+            const bool was_active = g_edge_active;
+            const float final_x = (kind == AMOTION_EVENT_ACTION_CANCEL) ? 0.0f : AMotionEvent_getX(e, index);
+            const float final_vx = (kind == AMOTION_EVENT_ACTION_CANCEL) ? -1000.0f : g_edge_vx;
+            g_edge_id = -1;
+            g_edge_active = false;
+            if (was_active) {
+                request_quick_menu_release(final_x, final_vx);
+                return 1;
+            }
+            if (!touch_enabled()) return 1;
+        }
+    }
     if (debug_trace_button_enabled() &&
         (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN)) {
-        if (ANativeWindow* w = android_window()) {
-            g_w = float(ANativeWindow_getWidth(w));
-            g_h = float(ANativeWindow_getHeight(w));
-        }
         if (g_w > 0.f && g_h > 0.f) {
             const float x = AMotionEvent_getX(e, index), y = AMotionEvent_getY(e, index);
             if (hit_debug_trace_button(x / g_w, y / g_h, g_w / g_h)) {
@@ -373,12 +528,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
         }
     }
     if (!touch_enabled()) return 0;  // NX_TOUCH_SHOW=0
-    const uint64_t now = monotonic_ns();
     g_last_touch_ns = now;
-    if (ANativeWindow* w = android_window()) {
-        g_w = float(ANativeWindow_getWidth(w));
-        g_h = float(ANativeWindow_getHeight(w));
-    }
     if (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN) {
         if (kind == AMOTION_EVENT_ACTION_DOWN) g_touches.clear();  // primary touch start guarantees no prior fingers remain
         float x = AMotionEvent_getX(e, index), y = AMotionEvent_getY(e, index);
@@ -388,7 +538,7 @@ int32_t on_input(android_app*, AInputEvent* e) {
         g_gamepad = false;
         size_t drawn = 0;
         touch_buttons(drawn);
-        if (drawn) {  // a drawn layout (touch_layout.cpp): its buttons first, then stick rings, then screen-half drag
+        if (drawn) {  // a drawn layout (touch_layout.cpp): its buttons first, stick rings, then drag
             const float nx = x / g_w, ny = y / g_h, aspect = g_w / g_h;
             uint64_t b = touch_hit(nx, ny, aspect);
             Stick stick = kNoStick;
@@ -448,6 +598,19 @@ int32_t on_input(android_app*, AInputEvent* e) {
                     t.x = AMotionEvent_getX(e, k);
                     t.y = AMotionEvent_getY(e, k);
                     if (t.stick != kNoStick) {
+                        if (t.stick == kLeftStick && stick_recenter_enabled() && g_w > 0.f && g_h > 0.f) {
+                            const float dx = t.x - t.x0;
+                            const float dy = t.y - t.y0;
+                            const float dist = std::hypot(dx, dy);
+                            const float max_d = radius * 1.15f;
+                            if (dist > max_d) {
+                                const float s = max_d / dist;
+                                const float min_x = touch_mirrored() ? (0.52f * g_w) : (0.04f * g_w);
+                                const float max_x = touch_mirrored() ? (0.96f * g_w) : (0.48f * g_w);
+                                t.x0 = std::clamp(t.x - dx * s, min_x, max_x);
+                                t.y0 = std::clamp(t.y - dy * s, 0.12f * g_h, 0.92f * g_h);
+                            }
+                        }
                         advance_touch_smooth(t, now, radius);
                     } else {
                         const uint64_t prev_b = t.button;
@@ -625,6 +788,25 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     }
     append_debug_btn(shade, false);
     return k;
+}
+
+void set_touch_active_from_menu() {
+    std::lock_guard lk(g_in);
+    g_gamepad = false;
+    g_last_touch_ns = monotonic_ns();
+}
+
+void input_reload_live_settings() {
+    g_swap_abxy_live.store(-1, std::memory_order_relaxed);
+    g_stick_smooth_live.store(-1, std::memory_order_relaxed);
+    g_touch_haptics_live.store(-1, std::memory_order_relaxed);
+    g_stick_deadzone_live.store(-1, std::memory_order_relaxed);
+    g_stick_recenter_live.store(-1, std::memory_order_relaxed);
+}
+
+void clear_held_inputs() {
+    std::lock_guard lk(g_in);
+    clear_held_inputs_locked();
 }
 
 }  // namespace nx::plat
