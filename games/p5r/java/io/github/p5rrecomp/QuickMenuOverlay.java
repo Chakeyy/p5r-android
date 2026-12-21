@@ -16,6 +16,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -271,7 +272,7 @@ public final class QuickMenuOverlay {
 
     public static void maybeShowFirstRunPeek(final Activity act, final String dataRoot) {
         if (act == null || act.isFinishing()) return;
-        final SharedPreferences prefs = act.getSharedPreferences("p5r_launcher", Context.MODE_PRIVATE);
+        final SharedPreferences prefs = act.getSharedPreferences("p5r_quickmenu", Context.MODE_PRIVATE);
         if (prefs.getBoolean("qm_edge_peek_shown_v2", false)) return;
         prefs.edit().putBoolean("qm_edge_peek_shown_v2", true).apply();
         new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
@@ -1417,27 +1418,22 @@ public final class QuickMenuOverlay {
         c.requestWindowFeature(Window.FEATURE_NO_TITLE);
         c.setCancelable(true);
 
-        // Cohesive Calling-Card container with offset white backing + crimson stroke
-        FrameLayout wrap = new FrameLayout(activity);
-        wrap.setPadding(0, 0, dp(4), dp(4));
-        View shadowCard = new View(activity);
-        GradientDrawable shBg = new GradientDrawable();
-        shBg.setColor(P5Theme.PAPER_WHITE);
-        shBg.setCornerRadius(dp(6));
-        shadowCard.setBackground(shBg);
-        FrameLayout.LayoutParams shLp = new FrameLayout.LayoutParams(dp(336), ViewGroup.LayoutParams.MATCH_PARENT);
-        shLp.leftMargin = dp(4);
-        shLp.topMargin = dp(4);
-        wrap.addView(shadowCard, shLp);
+        // Full-screen dimmed scrim with centered Calling-Card confirmation panel
+        FrameLayout confirmScrim = new FrameLayout(activity);
+        confirmScrim.setBackgroundColor(Color.argb(145, 6, 6, 10));
+        confirmScrim.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    c.dismiss();
+                } catch (Throwable ignored) {
+                }
+                sConfirmDialog = null;
+            }
+        });
 
-        LinearLayout card = new LinearLayout(activity);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(14), dp(18), dp(16));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(Color.rgb(12, 12, 16));
-        cardBg.setCornerRadius(dp(6));
-        cardBg.setStroke(dp(1.5f), P5Theme.P5_RED);
-        card.setBackground(cardBg);
+        P5ConfirmCard card = new P5ConfirmCard(activity);
+        card.setClickable(true);
 
         P5HeaderRibbon title = new P5HeaderRibbon(activity, t("SALIR AL LANZADOR", "EXIT TO LAUNCHER"));
         card.addView(title, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)));
@@ -1510,13 +1506,22 @@ public final class QuickMenuOverlay {
         styleConfirmButtons(stayBtn, exitBtn, false);
         card.addView(btns);
 
-        wrap.addView(card, new FrameLayout.LayoutParams(dp(336), ViewGroup.LayoutParams.WRAP_CONTENT));
-        c.setContentView(wrap);
+        confirmScrim.addView(card, new FrameLayout.LayoutParams(
+                dp(344), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        c.setContentView(confirmScrim);
         Window w = c.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
             w.setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            w.setWindowAnimations(0);
+            if (Build.VERSION.SDK_INT >= 28) {
+                WindowManager.LayoutParams attr = w.getAttributes();
+                attr.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                w.setAttributes(attr);
+            }
             w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
             applyImmersive(w);
         }
@@ -1628,6 +1633,46 @@ public final class QuickMenuOverlay {
     }
 
     // ---- Custom cohesive P5R Calling-Card / torn-zine print views (zero per-frame allocations) ----
+
+    private static final class P5ConfirmCard extends LinearLayout {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+
+        P5ConfirmCard(Context ctx) {
+            super(ctx);
+            setWillNotDraw(false);
+            setOrientation(VERTICAL);
+            setPadding(P5Theme.dpx(ctx, 18f), P5Theme.dpx(ctx, 14f),
+                    P5Theme.dpx(ctx, 22f), P5Theme.dpx(ctx, 20f));
+        }
+
+        @Override
+        protected void onDraw(Canvas c) {
+            float d = P5Theme.dp(getContext(), 1f);
+            float w = getWidth();
+            float h = getHeight();
+            float sh = 4f * d;
+            float rad = 6f * d;
+            float stroke = 1.5f * d;
+            float half = stroke * 0.5f;
+
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(P5Theme.PAPER_WHITE);
+            rect.set(sh, sh, w, h);
+            c.drawRoundRect(rect, rad, rad, paint);
+
+            paint.setColor(Color.rgb(12, 12, 16));
+            rect.set(0f, 0f, w - sh, h - sh);
+            c.drawRoundRect(rect, rad, rad, paint);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            paint.setColor(P5Theme.P5_RED);
+            rect.set(half, half, w - sh - half, h - sh - half);
+            c.drawRoundRect(rect, rad, rad, paint);
+            super.onDraw(c);
+        }
+    }
 
     private static final class P5DrawerBackdrop extends FrameLayout {
         private final float tearW;

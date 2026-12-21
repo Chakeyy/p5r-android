@@ -2666,14 +2666,26 @@ public class Launcher extends Activity {
 
     // ---- Launch action ----
 
+    private Intent buildGameIntent() {
+        Intent i = new Intent(Launcher.this, GameActivity.class);
+        String uri = gameUri();
+        if (uri != null && !uri.isEmpty()) {
+            i.putExtra(GameActivity.EXTRA_GAME_URI, uri);
+            i.putExtra(GameActivity.EXTRA_GAME_NAME, gameName());
+            i.putExtra(GameActivity.EXTRA_KEYS, keysFile(this, "prod.keys").getPath());
+            File tk = keysFile(this, "title.keys");
+            if (tk.exists()) i.putExtra(GameActivity.EXTRA_TITLE_KEYS, tk.getPath());
+        }
+        return i;
+    }
+
     private void launchGameWithSlash() {
         if (launchingGame) return;
         launchingGame = true;
         P5Feedback.confirm(this);
         save();
         if (rootFrame == null) {
-            sGameLaunchedInProcess = true;
-            startActivity(new Intent(Launcher.this, android.app.NativeActivity.class));
+            startActivity(buildGameIntent());
             return;
         }
         if (launchOverlay != null) rootFrame.removeView(launchOverlay);
@@ -2683,8 +2695,7 @@ public class Launcher extends Activity {
         launchOverlay.play(new Runnable() {
             @Override
             public void run() {
-                sGameLaunchedInProcess = true;
-                startActivity(new Intent(Launcher.this, android.app.NativeActivity.class));
+                startActivity(buildGameIntent());
                 overridePendingTransition(0, 0);
             }
         });
@@ -2700,11 +2711,7 @@ public class Launcher extends Activity {
             if (!gameReadable()) pick(PICK_GAME, "*/*", false);
             else if (!hasKeys()) pick(PICK_KEYS, "*/*", true);
             else if (!prepared()) prepare();
-            else if (openGameForRuntime()) {
-                launchGameWithSlash();
-            } else {
-                tell(t("No se pudo abrir el juego", "The game could not be opened"), gameName());
-            }
+            else launchGameWithSlash();
             return;
         }
         if (!hasData()) {
