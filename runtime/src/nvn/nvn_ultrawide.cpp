@@ -361,6 +361,19 @@ bool uw_stretch_ui() {
     return on;
 }
 
+bool uw_is_transition_widen(const ShaderInfo* vs, const ShaderInfo* fs) {
+    static const bool on = [] {
+        if (!uw_on()) return false;
+        const char* e = std::getenv("NX_UW_FIX_TRANSITION");
+        return !(e && e[0] == '0');
+    }();
+    if (!on || !vs || !fs) return false;
+    // P5R's 3D page-peel transition draws the peeling snapshot (725e26637951156b) and solid black backing sheet
+    // (f4c44f4006f3999c) onto the widened RGBA8 HUD target using a patched wide camera, exposing raw clear-color bars.
+    if (vs->hash != "f351f3a74c82621b") return false;
+    return fs->hash == "725e26637951156b" || fs->hash == "f4c44f4006f3999c";
+}
+
 // ---- gl_Position.x * spec constant (modelled on patch_clip_z, nvn_spirv_clip.cpp) -----------------------------------
 
 namespace {

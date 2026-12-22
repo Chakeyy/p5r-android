@@ -638,6 +638,21 @@ inline uint64_t pack_c48_ep8(const AstcLut& lut, const AstcLut::C48 ep[8]) {
     return g0 | (g1 << 28);
 }
 
+inline uint32_t best_black_w2(int tr, int tg, int tb, int hr, int hg, int hb) {
+    static constexpr int kWt[4] = {0, 21, 43, 64};
+    uint32_t best_w = 0;
+    int best_e = 0x7FFFFFFF;
+    for (uint32_t wi = 0; wi < 4; wi++) {
+        const int cr = (hr * kWt[wi] + 32) >> 6;
+        const int cg = (hg * kWt[wi] + 32) >> 6;
+        const int cb = (hb * kWt[wi] + 32) >> 6;
+        const int dr = cr - tr, dg = cg - tg, db = cb - tb;
+        const int e = dr * dr + dg * dg + db * db;
+        if (e < best_e) best_e = e, best_w = wi;
+    }
+    return best_w;
+}
+
 void bc1_to_astc4x4(const uint8_t* b, bool alpha, uint8_t out[16]) {
     const uint16_t c0 = uint16_t(b[0] | (b[1] << 8));
     const uint16_t c1 = uint16_t(b[2] | (b[3] << 8));
@@ -650,14 +665,9 @@ void bc1_to_astc4x4(const uint8_t* b, bool alpha, uint8_t out[16]) {
         return;
     }
     // 3-color + index 3 (transparent black if alpha, opaque black if !alpha)
-    bool has_idx3 = false;
-    for (int i = 0; i < 16; i++) {
-        if (((cbits >> (2 * i)) & 3u) == 3u) {
-            has_idx3 = true;
-            break;
-        }
-    }
-    if (!has_idx3) {
+    uint32_t used_mask = 0;
+    for (int i = 0; i < 16; i++) used_mask |= 1u << ((cbits >> (2 * i)) & 3u);
+    if ((used_mask & 8u) == 0u) {
         // Exact 3-color opaque using mode 0x051 (wrange=1 trits {0,32,64} = 0, 1/2, 1; 8-bit endpoints).
         const AstcLut& lut = astc_lut();
         const bool swap = (int(r1) + g1 + b1) < (int(r0) + g0 + b0);
@@ -684,42 +694,61 @@ void bc1_to_astc4x4(const uint8_t* b, bool alpha, uint8_t out[16]) {
         write_astc128(w0, w1, out);
         return;
     }
-    if (c0 == c1) {
-        // Exact 2-value block: index 3 = (0,0,0, alpha?0:255), others = (r0,g0,b0,255).
+    const uint8_t rm = uint8_t((int(r0) + int(r1)) >> 1);
+    const uint8_t gm = uint8_t((int(g0) + int(g1)) >> 1);
+    const uint8_t bm = uint8_t((int(b0) + int(b1)) >> 1);
+    const uint32_t non3 = used_mask & 7u;
+    if (c0 == c1 || non3 == 0u || non3 == 1u || non3 == 2u || non3 == 4u) {
+        // Exact 2-value block: index 3 = (0,0,0, alpha?0:255), active foreground = (cr,cg,cb,255).
+        uint8_t cr = 0, cg = 0, cb = 0;
+        if (c0 == c1 || non3 == 1u) cr = r0, cg = g0, cb = b0;
+        else if (non3 == 2u) cr = r1, cg = g1, cb = b1;
+        else if (non3 == 4u) cr = rm, cg = gm, cb = bm;
         uint32_t w32 = 0;
         for (int i = 0; i < 16; i++) {
             uint32_t w = (((cbits >> (2 * i)) & 3u) == 3u) ? 0u : 3u;
             w32 |= w << (2 * i);
         }
-        emit_astc_rgba4(0, 0, 0, alpha ? 0 : 255, r0, g0, b0, 255, w32, out);
+        emit_astc_rgba4(0, 0, 0, alpha ? 0 : 255, cr, cg, cb, 255, w32, out);
         return;
     }
+    uint8_t hr = 0, hg = 0, hb = 0;
+    int best_s = -1;
+    if ((non3 & 1u) && (int(r0) + g0 + b0) >= best_s) hr = r0, hg = g0, hb = b0, best_s = int(r0) + g0 + b0;
+    if ((non3 & 2u) && (int(r1) + g1 + b1) >= best_s) hr = r1, hg = g1, hb = b1, best_s = int(r1) + g1 + b1;
+    if ((non3 & 4u) && (int(rm) + gm + bm) >= best_s) hr = rm, hg = gm, hb = bm, best_s = int(rm) + gm + bm;
     if (!alpha) {
-        // Opaque BC1 with index 3 = (0,0,0,255): interpolate from black to c1.
+        // Opaque BC1 with index 3 = (0,0,0,255): interpolate from black to brightest foreground color.
+        const uint32_t w_for[4] = {
+            best_black_w2(r0, g0, b0, hr, hg, hb),
+            best_black_w2(r1, g1, b1, hr, hg, hb),
+            best_black_w2(rm, gm, bm, hr, hg, hb),
+            0u,
+        };
         uint32_t w32 = 0;
-        for (int i = 0; i < 16; i++) {
-            uint32_t idx = (cbits >> (2 * i)) & 3u;
-            uint32_t w = (idx == 3u) ? 0u : (idx == 1u) ? 3u : (idx == 2u) ? 2u : 1u;
-            w32 |= w << (2 * i);
-        }
-        emit_astc_rgba4(0, 0, 0, 255, r1, g1, b1, 255, w32, out);
+        for (int i = 0; i < 16; i++) w32 |= w_for[(cbits >> (2 * i)) & 3u] << (2 * i);
+        emit_astc_rgba4(0, 0, 0, 255, hr, hg, hb, 255, w32, out);
         return;
     }
-    // BC1a with c0 < c1 and transparent index 3: dual-plane ASTC 4x4 (mode 0x442, CEM=12, CCS=3).
+    // BC1a multi-color + transparent index 3: dual-plane ASTC 4x4 (mode 0x442, CEM=12, CCS=3) anchored at
+    // RGB=(0,0,0)->(hr,hg,hb) and A=0->255 so index 3 ALWAYS decodes to exact (0,0,0,0).
     const AstcLut& lut = astc_lut();
-    AstcLut::C48 qr0 = lut.c48[r0], qr1 = lut.c48[r1];
-    AstcLut::C48 qg0 = lut.c48[g0], qg1 = lut.c48[g1];
-    AstcLut::C48 qb0 = lut.c48[b0], qb1 = lut.c48[b1];
-    AstcLut::C48 qa0 = lut.c48[0], qa1 = lut.c48[255];
-    const bool swap = (int(qr1.val) + qg1.val + qb1.val) < (int(qr0.val) + qg0.val + qb0.val);
-    if (swap) std::swap(qr0, qr1), std::swap(qg0, qg1), std::swap(qb0, qb1);
+    const AstcLut::C48 qr0 = lut.c48[0], qr1 = lut.c48[hr];
+    const AstcLut::C48 qg0 = lut.c48[0], qg1 = lut.c48[hg];
+    const AstcLut::C48 qb0 = lut.c48[0], qb1 = lut.c48[hb];
+    const AstcLut::C48 qa0 = lut.c48[0], qa1 = lut.c48[255];
+    const uint32_t cw_for[4] = {
+        best_black_w2(r0, g0, b0, qr1.val, qg1.val, qb1.val),
+        best_black_w2(r1, g1, b1, qr1.val, qg1.val, qb1.val),
+        best_black_w2(rm, gm, bm, qr1.val, qg1.val, qb1.val),
+        0u,
+    };
     const AstcLut::C48 ep[8] = {qr0, qr1, qg0, qg1, qb0, qb1, qa0, qa1};
     const uint64_t w0 = 0x442ull | (12ull << 13) | (pack_c48_ep8(lut, ep) << 17) | (3ull << 62);
     uint64_t w64 = 0;
     for (int i = 0; i < 16; i++) {
         uint32_t idx = (cbits >> (2 * i)) & 3u;
-        uint32_t cw = (idx == 1u) ? 3u : (idx == 2u) ? 1u : 0u;
-        if (swap) cw ^= 3u;
+        uint32_t cw = cw_for[idx];
         uint32_t aw = (idx == 3u) ? 0u : 3u;
         w64 |= uint64_t(cw | (aw << 2)) << (4 * i);
     }

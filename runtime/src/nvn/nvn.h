@@ -200,6 +200,7 @@ uint64_t pool_host(const MemoryPool& pool, uint64_t offset);
 
 // GPU virtual addresses: every pool gets a range; address -> (pool, offset) for command translation.
 uint64_t gpu_alloc(uint64_t size);
+uint64_t pools_generation();
 MemoryPool* pool_at_gpu(uint64_t gpu, uint64_t* offset);
 void pool_register(MemoryPool* pool);
 void pool_unregister(MemoryPool* pool);

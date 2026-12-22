@@ -46,31 +46,35 @@ public class ControlsEditor extends Activity {
     static final int KIND_OCTAGON = 5;
     static final int KIND_UTILITY = 6;
     static final int KIND_STICK = 7;
+    static final int KIND_CAMERA = 8;
 
     static final String[] NAMES = {
             "A", "B", "X", "Y",
             "R", "ZR", "L", "ZL",
             "MINUS", "PLUS",
             "DPAD", "STICK",
-            "L3", "R3"
+            "L3", "R3",
+            "SHOT"
     };
     static final String[] LABELS = {
             "A", "B", "X", "Y",
             "R", "ZR", "L", "ZL",
             "-", "+",
             "D-PAD", "STICK",
-            "L3", "R3"
+            "L3", "R3",
+            "SHOT"
     };
     static final int[] KINDS = {
             KIND_CIRCLE, KIND_CIRCLE, KIND_CIRCLE, KIND_CIRCLE,
             KIND_BUMPER, KIND_TRIGGER_R, KIND_BUMPER, KIND_TRIGGER_L,
             KIND_UTILITY, KIND_UTILITY,
             KIND_DPAD, KIND_STICK,
-            KIND_OCTAGON, KIND_OCTAGON
+            KIND_OCTAGON, KIND_OCTAGON,
+            KIND_CAMERA
     };
     static final int IDX_A = 0, IDX_B = 1, IDX_X = 2, IDX_Y = 3;
     static final int IDX_R = 4, IDX_ZR = 5, IDX_L = 6, IDX_ZL = 7;
-    static final int IDX_DPAD = 10, IDX_STICK = 11, IDX_L3 = 12, IDX_R3 = 13;
+    static final int IDX_DPAD = 10, IDX_STICK = 11, IDX_L3 = 12, IDX_R3 = 13, IDX_SHOT = 14;
 
     // P5R v2 Default (20:9 / 392dp reference, adapted to active device DPI & aspect ratio; right stick is floating-only)
     static final float[][] PRESET_DEFAULT = {
@@ -78,7 +82,8 @@ public class ControlsEditor extends Activity {
             {0.918f, 0.303f, 0.074f}, {0.918f, 0.155f, 0.074f}, {0.082f, 0.303f, 0.074f}, {0.082f, 0.155f, 0.074f},
             {0.445f, 0.915f, 0.046f}, {0.555f, 0.915f, 0.046f},
             {0.295f, 0.775f, 0.142f}, {0.122f, 0.725f, 0.122f},
-            {0.068f, 0.480f, 0.058f}, {0.932f, 0.480f, 0.058f}
+            {0.068f, 0.480f, 0.058f}, {0.932f, 0.480f, 0.058f},
+            {0.775f, 0.145f, 0.046f}
     };
 
     static final class Snapshot {
@@ -96,7 +101,12 @@ public class ControlsEditor extends Activity {
     int touchSizePct = 100;
     float sizeScale = 1f;
     boolean mirrored = false;
+    boolean shotBtnEnabled = false;
     boolean groupAbxy = true;
+
+    boolean isItemActive(int i) {
+        return i != IDX_SHOT || shotBtnEnabled;
+    }
     int snapMode = 0; // 0 = OFF, 1 = FINE (0.025), 2 = COARSE (0.05)
     int selected = -1;
     boolean topCollapsed = false;
@@ -137,6 +147,7 @@ public class ControlsEditor extends Activity {
         } catch (Exception ignored) {
         }
         mirrored = "1".equals(config.get("NX_TOUCH_MIRROR"));
+        shotBtnEnabled = "1".equals(config.get("NX_SCREENSHOT_BTN"));
         applyDefault(false);
         parseLayout(config.get("NX_TOUCH_LAYOUT"), layoutSizePct / 100f);
         parseHidden(config.get("NX_TOUCH_HIDDEN"));
@@ -646,7 +657,7 @@ public class ControlsEditor extends Activity {
         }
 
         float radiusPx(int i) {
-            return pos[i][2] * (i == IDX_STICK ? 1f : sizeScale) * getHeight();
+            return pos[i][2] * ((i == IDX_STICK || i == IDX_SHOT) ? 1f : sizeScale) * getHeight();
         }
 
         float halfW(int i) {
@@ -667,12 +678,12 @@ public class ControlsEditor extends Activity {
         }
 
         boolean overlaps(int i) {
-            if (hidden[i]) return false;
+            if (!isItemActive(i) || hidden[i]) return false;
             float w = getWidth(), h = getHeight();
             float xi = pos[i][0] * w, yi = pos[i][1] * h;
             float hwi = halfW(i) * 0.94f, hhi = halfH(i) * 0.94f;
             for (int j = 0; j < NAMES.length; j++) {
-                if (j == i || hidden[j]) continue;
+                if (j == i || !isItemActive(j) || hidden[j]) continue;
                 if (groupAbxy && isAbxy(i) && isAbxy(j)) continue;
                 float xj = pos[j][0] * w, yj = pos[j][1] * h;
                 float hwj = halfW(j) * 0.94f, hhj = halfH(j) * 0.94f;
@@ -725,6 +736,7 @@ public class ControlsEditor extends Activity {
 
             // 3. Draw every control with 1:1 WYSIWYG shapes matching overlay.frag
             for (int i = 0; i < NAMES.length; i++) {
+                if (!isItemActive(i)) continue;
                 drawControl(c, i, w, h, d);
             }
         }
@@ -860,6 +872,23 @@ public class ControlsEditor extends Activity {
                 innerStroke.setStrokeWidth(0.85f * d);
                 innerStroke.setColor(rimCol);
                 c.drawCircle(cx, cy, capR * 0.60f, innerStroke);
+            } else if (k == KIND_CAMERA) {
+                float icx = Math.round(cx);
+                float icy = Math.round(cy);
+                c.drawCircle(icx, icy, r, fill);
+                c.drawCircle(icx, icy, r, stroke);
+                // 1:1 WYSIWYG camera silhouette matching overlay.frag kind == 9u
+                textPaint.setStyle(Paint.Style.FILL);
+                textPaint.setColor(labelCol);
+                tmpRect.set(icx - 0.48f * r, icy + 0.04f * r - 0.29f * r,
+                        icx + 0.48f * r, icy + 0.04f * r + 0.29f * r);
+                c.drawRoundRect(tmpRect, 0.09f * r, 0.09f * r, textPaint);
+                tmpRect.set(icx - 0.19f * r, icy - 0.25f * r - 0.09f * r,
+                        icx + 0.19f * r, icy - 0.25f * r + 0.09f * r);
+                c.drawRoundRect(tmpRect, 0.05f * r, 0.05f * r, textPaint);
+                fill.setColor(Color.rgb(14, 14, 18));
+                c.drawCircle(icx, icy + 0.04f * r, 0.18f * r, fill);
+                c.drawCircle(icx, icy + 0.04f * r, 0.095f * r, textPaint);
             } else {
                 c.drawCircle(cx, cy, r, fill);
                 c.drawCircle(cx, cy, r, stroke);
@@ -895,11 +924,13 @@ public class ControlsEditor extends Activity {
             int best = -1;
             float bestScore = 1e9f;
             for (int i = 0; i < NAMES.length; i++) {
+                if (!isItemActive(i)) continue;
                 float cx = pos[i][0] * w, cy = pos[i][1] * h;
                 float hw = halfW(i), hh = halfH(i);
                 float dx = Math.abs(x - cx) / hw;
                 float dy = Math.abs(y - cy) / hh;
-                float score = (KINDS[i] == KIND_CIRCLE || KINDS[i] == KIND_STICK || KINDS[i] == KIND_DPAD || KINDS[i] == KIND_OCTAGON)
+                float score = (KINDS[i] == KIND_CIRCLE || KINDS[i] == KIND_STICK || KINDS[i] == KIND_DPAD
+                        || KINDS[i] == KIND_OCTAGON || KINDS[i] == KIND_CAMERA)
                         ? (float) Math.hypot(dx, dy)
                         : Math.max(dx, dy);
                 if (score < 1.25f && score < bestScore) {

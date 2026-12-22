@@ -216,6 +216,7 @@ void classify_shader_flags(ShaderInfo& info) {
     info.is_known_fullscreen_fs = false;
     info.is_copy_fs = false;
     info.is_passthrough_vs = false;
+    info.is_p5r_refract_fs = false;
     if (info.stage == ShaderStage::Vertex) {
         bool has_buf = false;
         for (const DescriptorBinding& b : info.refl.bindings) {
@@ -230,6 +231,7 @@ void classify_shader_flags(ShaderInfo& info) {
         const std::string_view h = info.hash;
         info.is_p5r_bloom_blur = (h == "bcb82de5fe6caa5d");
         info.is_copy_fs = (h == "a9abaff78b92b1b4");
+        info.is_p5r_refract_fs = (h == "d3e70fa8c4ed8cb6");
         info.is_known_fullscreen_fs =
             info.is_p5r_bloom_blur ||
             h == "2064609ec50d2afe" ||  // Hi-Z R32F depth pyramid (6 passes/frame)

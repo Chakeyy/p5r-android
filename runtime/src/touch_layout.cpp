@@ -376,6 +376,26 @@ void touch_rstick_rest(float& x, float& y, float& r) {
     x = rest.x, y = rest.y, r = rest.r;
 }
 
+bool touch_shot_hidden() {
+    static const bool hid = is_button_hidden("SHOT");
+    return hid;
+}
+
+void touch_shot_rest(float& x, float& y, float& r) {
+    struct Rest {
+        float x, y, r;
+    };
+    static const Rest rest = [] {
+        Rest v{0.775f, 0.145f, 0.046f};
+        const Layout* l = layout();
+        if (!layout_entry("SHOT", v.x, v.y, v.r) && l && l->require_v2_dpad) {
+            adapt_default_for_device(v.x, v.y, v.r);
+        }
+        return v;
+    }();
+    x = rest.x, y = rest.y, r = rest.r;
+}
+
 bool touch_stick_side(float x) {
     float sx, sy, sr;
     touch_stick_rest(sx, sy, sr);

@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -47,6 +48,7 @@
 
 namespace nx::nvn {
 void debug_request_capture();
+void request_screenshot(int delay_frames = 0);
 }  // namespace nx::nvn
 
 // Android input: game controllers and touch (split from platform_android.cpp).
@@ -95,7 +97,9 @@ constexpr float kDebugTraceBtnX = 0.500f;
 constexpr float kDebugTraceBtnY = 0.055f;
 constexpr float kDebugTraceBtnR = 0.030f;
 std::atomic<uint64_t> g_debug_trace_flash_until_ns{0};
+std::atomic<uint64_t> g_shot_flash_until_ns{0};
 std::atomic<uint64_t> g_last_qm_ns{0};
+std::atomic<uint64_t> g_last_shot_ns{0};
 
 int32_t g_edge_id = -1;
 bool g_edge_active = false;
@@ -108,6 +112,25 @@ std::atomic<int> g_stick_smooth_live{-1};
 std::atomic<int> g_touch_haptics_live{-1};
 std::atomic<int> g_stick_deadzone_live{-1};
 std::atomic<int> g_stick_recenter_live{-1};
+std::atomic<int> g_shot_btn_live{-1};
+std::atomic<uint32_t> g_remap_gen{1};
+uint32_t g_remap_seen = 0;
+
+struct GamepadShortcut {
+    int32_t a = 0;
+    int32_t b = 0;
+    bool disabled = false;
+};
+struct MapEntry {
+    int32_t code = 0;
+    uint64_t button = 0;
+};
+bool g_custom_map_active = false;
+std::vector<MapEntry> g_custom_map;
+GamepadShortcut g_qm_shortcut{AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_START, false};
+GamepadShortcut g_shot_shortcut{AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_R1, false};
+std::vector<int32_t> g_held_key_codes;
+std::vector<int32_t> g_held_axis_codes;
 
 bool debug_trace_button_enabled() {
     static const bool on = [] {
@@ -117,6 +140,16 @@ bool debug_trace_button_enabled() {
     return on;
 }
 
+bool screenshot_button_enabled() {
+    int v = g_shot_btn_live.load(std::memory_order_relaxed);
+    if (v < 0) {
+        const char* en = std::getenv("NX_SCREENSHOT_BTN");
+        v = (en && en[0] == '1') ? 1 : 0;
+        g_shot_btn_live.store(v, std::memory_order_relaxed);
+    }
+    return v != 0;
+}
+
 bool hit_debug_trace_button(float nx, float ny, float aspect) {
     const float dx = (nx - kDebugTraceBtnX) * aspect;
     const float dy = ny - kDebugTraceBtnY;
@@ -124,9 +157,120 @@ bool hit_debug_trace_button(float nx, float ny, float aspect) {
     return dx * dx + dy * dy <= r * r;
 }
 
+bool hit_shot_button(float nx, float ny, float aspect) {
+    if (touch_shot_hidden()) return false;
+    float sx = 0.775f, sy = 0.145f, sr = 0.046f;
+    touch_shot_rest(sx, sy, sr);
+    const float dx = (nx - sx) * aspect;
+    const float dy = ny - sy;
+    const float r = sr * 1.45f;
+    return dx * dx + dy * dy <= r * r;
+}
+
+void trigger_screenshot_capture() {
+    const uint64_t now = monotonic_ns();
+    const uint64_t prev = g_last_shot_ns.load(std::memory_order_relaxed);
+    if (now < prev + 600'000'000ull) return;
+    g_last_shot_ns.store(now, std::memory_order_relaxed);
+    g_shot_flash_until_ns.store(now + 350'000'000ull, std::memory_order_relaxed);
+    nx::nvn::request_screenshot(0);
+}
+
+GamepadShortcut parse_shortcut_env(const char* name, int32_t def_a, int32_t def_b) {
+    GamepadShortcut s{def_a, def_b, false};
+    const char* e = std::getenv(name);
+    if (!e || !*e) return s;
+    if (std::strcmp(e, "none") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        s.a = 0;
+        s.b = 0;
+        s.disabled = true;
+        return s;
+    }
+    int a = 0, b = 0;
+    int n = std::sscanf(e, "%d+%d", &a, &b);
+    if (n == 2 && a > 0 && b > 0 && a != b) {
+        s.a = a;
+        s.b = b;
+        s.disabled = false;
+    } else if (n >= 1 && a > 0) {
+        s.a = a;
+        s.b = 0;
+        s.disabled = false;
+    }
+    return s;
+}
+
+uint64_t action_name_to_bit(const std::string& name) {
+    if (name == "A") return kA;
+    if (name == "B") return kB;
+    if (name == "X") return kX;
+    if (name == "Y") return kY;
+    if (name == "L") return kL;
+    if (name == "R") return kR;
+    if (name == "ZL") return kZL;
+    if (name == "ZR") return kZR;
+    if (name == "PLUS") return kPlus;
+    if (name == "MINUS") return kMinus;
+    if (name == "L3") return kStickL;
+    if (name == "R3") return kStickR;
+    if (name == "UP") return kUp;
+    if (name == "DOWN") return kDown;
+    if (name == "LEFT") return kLeft;
+    if (name == "RIGHT") return kRight;
+    return 0;
+}
+
+void ensure_remap_loaded_locked() {
+    const uint32_t gen = g_remap_gen.load(std::memory_order_acquire);
+    if (gen == g_remap_seen) return;
+    g_remap_seen = gen;
+    g_qm_shortcut = parse_shortcut_env("NX_SHORTCUT_QM", AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_START);
+    g_shot_shortcut = parse_shortcut_env("NX_SHORTCUT_SHOT", AKEYCODE_BUTTON_SELECT, AKEYCODE_BUTTON_R1);
+    g_custom_map.clear();
+    g_custom_map_active = false;
+    const char* m = std::getenv("NX_GAMEPAD_MAP");
+    if (!m || !*m) return;
+    const std::string s(m);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t end = s.find(';', pos);
+        if (end == std::string::npos) end = s.size();
+        const std::string tok = s.substr(pos, end - pos);
+        pos = end + 1;
+        size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= tok.size()) continue;
+        const uint64_t bit = action_name_to_bit(tok.substr(0, eq));
+        const int32_t code = int32_t(std::atoi(tok.c_str() + eq + 1));
+        if (bit && code > 0) g_custom_map.push_back({code, bit});
+    }
+    g_custom_map_active = !g_custom_map.empty();
+}
+
+bool is_code_held_locked(int32_t code) {
+    if (code <= 0) return false;
+    for (int32_t c : g_held_key_codes) if (c == code) return true;
+    for (int32_t c : g_held_axis_codes) if (c == code) return true;
+    return false;
+}
+
+bool code_used_by_shortcut_locked(int32_t code, const GamepadShortcut& sc) {
+    if (sc.disabled || code <= 0) return false;
+    return code == sc.a || (sc.b > 0 && code == sc.b);
+}
+
+bool shortcut_triggered_locked(int32_t pressed_code, const GamepadShortcut& sc) {
+    if (sc.disabled || sc.a <= 0 || pressed_code <= 0) return false;
+    if (sc.b <= 0) return pressed_code == sc.a;
+    if (pressed_code == sc.a) return is_code_held_locked(sc.b);
+    if (pressed_code == sc.b) return is_code_held_locked(sc.a);
+    return false;
+}
+
 void clear_held_inputs_locked() {
     g_touches.clear();
     g_latched.clear();
+    g_held_key_codes.clear();
+    g_held_axis_codes.clear();
     g_key_buttons = 0;
     g_axis_buttons = 0;
     g_pad_buttons.lx = 0;
@@ -342,14 +486,46 @@ uint64_t touch_button(float x, float y) {
 
 }  // namespace
 
+uint64_t code_to_button_locked(int32_t code) {
+    ensure_remap_loaded_locked();
+    if (g_custom_map_active) {
+        uint64_t out = 0;
+        for (const auto& entry : g_custom_map) {
+            if (entry.code == code) out |= entry.button;
+        }
+        if (out) return out;
+        // Keep keyboard/system fallbacks working even with a custom gamepad map.
+        switch (code) {
+            case AKEYCODE_BACK: return kMinus;
+            case AKEYCODE_ENTER: case AKEYCODE_NUMPAD_ENTER: case AKEYCODE_SPACE: case AKEYCODE_DPAD_CENTER: return kA;
+            case AKEYCODE_ESCAPE: return kB;
+            default: return 0;
+        }
+    }
+    return key_to_button(code);
+}
+
+void rebuild_key_buttons_locked() {
+    uint64_t mask = 0;
+    for (int32_t c : g_held_key_codes) mask |= code_to_button_locked(c);
+    g_key_buttons = mask;
+}
+
 int32_t on_input(android_app*, AInputEvent* e) {
     std::lock_guard lk(g_in);
+    ensure_remap_loaded_locked();
     int32_t type = AInputEvent_getType(e);
     int32_t src = AInputEvent_getSource(e);
     if (type == AINPUT_EVENT_TYPE_KEY) {
         const int32_t code = AKeyEvent_getKeyCode(e);
-        uint64_t b = key_to_button(code);
-        if (!b) return 0;
+        if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE ||
+            code == AKEYCODE_POWER) {
+            return 0;
+        }
+        const uint64_t b = code_to_button_locked(code);
+        const bool is_sc = code_used_by_shortcut_locked(code, g_qm_shortcut) ||
+                           code_used_by_shortcut_locked(code, g_shot_shortcut);
+        if (!b && !is_sc) return 0;
         g_gamepad = true;
         const bool real_gamepad =
             code != AKEYCODE_BACK &&
@@ -359,9 +535,11 @@ int32_t on_input(android_app*, AInputEvent* e) {
             note_controller(AInputEvent_getDeviceId(e));
             maybe_show_controller_toast();
         }
-        if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_DOWN) {
-            g_key_buttons |= b;
-            if ((b == kMinus || b == kPlus) && (g_key_buttons & (kMinus | kPlus)) == (kMinus | kPlus)) {
+        const int32_t act = AKeyEvent_getAction(e);
+        if (act == AKEY_EVENT_ACTION_DOWN) {
+            const bool newly_down = std::find(g_held_key_codes.begin(), g_held_key_codes.end(), code) == g_held_key_codes.end();
+            if (newly_down && g_held_key_codes.size() < 32) g_held_key_codes.push_back(code);
+            if (newly_down && shortcut_triggered_locked(code, g_qm_shortcut)) {
                 const uint64_t now = monotonic_ns();
                 const uint64_t prev = g_last_qm_ns.load(std::memory_order_relaxed);
                 if (now >= prev + 400'000'000ull) {
@@ -371,8 +549,15 @@ int32_t on_input(android_app*, AInputEvent* e) {
                     return 1;
                 }
             }
-        } else if (AKeyEvent_getAction(e) == AKEY_EVENT_ACTION_UP) {
-            g_key_buttons &= ~b;
+            if (newly_down && shortcut_triggered_locked(code, g_shot_shortcut)) {
+                trigger_screenshot_capture();
+                return 1;
+            }
+            rebuild_key_buttons_locked();
+        } else if (act == AKEY_EVENT_ACTION_UP) {
+            g_held_key_codes.erase(std::remove(g_held_key_codes.begin(), g_held_key_codes.end(), code),
+                                   g_held_key_codes.end());
+            rebuild_key_buttons_locked();
         }
         return 1;
     }
@@ -404,23 +589,50 @@ int32_t on_input(android_app*, AInputEvent* e) {
         if (!rx && !ry) stick_axes(AMOTION_EVENT_AXIS_RX, AMOTION_EVENT_AXIS_RY, rx, ry);
         g_pad_buttons.rx = rx;
         g_pad_buttons.ry = ry;
+
+        const std::vector<int32_t> prev_axes = g_held_axis_codes;
+        auto was_axis = [&](int32_t c) {
+            return std::find(prev_axes.begin(), prev_axes.end(), c) != prev_axes.end();
+        };
+        g_held_axis_codes.clear();
         float hx = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_X, 0);
         float hy = AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_HAT_Y, 0);
-        uint64_t axis_buttons = 0;
-        if (hx < -0.5f) axis_buttons |= kLeft;
-        if (hx > 0.5f) axis_buttons |= kRight;
-        if (hy < -0.5f) axis_buttons |= kUp;
-        if (hy > 0.5f) axis_buttons |= kDown;
-        // Hysteresis prevents analog trigger chatter near the threshold, and keeping axis buttons separate from
-        // g_key_buttons prevents stick MotionEvents from clearing digital KeyEvent L2/R2/D-pad presses (Third Eye flicker).
+        if (hx < -0.5f) g_held_axis_codes.push_back(AKEYCODE_DPAD_LEFT);
+        if (hx > 0.5f) g_held_axis_codes.push_back(AKEYCODE_DPAD_RIGHT);
+        if (hy < -0.5f) g_held_axis_codes.push_back(AKEYCODE_DPAD_UP);
+        if (hy > 0.5f) g_held_axis_codes.push_back(AKEYCODE_DPAD_DOWN);
+        // Hysteresis prevents analog trigger chatter near the threshold, and keeping g_held_axis_codes separate from
+        // g_held_key_codes prevents stick MotionEvents from clearing digital KeyEvent presses (Third Eye flicker).
         constexpr float kTrigPress = 0.35f;
         constexpr float kTrigRelease = 0.20f;
         const float l_trig = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_LTRIGGER, 0),
                                       AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_BRAKE, 0));
         const float r_trig = std::max(AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_RTRIGGER, 0),
                                       AMotionEvent_getAxisValue(e, AMOTION_EVENT_AXIS_GAS, 0));
-        if (l_trig > ((g_axis_buttons & kZL) ? kTrigRelease : kTrigPress)) axis_buttons |= kZL;
-        if (r_trig > ((g_axis_buttons & kZR) ? kTrigRelease : kTrigPress)) axis_buttons |= kZR;
+        if (l_trig > (was_axis(AKEYCODE_BUTTON_L2) ? kTrigRelease : kTrigPress))
+            g_held_axis_codes.push_back(AKEYCODE_BUTTON_L2);
+        if (r_trig > (was_axis(AKEYCODE_BUTTON_R2) ? kTrigRelease : kTrigPress))
+            g_held_axis_codes.push_back(AKEYCODE_BUTTON_R2);
+
+        for (int32_t c : g_held_axis_codes) {
+            if (!was_axis(c)) {
+                if (shortcut_triggered_locked(c, g_qm_shortcut)) {
+                    const uint64_t now = monotonic_ns();
+                    const uint64_t prev = g_last_qm_ns.load(std::memory_order_relaxed);
+                    if (now >= prev + 400'000'000ull) {
+                        g_last_qm_ns.store(now, std::memory_order_relaxed);
+                        clear_held_inputs_locked();
+                        request_quick_menu();
+                        return 1;
+                    }
+                }
+                if (shortcut_triggered_locked(c, g_shot_shortcut)) {
+                    trigger_screenshot_capture();
+                }
+            }
+        }
+        uint64_t axis_buttons = 0;
+        for (int32_t c : g_held_axis_codes) axis_buttons |= code_to_button_locked(c);
         g_axis_buttons = axis_buttons;
         return 1;
     }
@@ -517,12 +729,18 @@ int32_t on_input(android_app*, AInputEvent* e) {
             if (!touch_enabled()) return 1;
         }
     }
-    if (debug_trace_button_enabled() &&
+    if ((debug_trace_button_enabled() || screenshot_button_enabled()) &&
         (kind == AMOTION_EVENT_ACTION_DOWN || kind == AMOTION_EVENT_ACTION_POINTER_DOWN)) {
         if (g_w > 0.f && g_h > 0.f) {
             const float x = AMotionEvent_getX(e, index), y = AMotionEvent_getY(e, index);
-            if (hit_debug_trace_button(x / g_w, y / g_h, g_w / g_h)) {
+            const float nx = x / g_w, ny = y / g_h, asp = g_w / g_h;
+            if (debug_trace_button_enabled() && hit_debug_trace_button(nx, ny, asp)) {
                 trigger_debug_trace();
+                return 1;
+            }
+            if (screenshot_button_enabled() && hit_shot_button(nx, ny, asp)) {
+                fire_touch_haptic(false);
+                trigger_screenshot_capture();
                 return 1;
             }
         }
@@ -695,12 +913,24 @@ size_t touch_overlay(OverlayShape* out, size_t max) {
     std::lock_guard lk(g_in);
     const uint64_t now = monotonic_ns();
     auto append_debug_btn = [&](float shade, bool hide_unless_flashed) {
-        if (!debug_trace_button_enabled() || k >= max) return;
-        const bool flashed = now < g_debug_trace_flash_until_ns.load(std::memory_order_relaxed);
-        if (hide_unless_flashed && !flashed) return;
-        out[k++] = {kDebugTraceBtnX, kDebugTraceBtnY, kDebugTraceBtnR,
-                    flashed ? 0.85f : std::min(1.0f, 0.22f * shade),
-                    touch_shape_payload(touch_label(kGlyphL, kGlyphDigit0), kOverlayCircle, flashed)};
+        if (debug_trace_button_enabled() && k < max) {
+            const bool flashed = now < g_debug_trace_flash_until_ns.load(std::memory_order_relaxed);
+            if (!hide_unless_flashed || flashed) {
+                out[k++] = {kDebugTraceBtnX, kDebugTraceBtnY, kDebugTraceBtnR,
+                            flashed ? 0.85f : std::min(1.0f, 0.22f * shade),
+                            touch_shape_payload(touch_label(kGlyphL, kGlyphDigit0), kOverlayCircle, flashed)};
+            }
+        }
+        if (screenshot_button_enabled() && !touch_shot_hidden() && k < max) {
+            const bool flashed = now < g_shot_flash_until_ns.load(std::memory_order_relaxed);
+            if (!hide_unless_flashed || flashed) {
+                float sx = 0.775f, sy = 0.145f, sr = 0.046f;
+                touch_shot_rest(sx, sy, sr);
+                out[k++] = {sx, sy, sr,
+                            flashed ? 0.90f : std::min(1.0f, 0.22f * shade),
+                            touch_shape_payload(0u, kOverlayCamera, flashed)};
+            }
+        }
     };
     if (!n || g_gamepad || !touch_enabled() || touch_hidden()) {
         // Auto-hide completely while using a controller (or after 8 s idle when touch controls are hidden);
@@ -802,6 +1032,8 @@ void input_reload_live_settings() {
     g_touch_haptics_live.store(-1, std::memory_order_relaxed);
     g_stick_deadzone_live.store(-1, std::memory_order_relaxed);
     g_stick_recenter_live.store(-1, std::memory_order_relaxed);
+    g_shot_btn_live.store(-1, std::memory_order_relaxed);
+    g_remap_gen.fetch_add(1, std::memory_order_release);
 }
 
 void clear_held_inputs() {

@@ -18,24 +18,25 @@ Persona 5 Royal is (C) ATLUS / (C) SEGA. This is an unofficial fan project, not 
 
 ### Graphics and Performance
 - **Wider GPU compatibility**: Hardware-specific fixes improve stability on **ARM Mali**, **Adreno / Turnip**, **Xclipse**, and **PowerVR** GPUs.
-- **Faster graphics on Mali GPUs**: The renderer converts compressed textures to native `ASTC` format. This cuts texture memory use and memory traffic by up to 4x. It also uses fast `FP16` math on 761 audited shaders, batches parallel compute skinning, and skips unused render passes.
-- **Lower CPU overhead**: The Vulkan backend uses push descriptors and faster memory caches. An optional second CPU thread replays graphics commands in parallel with the game.
+- **Faster graphics on Mali GPUs**: The renderer converts compressed textures to native `ASTC` format (cutting texture memory use and bandwidth up to 4x), uses fast `FP16` math on 850 audited shaders, batches parallel compute skinning and refraction passes, merges HUD depth passes, and skips unused render passes.
+- **Lower CPU overhead**: The Vulkan backend uses delta push descriptors, descriptor update templates, and faster memory caches. A background replay thread runs graphics submission in parallel with the game (enabled by default in the `Balanced (6-8 GB)` preset).
 - **Native Crowd Density scaling**: Choose `OFF`, `25%`, `50%`, or `100%` background pedestrians in busy cities like Shibuya directly in the launcher with no external mod required.
 - **One compact shader file**: An internal shader optimizer shrinks compiled shaders by about 30%. The app packs all ~29,500 shader files into one `shaders.pak` file to speed up area loads.
-- **Flexible resolution and scaling**: You can scale 3D graphics from `360p` to `1080p` while the HUD stays sharp at `720p` or `1080p`. Optional adaptive scaling lowers 3D resolution in heavy scenes to keep a steady frame rate. You can also turn on `CAS` sharpening, `FSR`, `FXAA`, and color profiles.
-- **True Hor+ ultrawide support**: The renderer widens the 3D camera view for wide screens. It keeps menus in a `16:9` frame and stretches screen fades to fill the display.
-- **Visual bug fixes**: This fork fixes Pause and Stats menu layering, backstreet flickering, scrambled text glyphs, and `1080p` HUD clipping.
+- **Pre-HUD 3D upscaling & 12 Color Profiles**: Scale 3D graphics from `360p` to `1080p` (or use Adaptive DRS) while keeping 2D menus, text, and portraits razor-sharp at native `720p` or `1080p`. Includes pre-HUD `SGSR v1`, `FSR 1.0`, `CAS`, `FXAA`, and 12 zero-cost color profiles (`OLED`, `P5 POP`, `P4G Golden`, `P3R Reload`, `SHINKAI`, `FILM 35`, `NEON`, `NOIR`, `DUOTONE`, `TRINITRON CRT`, and more).
+- **True Hor+ ultrawide support**: Widens the 3D camera view for 20:9/21:9 screens while keeping menus framed cleanly and stretching transition bars edge to edge.
+- **Visual bug fixes**: Fixes Pause and Stats menu layering, backstreet flickering, scrambled text glyphs, Mementos/Metaverse trail color fringing, and `1080p` HUD clipping.
 
 ### Memory, Heat, Loading, and Audio
-- **Lower memory use**: The app sets a memory limit from your device RAM and clears unused textures automatically. This helps 6 GB and 8 GB phones avoid crashes.
-- **Cooler device operation**: The app compiles background shaders on efficiency CPU cores. Thermal checks run in the background so the phone stays cooler and throttles less.
+- **Lower memory use & 4 GB Low-RAM mode**: Automatically scales VRAM limits from device RAM (including a dedicated 4 GB Low-RAM preset) and clears unused textures to prevent out-of-memory crashes.
+- **Cooler device operation**: Compiles background shaders on efficiency CPU cores and runs thermal checks off the render thread so the phone stays cooler and throttles less.
 - **Faster loading and resilient audio**: A block cache and hardware `SHA` checks speed up game reads. A lock-free AAudio path stops crackles during heavy loads and automatically recovers audio when plugging or unplugging wired, USB-C, or Bluetooth headsets.
 
-### Launcher, Achievements, and Controls
-- **Redesigned Android launcher**: The landscape launcher has five tabs (`PLAY`, `DISPLAY`, `PERFORMANCE`, `CONTROLS`, `FILES`). It supports full gamepad navigation and custom wallpapers.
+### Launcher, Quick Menu, Screenshots, Achievements, and Controls
+- **Redesigned Android launcher & in-game Quick Menu**: Five-tab landscape launcher (`PLAY`, `DISPLAY`, `PERFORMANCE`, `CONTROLS`, `FILES`) with one-tap device presets, clean isolated game process exit, and a swipe-from-left in-game Quick Menu for live tuning of upscalers, color profiles, FPS overlay, and controls.
+- **In-game PNG screenshots (with HUD-less mode)**: Capture screenshots directly to `Pictures/Persona 5 Royal` via the Quick Menu, an editable on-screen camera button, or a custom controller shortcut - with optional FPS counter burn-in and a **Hide HUD** toggle for clean 3D world shots.
+- **Physical controller remapper & Darts gyro**: Full-screen interactive Switch Pro controller remapper for rebinding every button and 1- or 2-button Quick Menu/Screenshot chords, plus Darts SixAxis motion/gyro and dual-stick aiming.
 - **Built-in Achievements & Thieves Den**: Tracks all 53 trophies and 44 Thieves Den awards natively from your game dump and saves, with in-game slanted unlock popups, 48 kHz unlock chimes, a spoiler shield, search/sorting, and full controller navigation.
-- **Improved touch controls**: The touch overlay supports multi-touch, a floating right camera stick, smooth stick filtering, and optional vibration. A visual editor lets you move, resize, and snap buttons.
-- **Built-in tools**: You can back up or restore saves, pack loose shaders into `shaders.pak`, and clear the shader cache. You can also show a performance overlay and export crash logs in one tap.
+- **Improved touch controls & built-in tools**: Multi-touch overlay with floating camera stick, deadzone/recenter options, optional haptics, visual layout editor, save backup/restore, `shaders.pak` packer, performance overlay, and one-tap crash log export.
 
 ---
 
@@ -78,9 +79,9 @@ Keep your `.nsp`/`.xci` file where it is - the game reads directly from it on ev
 
 ## Tested Baseline
 
-| Hardware Class | Typical Performance (`v1.0.0`) |
+| Hardware Class | Typical Performance (`v1.2.0`) |
 |---|---|
-| MediaTek Helio G99 / ARM Mali-G57 MC2 (Vulkan 1.3, 8 GB RAM) | Locked 30 FPS in menus, Leblanc, Yongen-Jaya, Shujin, Station Square, and battles; 26-30 FPS at native `720p` in heaviest Shibuya crowd corridors (locked 30 FPS with `25%`/`50%` Crowd Density, `540p`, or Adaptive DRS) |
+| MediaTek Helio G99 / ARM Mali-G57 MC2 (Vulkan 1.3, 8 GB RAM) | Locked 30 FPS across Leblanc, Yongen-Jaya, Shujin Hallway, Station Square, and battles with Dynamic Shadows ON + Adaptive DRS + Background Replay (`Balanced` preset); locked 30 FPS in heavy Shibuya crowd corridors with `25%`/`50%` Crowd Density or DRS |
 
 Faster Mali, Adreno (especially with Turnip), and Xclipse devices have more headroom for native `720p`/`1080p`, shadows, and `60 FPS`.
 

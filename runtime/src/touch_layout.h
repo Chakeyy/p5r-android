@@ -26,6 +26,7 @@ enum OverlayKind : uint32_t {
     kOverlayUtilityPill = 6,
     kOverlayStickWell = 7,
     kOverlayStickCap = 8,
+    kOverlayCamera = 9,
 };
 constexpr uint32_t touch_shape_payload(uint32_t label, OverlayKind kind, bool pressed = false) {
     return (label & 0x3FFu) | (uint32_t(kind) << 10) | (pressed ? (1u << 14) : 0u);
@@ -58,6 +59,8 @@ constexpr float kStickRing = 0.125f;  // the stick ring's radius at rest, a frac
 // the touches of that half of the screen that miss the buttons.
 void touch_stick_rest(float& x, float& y, float& r);
 void touch_rstick_rest(float& x, float& y, float& r);
+bool touch_shot_hidden();
+void touch_shot_rest(float& x, float& y, float& r);
 bool touch_stick_side(float x);  // x (0..1 across the screen) is on the stick's half
 // What the left stick pushed nearly all the way also holds (Wonder: Y, dash), or 0.
 uint64_t touch_stick_full_button();

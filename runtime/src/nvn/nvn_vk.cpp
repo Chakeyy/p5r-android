@@ -67,6 +67,9 @@ bool g_load_store_op_none = false;
 bool g_push_descriptor_enabled = false;
 uint32_t g_max_push_descriptors = 0;
 PFN_vkCmdPushDescriptorSetKHR g_cmd_push_descriptor_set = nullptr;
+bool g_push_template_enabled = false;
+PFN_vkCreateDescriptorUpdateTemplate g_create_desc_update_template = nullptr;
+PFN_vkCmdPushDescriptorSetWithTemplateKHR g_cmd_push_descriptor_set_with_template = nullptr;
 bool g_integrated = false;
 bool g_require_sg32 = false;  // compute pipelines are made with a required subgroup size of 32 (Maxwell's warp)  // the chosen GPU is an integrated one (unified memory, the GPU is the long side)
 bool g_mali_pre_csf = false;
@@ -476,6 +479,9 @@ bool init() {
         if (pdp.maxPushDescriptors >= min_push) {
             dexts.push_back("VK_KHR_push_descriptor");
             g_max_push_descriptors = pdp.maxPushDescriptors;
+            if (has_extension(dext, "VK_KHR_descriptor_update_template")) {
+                dexts.push_back("VK_KHR_descriptor_update_template");
+            }
         }
     }
 
@@ -587,6 +593,21 @@ bool init() {
         g_push_descriptor_enabled = (g_cmd_push_descriptor_set != nullptr);
         log("nvn/vk: VK_KHR_push_descriptor %s (maxPushDescriptors=%u, NX_PUSH_DESCRIPTORS=0 to disable)",
             g_push_descriptor_enabled ? "enabled" : "unavailable", g_max_push_descriptors);
+        const char* pt_env = std::getenv("NX_PUSH_TEMPLATE");
+        const bool want_tmpl = pt_env && pt_env[0] ? (pt_env[0] != '0') : !is_panvk();
+        if (g_push_descriptor_enabled && want_tmpl) {
+            PFN_vkVoidFunction fn_create = gdpa(g_device, "vkCreateDescriptorUpdateTemplate");
+            if (!fn_create) fn_create = gdpa(g_device, "vkCreateDescriptorUpdateTemplateKHR");
+            PFN_vkVoidFunction fn_push = gdpa(g_device, "vkCmdPushDescriptorSetWithTemplateKHR");
+            if (!fn_push) fn_push = gdpa(g_device, "vkCmdPushDescriptorSetWithTemplate");
+            g_create_desc_update_template = reinterpret_cast<PFN_vkCreateDescriptorUpdateTemplate>(fn_create);
+            g_cmd_push_descriptor_set_with_template =
+                reinterpret_cast<PFN_vkCmdPushDescriptorSetWithTemplateKHR>(fn_push);
+            g_push_template_enabled =
+                (g_create_desc_update_template != nullptr && g_cmd_push_descriptor_set_with_template != nullptr);
+            if (g_push_template_enabled)
+                log("nvn/vk: VK_KHR_descriptor_update_template push fast path enabled (NX_PUSH_TEMPLATE=0 to disable)");
+        }
     }
     pipeline_cache();
     if (display_timing) {
@@ -801,6 +822,11 @@ bool vk_load_store_op_none() { return g_load_store_op_none; }
 bool vk_push_descriptor_enabled() { return g_push_descriptor_enabled; }
 uint32_t vk_max_push_descriptors() { return g_max_push_descriptors; }
 PFN_vkCmdPushDescriptorSetKHR vk_cmd_push_descriptor_set() { return g_cmd_push_descriptor_set; }
+bool vk_push_template_enabled() { return g_push_template_enabled; }
+PFN_vkCreateDescriptorUpdateTemplate vk_create_descriptor_update_template() { return g_create_desc_update_template; }
+PFN_vkCmdPushDescriptorSetWithTemplateKHR vk_cmd_push_descriptor_set_with_template() {
+    return g_cmd_push_descriptor_set_with_template;
+}
 const VkPhysicalDeviceFeatures& vk_features() { return g_features; }
 const DynamicStateCaps& vk_dynamic_caps() { return g_dyn_caps; }
 bool is_xclipse() {
@@ -1185,6 +1211,7 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
         }
     }
     bool drawn = src && present_pass_record(g_cb, *src, crop, index);  // nvn_present.cpp: leaves dst PRESENT_SRC
+    const bool shot = src && present_screenshot_record(g_cb, *src, crop);
     if (src && !drawn) transition(g_cb, *src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     if (!drawn) transition(g_cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (src && !drawn) {
@@ -1214,11 +1241,12 @@ void gpu_present(uint64_t texture, const int32_t* crop, uint64_t origin_ns) {
     // Reset cross-submit compute regions at the end of the frame; written_take()
     // inside frame_submit() will collect any remaining untaken regions first.
     // Submit the frame's render work with signal = image_ready.
-    if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped frame is
-        frame_submit(acquired, rendered, {}, dump);
+    if (async_gpu())  // the blit's fence is not waited for (vkQueuePresentKHR waits on `rendered`); a dumped/screenshot frame is
+        frame_submit(acquired, rendered, {}, dump || shot);
     else
         end_and_wait(acquired, rendered);
     replay::written_reset();
+    if (shot) present_screenshot_finish();
     if (dump) frame_dump_write(*src, presents);
     if (due) debug_dump_textures(presents);
     debug_hud_dump(presents);  // dump_hud (nvn_debug.cpp): only when a frame was armed

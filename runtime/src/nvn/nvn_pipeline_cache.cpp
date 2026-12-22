@@ -289,6 +289,7 @@ void warm_record(const PipelineKey& k) {
     WarmRec r;
     std::memset(&r, 0, sizeof r);
     if (!k.vs || k.vs->hash.size() >= sizeof r.vs || (k.fs && k.fs->hash.size() >= sizeof r.fs)) return;
+    if (k.fs && k.fs->hash.rfind("nx_", 0) == 0) return;
     std::memcpy(r.vs, k.vs->hash.c_str(), k.vs->hash.size());
     if (k.fs) std::memcpy(r.fs, k.fs->hash.c_str(), k.fs->hash.size());
     r.key = k;

@@ -472,6 +472,46 @@ const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages
         p_vkCreatePipelineLayout(vk_device(), &ci, nullptr, &cached_pl);
     }
     pl.layout = cached_pl;
+    std::memset(pl.push_tmpl_slot, 0xFF, sizeof pl.push_tmpl_slot);
+    if (pl.push_set0 && vk_push_template_enabled() && pl.layout != VK_NULL_HANDLE &&
+        !sets[0].empty() && sets[0].size() <= 32) {
+        VkDescriptorUpdateTemplateEntry entries[32]{};
+        uint32_t slot = 0;
+        bool ok = true;
+        for (const auto& [n, b] : sets[0]) {
+            if (n >= 64u || b.descriptorCount != 1 ||
+                (b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+                 b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) {
+                ok = false;
+                break;
+            }
+            entries[slot].dstBinding = n;
+            entries[slot].dstArrayElement = 0;
+            entries[slot].descriptorCount = 1;
+            entries[slot].descriptorType = b.descriptorType;
+            entries[slot].offset = size_t(slot) * sizeof(VkDescriptorBufferInfo);
+            entries[slot].stride = sizeof(VkDescriptorBufferInfo);
+            pl.push_tmpl_slot[n] = uint8_t(slot);
+            slot++;
+        }
+        if (ok && slot > 0) {
+            const bool is_cs = (stages.size() == 1 && stages[0]->stage == ShaderStage::Compute);
+            VkDescriptorUpdateTemplateCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO};
+            tci.descriptorUpdateEntryCount = slot;
+            tci.pDescriptorUpdateEntries = entries;
+            tci.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR;
+            tci.descriptorSetLayout = pl.sets[0];
+            tci.pipelineBindPoint = is_cs ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
+            tci.pipelineLayout = pl.layout;
+            tci.set = 0;
+            VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+            if (vk_create_descriptor_update_template()(vk_device(), &tci, nullptr, &tmpl) == VK_SUCCESS &&
+                tmpl != VK_NULL_HANDLE) {
+                pl.push_template = tmpl;
+                pl.push_tmpl_count = slot;
+            }
+        }
+    }
     auto up = std::make_unique<ProgramLayout>(std::move(pl));
     const ProgramLayout* raw = up.get();
     cache.emplace(sk, std::move(up));

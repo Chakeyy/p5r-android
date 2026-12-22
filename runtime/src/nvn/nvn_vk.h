@@ -100,6 +100,9 @@ bool vk_load_store_op_none();  // VK_KHR/EXT_load_store_op_none enabled for read
 bool vk_push_descriptor_enabled();  // VK_KHR_push_descriptor enabled via NX_PUSH_DESCRIPTORS=1
 uint32_t vk_max_push_descriptors();
 PFN_vkCmdPushDescriptorSetKHR vk_cmd_push_descriptor_set();
+bool vk_push_template_enabled();  // VK_KHR_descriptor_update_template push fast path (NX_PUSH_TEMPLATE=0 to disable)
+PFN_vkCreateDescriptorUpdateTemplate vk_create_descriptor_update_template();
+PFN_vkCmdPushDescriptorSetWithTemplateKHR vk_cmd_push_descriptor_set_with_template();
 // The core features the device was created with (all the GPU has): depthClamp, depthBiasClamp, depthBounds, ...
 const VkPhysicalDeviceFeatures& vk_features();
 struct DynamicStateCaps {
@@ -555,6 +558,7 @@ void gpu_profile_log(uint64_t frames);
 namespace replay {
 void dedup_reset();  // nvn_dedup.cpp
 void cache_evict_range(const uint8_t* p, uint64_t size);  // nvn_buffer_cache.cpp
+void written_invalidate_pool(const uint8_t* p, uint64_t size);  // nvn_written.cpp
 void written_reset();            // nvn_written.cpp
 bool written_separate();         // nvn_written.cpp (nvn_draw_state.h)
 uint64_t written_bind_count();   // nvn_written.cpp: written_bind calls so far (a dispatch bound storage it writes)
@@ -565,5 +569,13 @@ void push_achievement_toast(const char* badge, const char* title, const char* su
                             bool is_thieves_den = false, int emblem_kind = 4, const char* icon_path = nullptr);
 void toast_reload_config();
 void present_reload_live_settings();
+void request_screenshot(int delay_frames = 0);
+bool present_screenshot_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop);
+void present_screenshot_finish();
+void draw_refresh_config();
+bool prehud_upscale_recent();
+void shot_no_hud_arm(bool on);
+bool shot_no_hud_take(GpuImage& out);
+void shot_no_hud_release();
 
 }  // namespace nx::nvn

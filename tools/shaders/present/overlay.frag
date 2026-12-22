@@ -176,6 +176,27 @@ void main() {
         mix_rgb(c_white, rim_m * min(0.94, a * 2.2));
         color = vec4(add, mul);
         return;
+    } else if (kind == 9u) {
+        // Minimalist P5R Camera Screenshot button (circular badge + camera body/viewfinder/lens SDF)
+        float sc = pressed ? 0.93 : 1.0;
+        d = length(v) - sz * sc;
+        if (d > bw + aa) discard;
+        float fill_m = 1.0 - smoothstep(-aa, aa, d);
+        float rim_m = 1.0 - smoothstep(bw - aa, bw + aa, abs(d));
+        mix_rgb(c_bg, fill_m * min(0.58, a * 1.50));
+        mix_rgb(pressed ? c_red : c_white, fill_m * min(0.50, a * (pressed ? 0.80 : 0.22)));
+        mix_rgb(pressed ? c_white : c_rule, rim_m * min(0.95, a * 2.80));
+        float s2 = sz * sc;
+        float body = sdRoundedBox(v - vec2(0.0, 0.04 * s2), vec2(0.48, 0.29) * s2, 0.09 * s2);
+        float top_bump = sdRoundedBox(v - vec2(0.0, -0.25 * s2), vec2(0.19, 0.09) * s2, 0.05 * s2);
+        float cam = min(body, top_bump);
+        float lens_hole = length(v - vec2(0.0, 0.04 * s2)) - 0.18 * s2;
+        float lens_dot = length(v - vec2(0.0, 0.04 * s2)) - 0.095 * s2;
+        float icon = min(max(cam, -lens_hole), lens_dot);
+        float im = (1.0 - smoothstep(-aa, aa, icon)) * fill_m;
+        mix_rgb(c_white, im * min(1.0, a * 3.5));
+        color = vec4(add, mul);
+        return;
     } else {
         // Standard anti-aliased circle (A/B/X/Y, L0 debug trace button)
         float sc = pressed ? 0.94 : 1.0;

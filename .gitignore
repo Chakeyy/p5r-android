@@ -12,6 +12,11 @@ __pycache__/
 *.rar
 *.keys
 
+# Signing keystores must never be committed.
+*.keystore
+*.jks
+*.p12
+
 # Local tooling state and run logs.
 nx.log
 *.log

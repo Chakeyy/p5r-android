@@ -181,8 +181,18 @@ fi
 "$bt/zipalign" -f -p 4 "$out/base.apk" "$out/aligned.apk"
 
 repo_keystore="$root/android/keystore/release.keystore"
-if [ -f "$repo_keystore" ]; then
+sign_args=()
+if [ -n "${NX_KEYSTORE_PATH:-}" ] && [ -f "${NX_KEYSTORE_PATH}" ]; then
+    keystore="$NX_KEYSTORE_PATH"
+    export NX_KEYSTORE_PASS="${NX_KEYSTORE_PASS:-android}"
+    export NX_KEY_PASS="${NX_KEY_PASS:-$NX_KEYSTORE_PASS}"
+    sign_args=(--ks "$keystore" --ks-pass env:NX_KEYSTORE_PASS --key-pass env:NX_KEY_PASS)
+    if [ -n "${NX_KEY_ALIAS:-}" ]; then
+        sign_args+=(--ks-key-alias "$NX_KEY_ALIAS")
+    fi
+elif [ -f "$repo_keystore" ]; then
     keystore="$repo_keystore"
+    sign_args=(--ks "$keystore" --ks-pass pass:android --key-pass pass:android)
 else
     keystore="$HOME/.android/debug.keystore"
     if [ ! -f "$keystore" ]; then
@@ -190,11 +200,11 @@ else
         keytool -genkeypair -v -keystore "$keystore" -storepass android -alias androiddebugkey -keypass android \
             -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
     fi
+    sign_args=(--ks "$keystore" --ks-pass pass:android --key-pass pass:android)
 fi
 
-"$bt/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
-    --out "$out/${game}.apk" "$out/aligned.apk"
-"$bt/apksigner" verify "$out/${game}.apk"
+"$bt/apksigner" sign "${sign_args[@]}" --out "$out/${game}.apk" "$out/aligned.apk"
+"$bt/apksigner" verify --print-certs "$out/${game}.apk"
 
 echo "APK: $out/${game}.apk ($(du -h "$out/${game}.apk" | cut -f1))"
 

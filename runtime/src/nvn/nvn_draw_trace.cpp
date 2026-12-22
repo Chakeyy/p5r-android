@@ -304,9 +304,9 @@ void frame_sig_flush(uint64_t presents) {
 
 namespace nx::nvn::replay {
 
-namespace {
-
 std::atomic<uint32_t> g_hotkey_trace_pending{0};
+
+namespace {
 
 bool trace_files_enabled() {
     static const bool on = [] {
@@ -480,6 +480,20 @@ void draw_trace_line(const Targets& t, bool indexed, const Cmd& c, const ShaderI
 
 bool draw_trace_active() {
     return hotkey_trace_active() || draws_trace_due(replay_frame_id());
+}
+
+bool draw_hooks_poll_frame(uint64_t cur_rf) {
+    static const bool s_static_hooks =
+        (std::getenv("NX_TRACE_SKIN") != nullptr) ||
+        (std::getenv("NX_SNAP_FOLLOW") != nullptr) ||
+        (std::getenv("NX_SNAP_DRAWS") != nullptr) ||
+        (std::getenv("NX_TRACE_CUBE_DRAWS") != nullptr) ||
+        (std::getenv("NX_FRAME_SIG") != nullptr) ||
+        (std::getenv("NX_TRACE_DRAWS") != nullptr);
+    const bool hk = hotkey_trace_active();
+    const bool dt = draws_trace_due(cur_rf);
+    const bool hd = hud_dump_due(cur_rf);
+    return s_static_hooks || hk || dt || hd;
 }
 
 void trace_draw(const Targets& t, uint32_t mode, bool indexed, const Cmd& c, const ShaderInfo* vs,

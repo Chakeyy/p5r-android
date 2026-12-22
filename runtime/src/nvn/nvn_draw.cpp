@@ -19,6 +19,8 @@
 
 namespace nx::nvn {
 
+uint64_t frame_recording_serial();  // nvn_frames.cpp
+
 using namespace nx::vk;
 
 // The replay state shared with nvn_draw_trace.cpp (nvn_draw_state.h).
@@ -34,19 +36,30 @@ bool g_is_3d_scene_draw = false;
 const uint8_t* guest_bytes(uint64_t gpu) {
     if (!gpu) return nullptr;
     struct DirectPoolSpan {
+        uint64_t gen = 0;
         uint64_t start = 0, size = 0;
         uint64_t host_base = 0;
-        const MemoryPool* pool = nullptr;
     };
-    static thread_local DirectPoolSpan s_mru{};
-    if (s_mru.size && gpu - s_mru.start < s_mru.size && s_mru.pool && s_mru.pool->gpu == s_mru.start) {
-        return reinterpret_cast<const uint8_t*>(s_mru.host_base + (gpu - s_mru.start));
+    static constexpr size_t kMruPools = 8;
+    static thread_local DirectPoolSpan s_mru[kMruPools]{};
+    const uint64_t gen = pools_generation();
+    if (__builtin_expect(s_mru[0].gen == gen && gpu - s_mru[0].start < s_mru[0].size, 1)) {
+        return reinterpret_cast<const uint8_t*>(s_mru[0].host_base + (gpu - s_mru[0].start));
+    }
+    for (size_t i = 1; i < kMruPools; i++) {
+        if (s_mru[i].gen == gen && gpu - s_mru[i].start < s_mru[i].size) {
+            DirectPoolSpan hit = s_mru[i];
+            for (size_t j = i; j > 0; j--) s_mru[j] = s_mru[j - 1];
+            s_mru[0] = hit;
+            return reinterpret_cast<const uint8_t*>(hit.host_base + (gpu - hit.start));
+        }
     }
     uint64_t off = 0;
     MemoryPool* p = pool_at_gpu(gpu, &off);
     uint64_t host = p ? pool_host(*p, off) : 0;
     if (p && p->memory && host) {
-        s_mru = {p->gpu, p->size, p->memory, p};
+        for (size_t j = kMruPools - 1; j > 0; j--) s_mru[j] = s_mru[j - 1];
+        s_mru[0] = {pools_generation(), p->gpu, p->size, p->memory};
     }
     return host ? reinterpret_cast<const uint8_t*>(host) : nullptr;
 }
@@ -108,6 +121,168 @@ constexpr VkAttachmentLoadOp kLoadOpNone = VkAttachmentLoadOp(1000400000);
 std::unordered_map<uint64_t, uint64_t> g_pass_hist;
 uint64_t g_submit_ns = 0;  // when the submit being replayed started
 VkExtent2D g_pass_extent{};
+
+// Single-snapshot batching for P5R self-feedback refraction draws (fs=d3e70fa8c4ed8cb6):
+// Snapshots the 3D color target once before a contiguous refraction batch so all draws in the batch
+// sample the snapshot in SHADER_READ_ONLY_OPTIMAL inside a single render pass instead of flushing/reloading
+// tile memory per draw. NX_P5R_REFRACT_BATCH=0 disables.
+struct RefractSnap {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t width = 0, height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t serial = 0;
+};
+constexpr size_t kRefractSnapPool = 8;
+RefractSnap g_refract_snaps[kRefractSnapPool];
+GpuImage* g_refract_batch_img = nullptr;
+VkImageView g_refract_batch_view = VK_NULL_HANDLE;
+
+bool refract_batch_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("NX_P5R_REFRACT_BATCH")) return e[0] != '0';
+        return !is_mali_legacy_driver();
+    }();
+    return on;
+}
+
+void clear_refract_batch() {
+    if (g_refract_batch_img) {
+        g_refract_batch_img = nullptr;
+        g_refract_batch_view = VK_NULL_HANDLE;
+        replay::set_refract_override(nullptr, VK_NULL_HANDLE);
+    }
+}
+
+void destroy_refract_snap(RefractSnap& s) {
+    VkDevice d = vk_device();
+    if (s.view) p_vkDestroyImageView(d, s.view, nullptr);
+    if (s.image) p_vkDestroyImage(d, s.image, nullptr);
+    if (s.memory) p_vkFreeMemory(d, s.memory, nullptr);
+    s = RefractSnap{};
+}
+
+VkImageView acquire_refract_snapshot(VkCommandBuffer cb, GpuImage& src) {
+    const uint64_t done = async_gpu() ? frame_completed() : UINT64_MAX;
+    const uint64_t rec_ser = frame_recording_serial();
+    RefractSnap* chosen = nullptr;
+    for (RefractSnap& s : g_refract_snaps) {
+        if (s.image != VK_NULL_HANDLE && s.serial <= done &&
+            s.width == src.width && s.height == src.height && s.format == src.format) {
+            chosen = &s;
+            break;
+        }
+    }
+    if (!chosen) {
+        for (RefractSnap& s : g_refract_snaps) {
+            if (s.image == VK_NULL_HANDLE) {
+                chosen = &s;
+                break;
+            }
+        }
+    }
+    if (!chosen) {
+        for (RefractSnap& s : g_refract_snaps) {
+            if (s.serial <= done) {
+                chosen = &s;
+                break;
+            }
+        }
+    }
+    if (!chosen) return VK_NULL_HANDLE;
+
+    if (chosen->image == VK_NULL_HANDLE || chosen->width != src.width || chosen->height != src.height ||
+        chosen->format != src.format) {
+        if (chosen->image != VK_NULL_HANDLE) destroy_refract_snap(*chosen);
+        VkDevice d = vk_device();
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = src.format;
+        ci.extent = {src.width, src.height, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (p_vkCreateImage(d, &ci, nullptr, &chosen->image) != VK_SUCCESS) {
+            chosen->image = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        VkMemoryRequirements req{};
+        p_vkGetImageMemoryRequirements(d, chosen->image, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (p_vkAllocateMemory(d, &ai, nullptr, &chosen->memory) != VK_SUCCESS ||
+            p_vkBindImageMemory(d, chosen->image, chosen->memory, 0) != VK_SUCCESS) {
+            destroy_refract_snap(*chosen);
+            return VK_NULL_HANDLE;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = chosen->image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = src.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (p_vkCreateImageView(d, &vi, nullptr, &chosen->view) != VK_SUCCESS) {
+            destroy_refract_snap(*chosen);
+            return VK_NULL_HANDLE;
+        }
+        chosen->width = src.width;
+        chosen->height = src.height;
+        chosen->format = src.format;
+        chosen->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        static bool s_refract_logged = false;
+        if (!s_refract_logged) {
+            s_refract_logged = true;
+            log("nvn: P5R refraction single-snapshot batching active (%ux%u fmt %d; NX_P5R_REFRACT_BATCH=0 to disable)",
+                src.width, src.height, int(src.format));
+        }
+    }
+
+    if (src.layout != VK_IMAGE_LAYOUT_GENERAL && src.layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+        transition(cb, src, VK_IMAGE_LAYOUT_GENERAL);
+
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_dst.srcAccessMask = (chosen->layout == VK_IMAGE_LAYOUT_UNDEFINED) ? 0u : VK_ACCESS_SHADER_READ_BIT;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_dst.oldLayout = chosen->layout;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = chosen->image;
+    to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(
+        cb,
+        (chosen->layout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                                      : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {src.width, src.height, 1};
+    p_vkCmdCopyImage(cb, src.image, src.layout, chosen->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_read.image = chosen->image;
+    to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                           nullptr, 1, &to_read);
+
+    chosen->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    chosen->serial = rec_ser;
+    return chosen->view;
+}
 
 // What this submit's command buffer already has bound and set. Vulkan keeps the pipeline, vertex and index buffers
 // and dynamic state of a command buffer across its dynamic-rendering passes, and most draws repeated what the draw
@@ -478,7 +653,7 @@ void drain_pending_preuploads(VkCommandBuffer cb, const Targets& tgt) {
                 }
             }
             if (cur_f >= sw.hoist_frame + 2ull) {
-                tex->image->speculative_hoist = false;
+                // Stop background polling, but keep speculative_hoist armed until sampled_ready() verifies on first draw.
                 continue;
             }
             s_speculative_watch[keep++] = sw;
@@ -912,9 +1087,63 @@ void vertex_read_barrier(VkCommandBuffer cb, const ShaderInfo* vs) {
 }  // namespace
 
 namespace {
+#include "nvn_prehud_spirv.inc"
+
 std::atomic<bool> g_draw_cfg_init{false};
 std::atomic<bool> g_shadows_off{false};
 std::atomic<bool> g_bloom_disabled{false};
+std::atomic<int> g_prehud_mode{0};        // 0=off, 1=FSR 1.0, 2=SGSR v1, 3=CAS 5-tap
+std::atomic<int> g_prehud_sharp_tier{1};  // 0=subtle, 1=med, 2=strong
+std::atomic<uint64_t> g_prehud_last_frame{0};
+std::atomic<bool> g_prehud_logged{false};
+
+const ShaderInfo* prehud_upscale_fs(int mode, int tier) {
+    if ((mode < 1 || mode > 3) || tier < 0 || tier > 2) return nullptr;
+    const int idx = (mode - 1) * 3 + tier;
+    static ShaderInfo s_info[9];
+    static bool s_init[9] = {};
+    if (s_init[idx]) return s_info[idx].spirv.empty() ? nullptr : &s_info[idx];
+    s_init[idx] = true;
+    static const uint32_t* kWords[9] = {
+        kPrehudFsrSubtle, kPrehudFsrMed, kPrehudFsrStrong,
+        kPrehudSgsrSubtle, kPrehudSgsrMed, kPrehudSgsrStrong,
+        kPrehudCasSubtle, kPrehudCasMed, kPrehudCasStrong,
+    };
+    static const size_t kBytes[9] = {
+        sizeof kPrehudFsrSubtle, sizeof kPrehudFsrMed, sizeof kPrehudFsrStrong,
+        sizeof kPrehudSgsrSubtle, sizeof kPrehudSgsrMed, sizeof kPrehudSgsrStrong,
+        sizeof kPrehudCasSubtle, sizeof kPrehudCasMed, sizeof kPrehudCasStrong,
+    };
+    static const char* kNames[9] = {
+        "nx_prehud_fsr_0", "nx_prehud_fsr_1", "nx_prehud_fsr_2",
+        "nx_prehud_sgsr_0", "nx_prehud_sgsr_1", "nx_prehud_sgsr_2",
+        "nx_prehud_cas_0", "nx_prehud_cas_1", "nx_prehud_cas_2",
+    };
+    ShaderInfo& info = s_info[idx];
+    info.hash = kNames[idx];
+    info.stage = ShaderStage::Fragment;
+    info.spirv.assign(kWords[idx], kWords[idx] + kBytes[idx] / 4);
+    std::string err;
+    if (!reflect_spirv(info.spirv.data(), info.spirv.size(), info.refl, &err)) {
+        log("nvn: pre-HUD upscaler %s reflect failed: %s", kNames[idx], err.c_str());
+        info.spirv.clear();
+        return nullptr;
+    }
+    for (DescriptorBinding& b : info.refl.bindings) {
+        if (b.set == 2 && b.binding == 128) {
+            b.nvn.source = NvnSource::SamplerBinding;
+            b.nvn.index = 0;
+            b.nvn.bank = 2;
+            b.nvn.word = 8;
+            b.nvn.default_bank = true;
+        }
+    }
+    info.is_known_fullscreen_fs = true;
+    info.is_copy_fs = true;
+    info.masks_known = true;
+    info.control_ready.store(true, std::memory_order_release);
+    return &info;
+}
 }  // namespace
 
 void draw_refresh_config() {
@@ -922,7 +1151,159 @@ void draw_refresh_config() {
     g_shadows_off.store(se && se[0] == '0', std::memory_order_relaxed);
     const char* be = std::getenv("NX_DISABLE_BLOOM");
     g_bloom_disabled.store(be && (be[0] == '1' || std::strcmp(be, "true") == 0), std::memory_order_relaxed);
+
+    int mode = 0;
+    int tier = 1;
+    const char* pre_off = std::getenv("NX_PREHUD_UPSCALE");
+    if (!(pre_off && pre_off[0] == '0')) {
+        const char* sgsr_e = std::getenv("NX_SGSR");
+        const char* fsr_e = std::getenv("NX_FSR");
+        const char* fxaa_e = std::getenv("NX_FXAA");
+        const char* cas_e = std::getenv("NX_CAS");
+        if (sgsr_e && sgsr_e[0] == '1') {
+            mode = 2;
+            const char* sh = std::getenv("NX_SGSR_SHARP");
+            const float gval = sh ? float(std::atof(sh)) : 0.95f;
+            tier = (gval < 0.72f) ? 0 : (gval > 1.20f) ? 2 : 1;
+        } else if (fsr_e && fsr_e[0] == '1') {
+            mode = 1;
+            const char* sh = std::getenv("NX_FSR_SHARP");
+            const float stops = sh ? float(std::atof(sh)) : 0.25f;
+            tier = (stops >= 0.45f) ? 0 : (stops <= 0.10f) ? 2 : 1;
+        } else if (!(fxaa_e && fxaa_e[0] == '1') && cas_e && cas_e[0] == '1') {
+            mode = 3;
+            const char* sh = std::getenv("NX_CAS_STRENGTH");
+            const float sval = sh ? float(std::atof(sh)) : 0.72f;
+            tier = (sval < 0.56f) ? 0 : (sval > 0.86f) ? 2 : 1;
+        }
+    }
+    g_prehud_mode.store(mode, std::memory_order_relaxed);
+    g_prehud_sharp_tier.store(tier, std::memory_order_relaxed);
+    g_prehud_logged.store(false, std::memory_order_relaxed);
     g_draw_cfg_init.store(true, std::memory_order_release);
+}
+
+bool prehud_upscale_recent() {
+    const uint64_t last = g_prehud_last_frame.load(std::memory_order_relaxed);
+    if (!last) return false;
+    const uint64_t cur = g_frame.load(std::memory_order_relaxed) + 1u;
+    return cur >= last && (cur - last) <= 2u;
+}
+
+namespace {
+std::atomic<bool> g_shot_no_hud_armed{false};
+bool g_shot_no_hud_ready = false;
+GpuImage g_shot_no_hud_img{};
+VkDeviceMemory g_shot_no_hud_mem = VK_NULL_HANDLE;
+
+void shot_no_hud_destroy() {
+    VkDevice d = vk_device();
+    if (d != VK_NULL_HANDLE) {
+        if (g_shot_no_hud_img.view) p_vkDestroyImageView(d, g_shot_no_hud_img.view, nullptr);
+        if (g_shot_no_hud_img.image) p_vkDestroyImage(d, g_shot_no_hud_img.image, nullptr);
+        if (g_shot_no_hud_mem) p_vkFreeMemory(d, g_shot_no_hud_mem, nullptr);
+    }
+    g_shot_no_hud_img = GpuImage{};
+    g_shot_no_hud_mem = VK_NULL_HANDLE;
+    g_shot_no_hud_ready = false;
+}
+
+void shot_no_hud_capture_after_draw(VkCommandBuffer cb, GpuImage& src) {
+    if (src.layout == VK_IMAGE_LAYOUT_UNDEFINED || !src.width || !src.height) return;
+    shot_no_hud_destroy();
+    VkDevice d = vk_device();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = src.format;
+    ci.extent = {src.width, src.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (p_vkCreateImage(d, &ci, nullptr, &g_shot_no_hud_img.image) != VK_SUCCESS) return;
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(d, g_shot_no_hud_img.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &g_shot_no_hud_mem) != VK_SUCCESS ||
+        p_vkBindImageMemory(d, g_shot_no_hud_img.image, g_shot_no_hud_mem, 0) != VK_SUCCESS) {
+        shot_no_hud_destroy();
+        return;
+    }
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g_shot_no_hud_img.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = src.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (p_vkCreateImageView(d, &vi, nullptr, &g_shot_no_hud_img.view) != VK_SUCCESS) {
+        shot_no_hud_destroy();
+        return;
+    }
+    g_shot_no_hud_img.width = src.width;
+    g_shot_no_hud_img.height = src.height;
+    g_shot_no_hud_img.format = src.format;
+    g_shot_no_hud_img.levels = 1;
+    g_shot_no_hud_img.layers = 1;
+    g_shot_no_hud_img.view_type = VK_IMAGE_VIEW_TYPE_2D;
+    g_shot_no_hud_img.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    g_shot_no_hud_img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    draw_end_rendering(cb, 6);
+    transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_dst.srcAccessMask = 0u;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = g_shot_no_hud_img.image;
+    to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {src.width, src.height, 1};
+    p_vkCmdCopyImage(cb, src.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shot_no_hud_img.image,
+                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier to_read{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_read.srcQueueFamilyIndex = to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_read.image = g_shot_no_hud_img.image;
+    to_read.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                           0, 0, nullptr, 0, nullptr, 1, &to_read);
+
+    g_shot_no_hud_img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    g_shot_no_hud_ready = true;
+    g_shot_no_hud_armed.store(false, std::memory_order_release);
+}
+}  // namespace
+
+void shot_no_hud_arm(bool on) {
+    g_shot_no_hud_armed.store(on, std::memory_order_release);
+}
+
+bool shot_no_hud_take(GpuImage& out) {
+    if (!g_shot_no_hud_ready || !g_shot_no_hud_img.view) return false;
+    out = g_shot_no_hud_img;
+    g_shot_no_hud_ready = false;
+    return true;
+}
+
+void shot_no_hud_release() {
+    g_shot_no_hud_armed.store(false, std::memory_order_release);
+    shot_no_hud_destroy();
 }
 
 // NX_SHADOWS=0 (the launcher's "Sombras: desactivadas"): no draws into shadow maps, the square depth-only targets of
@@ -1232,9 +1613,9 @@ struct MruEntry {
     VkPipelineLayout layout;
     VkPipeline pipeline;
 };
-static constexpr size_t kMruSize = 8;
+static constexpr size_t kMruSize = 16;
 static MruEntry s_mru_cache[kMruSize]{};
-static uint8_t s_mru_order[kMruSize] = {0, 1, 2, 3, 4, 5, 6, 7};
+static uint8_t s_mru_order[kMruSize] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
 static size_t s_mru_count = 0;
 
 inline bool is_1280_bgra8_target(const Targets& t) {
@@ -1870,7 +2251,6 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             entry = {vs, sh_ep, layout_ptr};
         }
     }
-    const ProgramLayout& layout = (shaders == s_cached_shaders || shaders == &s_vs_only_shaders) ? *layout_ptr : program_layout(*shaders);
 
     // NX_SNAP_FS_BEFORE=<hash>[@<first draw>]: snapshot colour target 0 before draws with that fragment shader
     // (what a feedback pass like a tonemap reads), 8 at most.
@@ -1886,6 +2266,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             }
         }
     }
+    const bool is_refract_draw = fs && fs->is_p5r_refract_fs;
+    if (g_refract_batch_img && (!is_refract_draw || !g_rendering)) clear_refract_batch();
     // Textures first: an upload or a layout change cannot happen inside the render pass.
     const uint64_t t_prog_done = draw_fast_ticks();
     g_draw_prof.prog += t_prog_done - t_draw0;
@@ -1994,6 +2376,26 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                     t.color_count, new_cnt, (unsigned long long)detached.colors[0], fs ? fs->hash.c_str() : "-");
         }
     }
+    static const bool hud_preattach_depth = [] {
+        if (const char* e = std::getenv("NX_HUD_PREATTACH_DEPTH")) return e[0] != '0';
+#if defined(__ANDROID__)
+        return !is_mali_legacy_driver();
+#else
+        return false;
+#endif
+    }();
+    static uint64_t s_hud_pair_color = 0;
+    static uint64_t s_hud_pair_depth = 0;
+    static uint32_t s_hud_pair_dlevel = 0, s_hud_pair_dlayer = 0, s_hud_pair_dfmt = 0;
+    if (hud_preattach_depth && tp->color_count == 1 && tp->colors[0] != 0 && tp->depth != 0 &&
+        is_1280_bgra8_target(*tp)) {
+        s_hud_pair_color = tp->colors[0];
+        s_hud_pair_depth = tp->depth;
+        s_hud_pair_dlevel = tp->views.level[8];
+        s_hud_pair_dlayer = tp->views.layer[8];
+        s_hud_pair_dfmt = tp->views.format[8];
+    }
+
     const DepthStencilInfo& d = g_state.depth;
     // Per Vulkan/NVN semantics, depth_test == 0 disables depth writes even when depth_write == 1
     // (P5R leaves depth_write=1 on 2D HUD draws), and (depth_test=1, depth_write=0, depth_func=ALWAYS)
@@ -2018,25 +2420,60 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 detached.depth = 0;
                 tp = &detached;
             }
-        } else if (g_rendering && g_pass.depth != 0 && tp->color_count == g_pass.color_count) {
-            GpuImage* pimg = image_of(g_pass.depth);
-            if (pimg && !clears_pending_image(pimg)) {
-                bool sampled = false;
-                for (const ResolvedTexture& r : g_textures.active_resolved()) {
-                    if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == pimg) {
-                        sampled = true;
-                        break;
+        } else {
+            if (g_rendering && g_pass.depth != 0 && tp->color_count == g_pass.color_count) {
+                GpuImage* pimg = image_of(g_pass.depth);
+                if (pimg && !clears_pending_image(pimg)) {
+                    bool sampled = false;
+                    for (const ResolvedTexture& r : g_textures.active_resolved()) {
+                        if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == pimg) {
+                            sampled = true;
+                            break;
+                        }
+                    }
+                    if (!sampled) {
+                        Targets cand = *tp;
+                        cand.depth = g_pass.depth;
+                        cand.views.level[8] = g_pass.views.level[8];
+                        cand.views.layer[8] = g_pass.views.layer[8];
+                        cand.views.format[8] = g_pass.views.format[8];
+                        if (targets_same(g_pass, cand)) {
+                            detached = cand;
+                            tp = &detached;
+                        }
                     }
                 }
-                if (!sampled) {
-                    Targets cand = *tp;
-                    cand.depth = g_pass.depth;
-                    cand.views.level[8] = g_pass.views.level[8];
-                    cand.views.layer[8] = g_pass.views.layer[8];
-                    cand.views.format[8] = g_pass.views.format[8];
-                    if (targets_same(g_pass, cand)) {
-                        detached = cand;
+            }
+            if (tp->depth == 0 && hud_preattach_depth && tp->color_count == 1 &&
+                tp->colors[0] != 0 && tp->colors[0] == s_hud_pair_color && s_hud_pair_depth != 0 &&
+                (!g_rendering || g_pass.color_count != 1 || g_pass.colors[0] != tp->colors[0])) {
+                GpuImage* cimg = image_of(tp->colors[0]);
+                GpuImage* dimg = image_of(s_hud_pair_depth);
+                if (cimg && dimg && !cimg->is_window_target &&
+                    dimg->aspect != VK_IMAGE_ASPECT_COLOR_BIT && dimg->rendered &&
+                    dimg->width == cimg->width && dimg->height == cimg->height &&
+                    dimg->levels > s_hud_pair_dlevel && dimg->layers > s_hud_pair_dlayer) {
+                    bool sampled = false;
+                    for (const ResolvedTexture& r : g_textures.active_resolved()) {
+                        if (r.texture && (r.gpu_image ? r.gpu_image : image_of(r.texture)) == dimg) {
+                            sampled = true;
+                            break;
+                        }
+                    }
+                    if (!sampled) {
+                        if (tp != &detached) detached = *tp;
+                        detached.depth = s_hud_pair_depth;
+                        detached.views.level[8] = s_hud_pair_dlevel;
+                        detached.views.layer[8] = s_hud_pair_dlayer;
+                        detached.views.format[8] = s_hud_pair_dfmt;
                         tp = &detached;
+                        static bool s_preattach_logged = false;
+                        if (!s_preattach_logged) {
+                            s_preattach_logged = true;
+                            log("nvn: pre-attached HUD depth %llx to %llx (%ux%u; NX_HUD_PREATTACH_DEPTH=0 to disable)",
+                                (unsigned long long)s_hud_pair_depth, (unsigned long long)s_hud_pair_color,
+                                cimg->width, cimg->height);
+                        }
                     }
                 }
             }
@@ -2114,6 +2551,95 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             clears_flush_reason(11), clears_flush(cb);
         }
     }
+
+    if (is_refract_draw && !g_rendering && refract_batch_enabled() && tt.color_count >= 1 && tt.colors[0]) {
+        if (GpuImage* c0_img = image_of(tt.colors[0]);
+            c0_img && c0_img->rendered && c0_img->layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+            c0_img->layers == 1 && c0_img->width > 0 && c0_img->height > 0 &&
+            c0_img->aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+            bool samples_c0 = false;
+            for (const ResolvedTexture& r : g_textures.active_resolved()) {
+                GpuImage* rimg = r.gpu_image ? r.gpu_image : (r.texture ? image_of(r.texture) : nullptr);
+                if (rimg == c0_img && r.view.base_level == 0 && r.view.min_layer == 0 &&
+                    (r.view.format == 0 || view_format(*c0_img, r.view.format) == c0_img->format) &&
+                    (r.view.swizzle == 0 || r.view.swizzle == 0x5040302u)) {
+                    const Texture* rtx = r.object ? r.object : get<Texture>(r.texture);
+                    if (rtx && rtx->swizzle[0] == 2 && rtx->swizzle[1] == 3 &&
+                        rtx->swizzle[2] == 4 && rtx->swizzle[3] == 5) {
+                        samples_c0 = true;
+                        break;
+                    }
+                }
+            }
+            if (samples_c0) {
+                if (VkImageView snap_view = acquire_refract_snapshot(cb, *c0_img)) {
+                    g_refract_batch_img = c0_img;
+                    g_refract_batch_view = snap_view;
+                    replay::set_refract_override(c0_img, snap_view);
+                }
+            }
+        }
+    }
+
+    // Pre-HUD 3D scene upscaling (FP16 SGSR v1 / Mobile FSR 1.0 / CAS 5-tap) & optional HUD-less screenshot hook:
+    // matches P5R's opaque a9abaff78b92b1b4 rescale draw (3D HDR -> 1280x720 / 1920x1080) inside the existing
+    // render pass with zero extra passes, leaving all 2D HUD, dialogue text, and portraits 100% native.
+    static thread_local std::vector<const ShaderInfo*> s_prehud_shaders;
+    bool prehud_swapped = false;
+    bool shot_no_hud_capture_here = false;
+    if (fs && fs->is_copy_fs && tt.color_count == 1 && !t.depth && tt.colors[0] &&
+        !g_state.color.blend_enable[0] && !g_state.depth.depth_test && !g_state.depth.stencil_test &&
+        g_textures.active_resolved().size() == 1 &&
+        (!g_state.has_viewport ||
+         (g_state.viewport[0] == 0 && g_state.viewport[1] == 0 &&
+          g_state.viewport[2] >= 1278 && g_state.viewport[3] >= 718))) {
+        if (!g_draw_cfg_init.load(std::memory_order_acquire)) draw_refresh_config();
+        GpuImage* dst_img = image_of(tt.colors[0]);
+        const ResolvedTexture& r0 = g_textures.active_resolved()[0];
+        GpuImage* src_img = r0.gpu_image ? r0.gpu_image : (r0.texture ? image_of(r0.texture) : nullptr);
+        const bool base_copy_ok =
+            dst_img && src_img && dst_img != src_img &&
+            src_img->levels == 1 && src_img->layers == 1 &&
+            src_img->view_type == VK_IMAGE_VIEW_TYPE_2D && (src_img->aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
+            r0.view.base_level == 0 && r0.view.min_layer == 0 &&
+            src_img->width >= 320 && src_img->height >= 180 &&
+            dst_img->width >= 1280 && dst_img->height >= 720 &&
+            dst_img->width >= src_img->width && dst_img->height >= src_img->height;
+        const bool is_3d_scene_copy =
+            base_copy_ok &&
+            ((dst_img->width > src_img->width && dst_img->height > src_img->height) ||
+             src_img->format != dst_img->format);
+        if (is_3d_scene_copy && g_shot_no_hud_armed.load(std::memory_order_acquire)) {
+            shot_no_hud_capture_here = true;
+        }
+        const int pm = g_prehud_mode.load(std::memory_order_relaxed);
+        if (pm != 0 && base_copy_ok) {
+            const bool size_ok = (pm == 3)
+                ? true
+                : (dst_img->width > src_img->width && dst_img->height > src_img->height);
+            if (size_ok) {
+                const int ptier = g_prehud_sharp_tier.load(std::memory_order_relaxed);
+                if (const ShaderInfo* up_fs = prehud_upscale_fs(pm, ptier)) {
+                    s_prehud_shaders = *shaders;
+                    std::replace(s_prehud_shaders.begin(), s_prehud_shaders.end(), fs, up_fs);
+                    shaders = &s_prehud_shaders;
+                    fs = up_fs;
+                    prehud_swapped = true;
+                    g_prehud_last_frame.store(g_frame.load(std::memory_order_relaxed) + 1u,
+                                              std::memory_order_relaxed);
+                    if (!g_prehud_logged.exchange(true, std::memory_order_relaxed)) {
+                        log("nvn: pre-HUD 3D upscale (%s, tier=%d): %ux%u -> %ux%u (HUD native; NX_PREHUD_UPSCALE=0 to disable)",
+                            pm == 2 ? "SGSR v1 FP16" : (pm == 3 ? "CAS 5-tap FP16" : "FSR 1.0 FP16"), ptier,
+                            src_img->width, src_img->height, dst_img->width, dst_img->height);
+                    }
+                }
+            }
+        }
+    }
+
+    const ProgramLayout& layout = (shaders == s_cached_shaders || shaders == &s_vs_only_shaders)
+                                      ? *layout_ptr
+                                      : program_layout(*shaders);
 
     const bool is_rgba8_screen_ui = s_cached_c0_is_rgba8_screen_ui;
     g_is_3d_scene_draw = (g_state.depth.depth_test || g_state.depth.depth_write) && !g_hud_target && !is_rgba8_screen_ui;
@@ -2202,7 +2728,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         bool textures_empty = false;
         bool ui_draw = false;
         bool keep_alpha_depthless = false;
-        bool uw_scaled = false;
+        uint8_t uw_x_mode = 0;  // 0 = 1.0x, 1 = 1/k shrink, 2 = k widen (Hor+ page-peel transition)
         bool uw_frag_wide = false;
     };
     static constexpr size_t kPipeFastBuckets = 512;
@@ -2276,8 +2802,10 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     if (uw_on() && s_uw_cam_patch && !g_uw_wide && s_cached_c0_is_bgra8_rt) {
         uw_ui_vertex_shader(vs);
     }
-    bool uw_scaled = false;
-    if (g_uw_wide && (!s_uw_cam_patch || !uw_stretch_ui())) {
+    uint8_t uw_x_mode = 0;
+    if (g_uw_wide && ui_draw && s_uw_cam_patch && uw_is_transition_widen(vs, fs)) {
+        uw_x_mode = 2;
+    } else if (g_uw_wide && (!s_uw_cam_patch || !uw_stretch_ui())) {
         // NX_UW_UI=learn: only learned UI vertex shaders; default: screen-space UI (!depth_test) plus P5R 1280x720
         // RGBA8 UI / 3D-in-UI passes (live_ui_draw(tt), e.g. Joker's 3D bust in STATS and battle/menu portraits).
         const bool ui_pick = !s_uw_cam_patch ||
@@ -2290,7 +2818,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                     if (r.texture)
                         if (GpuImage* si = image_of(r.texture); si && si->uw) samples_wide = true;
             if (!samples_wide) {
-                uw_scaled = true;
+                uw_x_mode = 1;
                 // Fullscreen untextured solid-color quads (fades, flashes, dim overlays, Phone IM & transition backdrops)
                 // stay full-width 20:9 so the 3D scene never peeks out on the sides.
                 if (tex_empty && (vcount == 4 || vcount == 6) && !g_state.attribs.empty() && !g_state.streams.empty()) {
@@ -2327,7 +2855,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                                 const bool full_1080 = min_x <= 2.0f && max_x >= 1918.0f && min_y <= 2.0f && max_y >= 1078.0f;
                                 const bool full_720 = min_x <= 2.0f && max_x >= 1278.0f && min_y <= 2.0f && max_y >= 718.0f;
                                 const bool full_ndc = min_x <= -0.99f && max_x >= 0.99f && min_y <= -0.99f && max_y >= 0.99f;
-                                if (full_1080 || full_720 || full_ndc) uw_scaled = false;
+                                if (full_1080 || full_720 || full_ndc) uw_x_mode = 0;
                             }
                         }
                     }
@@ -2340,7 +2868,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     const bool allow_fast_pipe = !live_flags() && !__builtin_expect(s_uw_trace.active, 0) && !__builtin_expect(s_diag_stats_on, 0);
     uint64_t pf_h = (reinterpret_cast<uintptr_t>(vs) * 0x9E3779B97F4A7C15ull) ^
                     (reinterpret_cast<uintptr_t>(fs) * 0xBF58476D1CE4E5B9ull) ^
-                    s_cached_pipe_hash_lo ^ (uint64_t(eff_mode) << 3) ^ (uint64_t(uw_frag_wide) << 1);
+                    s_cached_pipe_hash_lo ^ s_cached_formats_hash ^
+                    (uint64_t(eff_mode) << 3) ^ (uint64_t(uw_frag_wide) << 1) ^ (uint64_t(uw_x_mode) << 5);
     pf_h ^= pf_h >> 30;
     pf_h *= 0xBF58476D1CE4E5B9ull;
     const size_t pf_bucket = size_t((pf_h >> 27) & (kPipeFastBuckets - 1));
@@ -2360,7 +2889,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
                 e.textures_empty == tex_empty &&
                 e.ui_draw == ui_draw &&
                 e.keep_alpha_depthless == keep_alpha_depthless &&
-                e.uw_scaled == uw_scaled &&
+                e.uw_x_mode == uw_x_mode &&
                 e.uw_frag_wide == uw_frag_wide) {
                 pipeline = e.pipeline;
                 g_draw_prof.pipe_fast_hits++;
@@ -2402,7 +2931,8 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             const Texture* lt = get<Texture>(t.colors[0]);
             if (lt && lt->format == 0x25 && (lt->flags & 8)) uw_ui_vertex_shader(vs);
         }
-        if (uw_scaled) key.uw_x = 1.0f / uw_factor();
+        if (uw_x_mode == 1) key.uw_x = 1.0f / uw_factor();
+        else if (uw_x_mode == 2) key.uw_x = uw_factor();
         if (uw_frag_wide) key.uw_frag_x = 1.0f / uw_factor();
         if (uw_on() && __builtin_expect(s_uw_trace.active, 0)) {  // NX_UW_TRACE=<first draw>:<count>: draws (wide = a widened target)
             if (g_stats.total >= s_uw_trace.from && g_stats.total < s_uw_trace.from + s_uw_trace.count) {
@@ -2450,6 +2980,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             static const bool s_async_allow_ui =
                 std::getenv("NX_ASYNC_ALLOW_UI") && std::getenv("NX_ASYNC_ALLOW_UI")[0] == '1';
             auto is_async_safe_draw = [&]() -> bool {
+                if (prehud_swapped) return false;
                 if (g_frame.load(std::memory_order_relaxed) < 90) return false;
                 if (!fs || depth_only(tt)) return false;
                 // Keep all 2D / UI / HUD / loading-transition / fullscreen-post draws synchronous so batched
@@ -2488,7 +3019,7 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
             for (int j = kPipeFastWays - 1; j > 0; j--) ways[j] = ways[j - 1];
             ways[0] = {vs, fs, s_cached_formats_hash, s_cached_pipe_hash_lo, s_cached_pipe_hash_hi,
                        layout.layout, pipeline, eff_mode, indexed, tex_empty, ui_draw, keep_alpha_depthless,
-                       uw_scaled, uw_frag_wide};
+                       uw_x_mode, uw_frag_wide};
         }
     }
     const uint64_t t_after_pipe = draw_fast_ticks();
@@ -2594,7 +3125,15 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     set_dynamic(cb, vp, sc, tt, mode, indexed, tex_empty);
     }
 
-    trace_skin(indexed, c, vs, fs);
+    static uint64_t s_hook_polled_rf = UINT64_MAX;
+    static bool s_hooks_active = false;
+    const uint64_t cur_rf = replay_frame_id();
+    if (__builtin_expect(cur_rf != s_hook_polled_rf ||
+                         g_hotkey_trace_pending.load(std::memory_order_relaxed) != 0, 0)) {
+        s_hook_polled_rf = cur_rf;
+        s_hooks_active = draw_hooks_poll_frame(cur_rf);
+    }
+    if (__builtin_expect(s_hooks_active, 0)) trace_skin(indexed, c, vs, fs);
     if (indexed) {
         uint32_t count = uint32_t(c.i[0]);
         if (exp_draw && s_exp3d == 2) count = std::min(count, 3u);
@@ -2621,6 +3160,11 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
         if (q) zero_draws_end(cb);
     }
     g_stats.done++;
+    if (__builtin_expect(shot_no_hud_capture_here, 0) && tt.color_count >= 1 && tt.colors[0]) {
+        if (GpuImage* dst_snap = image_of(tt.colors[0])) {
+            shot_no_hud_capture_after_draw(cb, *dst_snap);
+        }
+    }
     if (g_pass_draws++ == 0 && (exp_render_pass() & 4)) pass_end_only(cb, 9);  // NX_EXP_RP split: one more store and load
     if (gpu_profile_on())
         gpu_profile_count(0, uint64_t(uint32_t(indexed ? c.i[0] : c.i[1])) * uint64_t(std::max(1, c.i[3])));
@@ -2631,24 +3175,41 @@ bool draw(VkCommandBuffer cb, const Targets& t, uint32_t mode, bool indexed, con
     }
     // NX_SNAP_FS=<hash>,<hash>[@<first draw>]: also snapshot after draws with those fragment shaders (8 at most, or
     // NX_SNAP_FS_MAX).
-    bool snap_by_fs = s_snap_fs.active && g_stats.done >= s_snap_fs.from && s_snap_fs_count < s_snap_fs.max &&
-                      ((fs && s_snap_fs.str.find(fs->hash) != std::string::npos) ||
-                       s_snap_fs.str.find(vs->hash) != std::string::npos) &&
-                      ++s_snap_fs_count;  // the vertex shader's hash matches too
-    if ((snap_by_fs || snap_follow(t, vs, fs, g_textures.active_handles()) || debug_snap_wanted(g_stats.done)) && t.color_count && t.colors[0])
-        if (GpuImage* snap = image_of(t.colors[0])) draw_end_rendering(cb, 6), debug_snapshot(cb, *snap, g_stats.done);
+    if (__builtin_expect(s_snap_fs.active || s_hooks_active, 0)) {
+        bool snap_by_fs = s_snap_fs.active && g_stats.done >= s_snap_fs.from && s_snap_fs_count < s_snap_fs.max &&
+                          ((fs && s_snap_fs.str.find(fs->hash) != std::string::npos) ||
+                           s_snap_fs.str.find(vs->hash) != std::string::npos) &&
+                          ++s_snap_fs_count;  // the vertex shader's hash matches too
+        if ((snap_by_fs || (s_hooks_active && (snap_follow(t, vs, fs, g_textures.active_handles()) ||
+                                               debug_snap_wanted(g_stats.done)))) &&
+            t.color_count && t.colors[0])
+            if (GpuImage* snap = image_of(t.colors[0])) draw_end_rendering(cb, 6), debug_snapshot(cb, *snap, g_stats.done);
+    }
     // NX_DUMP_ON_TARGET=<hex NVNtexture*>: every NX_DUMP_FRAMES-th draw into it asks for NX_DUMP_TEXTURES to be read
     // back right after this submit (before later frames change them).
-    if (s_dump_target && t.colors[0] == s_dump_target) g_dump_request = ++g_dump_draws;
+    if (__builtin_expect(s_dump_target != 0 && t.colors[0] == s_dump_target, 0)) g_dump_request = ++g_dump_draws;
     // NX_DUMP_ON_FS=<fs hash>[,...]: a draw with one of these fragment shaders dumps its target 0 and what it samples.
-    if (s_dump_fs.active && fs && g_frame >= s_dump_fs.from && s_dump_fs.str.find(fs->hash) != std::string::npos && g_dump_draws < 400 &&
-        t.colors[0] && image_of(t.colors[0]) && (s_dump_fs.any || image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-                                                           image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
+    if (__builtin_expect(s_dump_fs.active, 0) && fs && g_frame >= s_dump_fs.from &&
+        s_dump_fs.str.find(fs->hash) != std::string::npos && g_dump_draws < 400 &&
+        t.colors[0] && image_of(t.colors[0]) &&
+        (s_dump_fs.any || image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
+         image_of(t.colors[0])->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
         debug_dump_add(t.colors[0]);
         for (const ResolvedTexture& r : g_textures.active_resolved()) debug_dump_add(r.texture);
         g_dump_request = ++g_dump_draws;
     }
-    trace_draw(t, mode, indexed, c, vs, fs, g_textures.active_bindings(), g_textures.active_handles());
+    if (__builtin_expect(s_hooks_active, 0)) {
+        trace_draw(t, mode, indexed, c, vs, fs, g_textures.active_bindings(), g_textures.active_handles());
+    } else {
+        const uint32_t hc = uint32_t(indexed ? c.i[0] : c.i[1]);
+        const uint32_t hi = uint32_t(std::max(1, c.i[3]));
+        if (__builtin_expect(hc > (1u << 18) || hi > 1024u || uint64_t(hc) * hi > (1u << 20), 0)) {
+            static int s_big_draws = 0;
+            if (s_big_draws++ < 40)
+                log("nvn: huge draw %llu: vs %s fs %s %s count %u x%u", (unsigned long long)g_stats.done,
+                    vs->hash.c_str(), fs ? fs->hash.c_str() : "-", indexed ? "indexed" : "arrays", hc, hi);
+        }
+    }
     g_draw_prof.bind_vk += draw_fast_ticks() - t_after_pipe;
     return true;
 }
@@ -2770,6 +3331,7 @@ void draw_begin_submit() {
     s_cached_pv = UINT64_MAX, s_cached_pf = UINT64_MAX;
     s_cached_shaders = nullptr, s_cached_vs = nullptr, s_cached_fs = nullptr, s_cached_layout = nullptr;
     g_rendering = false;
+    clear_refract_batch();
     g_pass_cb = VK_NULL_HANDLE;
     g_pass_hint_valid = false;
     s_pass_targets_ver = 0;
@@ -2898,6 +3460,7 @@ void pass_end_only(VkCommandBuffer cb, int reason) {
         p_vkCmdEndRendering(cb);
     gpu_busy_pass_end(cb);
     g_rendering = false;
+    clear_refract_batch();
     s_pass_fresh_bake = false;
     s_pass_targets_ver = 0;
     g_bound = Bound{};

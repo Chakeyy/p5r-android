@@ -71,6 +71,7 @@ public final class QuickMenuOverlay {
     private static native String nativeGetTelemetry();
     private static native void nativeSaveAndExit();
     private static native void nativeOnClosed();
+    private static native void nativeTakeScreenshot();
 
     private static final int SCRIM_MAX_ALPHA = 138;
     private static final int DRAWER_CONTENT_DP = 330;
@@ -122,8 +123,10 @@ public final class QuickMenuOverlay {
     private long closeDragPrevMs = 0L;
 
     private int focusIndex = 0;
-    private boolean minusDown = false;
-    private boolean plusDown = false;
+    private int qmKeyA = KeyEvent.KEYCODE_BUTTON_SELECT;
+    private int qmKeyB = KeyEvent.KEYCODE_BUTTON_START;
+    private boolean qmDownA = false;
+    private boolean qmDownB = false;
     private boolean stickMovedVert = false;
     private boolean stickMovedHoriz = false;
     private boolean telemetryRunning = false;
@@ -146,6 +149,8 @@ public final class QuickMenuOverlay {
         final String[] labelsEs;
         final OnPick listener;
         final boolean isFooter;
+        final boolean isPrimaryBtn;
+        final Runnable onAction;
         int selected = 0;
         boolean enabled = true;
         LinearLayout container;
@@ -163,9 +168,11 @@ public final class QuickMenuOverlay {
             this.enabled = enabled;
             this.listener = listener;
             this.isFooter = false;
+            this.isPrimaryBtn = false;
+            this.onAction = null;
         }
 
-        RowItem(TextView exitBtnView) {
+        RowItem(TextView btnView, boolean primary, Runnable onAction) {
             this.labelEn = "";
             this.labelEs = "";
             this.values = new String[0];
@@ -173,7 +180,9 @@ public final class QuickMenuOverlay {
             this.labelsEs = new String[0];
             this.listener = null;
             this.isFooter = true;
-            this.titleView = exitBtnView;
+            this.isPrimaryBtn = primary;
+            this.onAction = onAction;
+            this.titleView = btnView;
         }
     }
 
@@ -217,8 +226,18 @@ public final class QuickMenuOverlay {
         }
     }
 
-    private static void applyImmersive(Window w) {
+    static void applyImmersive(Window w) {
         if (w == null) return;
+        try {
+            w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            w.setStatusBarColor(Color.TRANSPARENT);
+            w.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 29) {
+                w.setNavigationBarContrastEnforced(false);
+                w.setStatusBarContrastEnforced(false);
+            }
+        } catch (Throwable ignored) {
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 w.setDecorFitsSystemWindows(false);
@@ -336,6 +355,7 @@ public final class QuickMenuOverlay {
         File root = (dataRoot != null && !dataRoot.isEmpty()) ? new File(dataRoot) : act.getExternalFilesDir(null);
         this.configFile = new File(root, "config.txt");
         loadConfig();
+        refreshQmShortcut();
         String lang = config.get("language");
         if (lang != null && lang.toLowerCase(Locale.ROOT).startsWith("es")) {
             this.spanish = true;
@@ -484,12 +504,17 @@ public final class QuickMenuOverlay {
         Map<String, String> m = new LinkedHashMap<>();
         m.put(k1, v1);
         m.put(k2, v2);
+        applyMap(m);
+    }
+
+    private void applyMap(Map<String, String> m) {
         persistKeys(m);
-        try {
-            nativeApplySetting(k1, v1);
-            nativeApplySetting(k2, v2);
-        } catch (Throwable t) {
-            Log.e("P5R-QM", "nativeApplySetting failed for " + k1 + "/" + k2, t);
+        for (Map.Entry<String, String> e : m.entrySet()) {
+            try {
+                nativeApplySetting(e.getKey(), e.getValue());
+            } catch (Throwable t) {
+                Log.e("P5R-QM", "nativeApplySetting failed for " + e.getKey() + "=" + e.getValue(), t);
+            }
         }
     }
 
@@ -583,6 +608,67 @@ public final class QuickMenuOverlay {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
         hDivLp.topMargin = dp(6);
         header.addView(hDiv, hDivLp);
+
+        // Sticky top action bar (pinned above scroll list, completely separate from bottom EXIT TO LAUNCHER)
+        LinearLayout quickBar = new LinearLayout(activity);
+        quickBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams qbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        qbLp.topMargin = dp(4);
+        qbLp.bottomMargin = dp(4);
+
+        final Runnable takeShotAction = new Runnable() {
+            @Override
+            public void run() {
+                dismissImmediate();
+                try {
+                    nativeTakeScreenshot();
+                } catch (Throwable t) {
+                    Log.e("P5R-QM", "nativeTakeScreenshot failed", t);
+                }
+            }
+        };
+        TextView shotBtn = makeFooterButton(t("CAPTURA", "SCREENSHOT"), true);
+        shotBtn.setTextSize(11f);
+        shotBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!isInteractive || closing) return;
+                takeShotAction.run();
+            }
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        sbLp.rightMargin = dp(5);
+        quickBar.addView(shotBtn, sbLp);
+        focusItems.add(new RowItem(shotBtn, true, takeShotAction));
+
+        final Runnable remapAction = new Runnable() {
+            @Override
+            public void run() {
+                GamepadRemapper.show(activity, config, spanish, true, new GamepadRemapper.Callback() {
+                    @Override
+                    public void onApply(Map<String, String> updates) {
+                        applyMap(updates);
+                        refreshQmShortcut();
+                    }
+                });
+            }
+        };
+        TextView remapBtn = makeFooterButton(t("REMAPEAR", "REMAP PAD"), false);
+        remapBtn.setTextSize(11f);
+        remapBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!isInteractive || closing) return;
+                remapAction.run();
+            }
+        });
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        rbLp.leftMargin = dp(5);
+        quickBar.addView(remapBtn, rbLp);
+        focusItems.add(new RowItem(remapBtn, false, remapAction));
+
+        header.addView(quickBar, qbLp);
         body.addView(header);
 
         // Single scrollable page
@@ -710,11 +796,80 @@ public final class QuickMenuOverlay {
                     }
                 });
 
-        addOptionRow(list, "Color Profile", "Perfil de color",
-                new String[] {"0", "1", "2"},
-                new String[] {"STD", "VIVID", "POP"},
-                new String[] {"NORM", "VIVO", "POP"},
-                indexOf(new String[] {"0", "1", "2"}, config.get("NX_COLOR_PROFILE"), 0),
+        String sharpMode = config.get("SHARPEN_MODE");
+        if (sharpMode == null) {
+            if ("1".equals(config.get("NX_SGSR"))) sharpMode = "sgsr";
+            else if ("1".equals(config.get("NX_FSR"))) sharpMode = "fsr";
+            else if ("1".equals(config.get("NX_CAS"))) sharpMode = "cas";
+            else sharpMode = "off";
+        }
+        addOptionRow(list, "Upscale / Sharpen", "Reescalado / Nitidez",
+                new String[] {"off", "cas", "fsr", "sgsr"},
+                new String[] {"OFF", "CAS", "FSR", "SGSR"},
+                new String[] {"NO", "CAS", "FSR", "SGSR"},
+                indexOf(new String[] {"off", "cas", "fsr", "sgsr"}, sharpMode, 0),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        Map<String, String> m = new LinkedHashMap<>();
+                        m.put("SHARPEN_MODE", val);
+                        m.put("NX_SGSR", "sgsr".equals(val) ? "1" : "0");
+                        m.put("NX_FSR", "fsr".equals(val) ? "1" : "0");
+                        m.put("NX_CAS", "cas".equals(val) ? "1" : "0");
+                        applyMap(m);
+                    }
+                });
+
+        addOptionRow(list, "Sharpen Strength", "Intensidad nitidez",
+                new String[] {"subtle", "med", "strong"},
+                new String[] {"LOW", "MED", "HIGH"},
+                new String[] {"SUAVE", "MED", "ALTA"},
+                indexOf(new String[] {"subtle", "med", "strong"}, config.get("SHARPEN_STRENGTH"), 1),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        Map<String, String> m = new LinkedHashMap<>();
+                        m.put("SHARPEN_STRENGTH", val);
+                        if ("subtle".equals(val)) {
+                            m.put("NX_CAS_STRENGTH", "0.42");
+                            m.put("NX_FSR_SHARP", "0.60");
+                            m.put("NX_SGSR_SHARP", "0.50");
+                        } else if ("strong".equals(val)) {
+                            m.put("NX_CAS_STRENGTH", "1.00");
+                            m.put("NX_FSR_SHARP", "0.00");
+                            m.put("NX_SGSR_SHARP", "1.45");
+                        } else {
+                            m.put("NX_CAS_STRENGTH", "0.72");
+                            m.put("NX_FSR_SHARP", "0.25");
+                            m.put("NX_SGSR_SHARP", "0.95");
+                        }
+                        applyMap(m);
+                    }
+                });
+
+        String cpRaw = config.get("NX_COLOR_PROFILE");
+        if ("1".equals(cpRaw) || "vivid".equals(cpRaw) || "pop".equals(cpRaw)) cpRaw = "2";
+        else if ("5".equals(cpRaw) || "cinema".equals(cpRaw) || "film35".equals(cpRaw) || "film".equals(cpRaw)) cpRaw = "10";
+        else if ("warm".equals(cpRaw) || "golden".equals(cpRaw) || "p4g".equals(cpRaw)) cpRaw = "4";
+        else if ("default".equals(cpRaw)) cpRaw = "0";
+        else if ("oled".equals(cpRaw)) cpRaw = "3";
+        else if ("natural".equals(cpRaw)) cpRaw = "6";
+        else if ("noir".equals(cpRaw)) cpRaw = "7";
+        else if ("p3r".equals(cpRaw) || "reload".equals(cpRaw)) cpRaw = "8";
+        else if ("shinkai".equals(cpRaw)) cpRaw = "9";
+        else if ("neon".equals(cpRaw)) cpRaw = "11";
+        else if ("duotone".equals(cpRaw)) cpRaw = "12";
+        else if ("trinitron".equals(cpRaw) || "trini".equals(cpRaw) || "crt".equals(cpRaw)) cpRaw = "13";
+        String[] cpValues = new String[] {"0", "3", "6", "2", "4", "8", "9", "11", "10", "7", "12", "13"};
+        addOptionGridRow(list, "Color Profile", "Perfil de color", 4,
+                cpValues,
+                new String[] {"STD", "OLED", "NAT", "POP",
+                        "P4G", "P3R", "SHINKAI", "NEON",
+                        "FILM 35", "NOIR", "DUOTONE", "TRINI"},
+                new String[] {"NORM", "OLED", "NAT", "POP",
+                        "P4G", "P3R", "SHINKAI", "NEON",
+                        "FILM 35", "NOIR", "DUOTONE", "TRINI"},
+                indexOf(cpValues, cpRaw, 0),
                 true, new OnPick() {
                     @Override
                     public void onPick(int idx, String val) {
@@ -744,6 +899,18 @@ public final class QuickMenuOverlay {
                     @Override
                     public void onPick(int idx, String val) {
                         applySingle("NX_ACHIEVEMENT_TOAST", val);
+                    }
+                });
+
+        addOptionRow(list, "Screenshot HUD", "HUD en capturas",
+                new String[] {"0", "1"},
+                new String[] {"SHOW", "HIDE"},
+                new String[] {"VER", "OCULTAR"},
+                indexOf(new String[] {"0", "1"}, config.get("NX_SCREENSHOT_NO_HUD"), 0),
+                true, new OnPick() {
+                    @Override
+                    public void onPick(int idx, String val) {
+                        applySingle("NX_SCREENSHOT_NO_HUD", val);
                     }
                 });
 
@@ -780,15 +947,21 @@ public final class QuickMenuOverlay {
         fDivLp.bottomMargin = dp(8);
         body.addView(fDiv, fDivLp);
 
+        final Runnable exitAction = new Runnable() {
+            @Override
+            public void run() {
+                showExitConfirm();
+            }
+        };
         TextView exitBtn = makeFooterButton(t("SALIR AL LANZADOR", "EXIT TO LAUNCHER"), false);
         exitBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                showExitConfirm();
+                exitAction.run();
             }
         });
         body.addView(exitBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)));
-        focusItems.add(new RowItem(exitBtn));
+        focusItems.add(new RowItem(exitBtn, false, exitAction));
 
         drawer.addView(body, new FrameLayout.LayoutParams(
                 drawerWidthPx, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1181,6 +1354,90 @@ public final class QuickMenuOverlay {
         return item;
     }
 
+    private RowItem addOptionGridRow(LinearLayout parent, String labelEn, String labelEs, int cols,
+                                     final String[] values, String[] labelsEn, String[] labelsEs,
+                                     int selected, boolean enabled, final OnPick onPick) {
+        final RowItem item = new RowItem(labelEn, labelEs, values, labelsEn, labelsEs, selected, enabled, onPick);
+        final int idxInList = focusItems.size();
+
+        LinearLayout row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(dp(6), dp(5), dp(4), dp(5));
+
+        TextView title = new TextView(activity);
+        title.setText(t(labelEs, labelEn));
+        title.setTextColor(P5Theme.PAPER_WHITE);
+        title.setTextSize(12f);
+        title.setTypeface(P5Theme.bodyRegular(), Typeface.BOLD);
+        title.setSingleLine(true);
+        title.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(4);
+        row.addView(title, tLp);
+
+        LinearLayout track = new LinearLayout(activity);
+        track.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(Color.rgb(23, 23, 31));
+        trackBg.setCornerRadius(dp(6));
+        track.setBackground(trackBg);
+        track.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+        String[] shownLabels = spanish ? labelsEs : labelsEn;
+        int numRows = (values.length + cols - 1) / cols;
+        for (int r = 0; r < numRows; r++) {
+            LinearLayout gridRow = new LinearLayout(activity);
+            gridRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < cols; c++) {
+                int i = r * cols + c;
+                if (i >= values.length) {
+                    View spacer = new View(activity);
+                    gridRow.addView(spacer, new LinearLayout.LayoutParams(0, dp(1), 1f));
+                    continue;
+                }
+                final int pickIdx = i;
+                TextView pv = new TextView(activity);
+                pv.setText(shownLabels[i]);
+                pv.setTextSize(9.5f);
+                pv.setTypeface(P5Theme.condensedBold(), Typeface.BOLD);
+                pv.setGravity(Gravity.CENTER);
+                pv.setSingleLine(true);
+                pv.setPadding(dp(4), dp(6), dp(4), dp(6));
+                pv.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!item.enabled || !isInteractive) return;
+                        focusIndex = idxInList;
+                        setItemSelection(item, pickIdx, true);
+                        refreshFocusVisuals(false);
+                    }
+                });
+                gridRow.addView(pv, new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                item.pillViews.add(pv);
+            }
+            LinearLayout.LayoutParams grLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (r > 0) grLp.topMargin = dp(2);
+            track.addView(gridRow, grLp);
+        }
+
+        row.addView(track, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        item.container = row;
+        item.titleView = title;
+        updateRowPills(item);
+        row.setAlpha(enabled ? 1.0f : 0.36f);
+
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rLp.bottomMargin = dp(2);
+        parent.addView(row, rLp);
+        focusItems.add(item);
+        return item;
+    }
+
     private TextView makeFooterButton(String text, boolean primary) {
         TextView tv = new TextView(activity);
         tv.setText(text);
@@ -1259,15 +1516,23 @@ public final class QuickMenuOverlay {
             } else if (item.isFooter && item.titleView != null) {
                 GradientDrawable bg = new GradientDrawable();
                 bg.setCornerRadius(dp(6));
-                bg.setColor(Color.rgb(22, 22, 30));
+                bg.setColor(item.isPrimaryBtn ? P5Theme.P5_RED : Color.rgb(22, 22, 30));
                 if (focused) {
                     bg.setStroke(dp(2), P5Theme.PAPER_WHITE);
-                } else {
+                } else if (!item.isPrimaryBtn) {
                     bg.setStroke(dp(1), Color.argb(180, 228, 0, 18));
                 }
                 item.titleView.setBackground(bg);
             }
         }
+    }
+
+    private void refreshQmShortcut() {
+        int[] sc = GamepadRemapper.parseShortcut(config.get(GamepadRemapper.KEY_SHORTCUT_QM), GamepadRemapper.DEFAULT_QM);
+        qmKeyA = sc[0];
+        qmKeyB = sc[1];
+        qmDownA = false;
+        qmDownB = false;
     }
 
     private void moveFocus(int delta) {
@@ -1298,7 +1563,7 @@ public final class QuickMenuOverlay {
         RowItem item = focusItems.get(focusIndex);
         if (!item.enabled) return;
         if (item.isFooter) {
-            showExitConfirm();
+            if (item.onAction != null) item.onAction.run();
         } else {
             cycleFocused(1);
         }
@@ -1307,24 +1572,24 @@ public final class QuickMenuOverlay {
     private boolean handleKey(KeyEvent e) {
         int code = e.getKeyCode();
         int act = e.getAction();
-        boolean isMinus = (code == KeyEvent.KEYCODE_BUTTON_SELECT || code == KeyEvent.KEYCODE_BUTTON_9);
-        boolean isPlus = (code == KeyEvent.KEYCODE_BUTTON_START || code == KeyEvent.KEYCODE_BUTTON_10
-                || code == KeyEvent.KEYCODE_BUTTON_MODE);
-        if (isMinus) {
-            minusDown = (act == KeyEvent.ACTION_DOWN);
-            if (minusDown && plusDown) {
-                animateClosed();
-                return true;
+        if (qmKeyA > 0) {
+            if (qmKeyB <= 0) {
+                if (code == qmKeyA) {
+                    if (act == KeyEvent.ACTION_DOWN) animateClosed();
+                    return true;
+                }
+            } else {
+                if (code == qmKeyA) {
+                    qmDownA = (act == KeyEvent.ACTION_DOWN);
+                    if (qmDownA && qmDownB) animateClosed();
+                    return true;
+                }
+                if (code == qmKeyB) {
+                    qmDownB = (act == KeyEvent.ACTION_DOWN);
+                    if (qmDownA && qmDownB) animateClosed();
+                    return true;
+                }
             }
-            return true;
-        }
-        if (isPlus) {
-            plusDown = (act == KeyEvent.ACTION_DOWN);
-            if (minusDown && plusDown) {
-                animateClosed();
-                return true;
-            }
-            return true;
         }
         if (act != KeyEvent.ACTION_DOWN) return false;
         switch (code) {

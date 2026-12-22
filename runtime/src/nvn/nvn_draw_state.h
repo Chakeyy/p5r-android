@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <utility>
 #include <vector>
 
@@ -197,6 +198,7 @@ void sets_abort_draw();
 void sets_invalidate_bound();
 void sets_invalidate_compute();
 void sets_invalidate_range(const uint8_t* p, uint64_t size);
+void set_refract_override(const GpuImage* target, VkImageView snap_view);
 void sets_log();
 // nvn_draw.cpp: `img` is a target of the open pass that a draw or clear of the pass wrote.
 bool pass_wrote(const GpuImage* img);
@@ -225,5 +227,9 @@ void trace_skin(bool indexed, const Cmd& c, const ShaderInfo* vs, const ShaderIn
 
 // True while a hotkey or trace_draws capture is active on the current replay frame.
 bool draw_trace_active();
+
+// Polled once per replay frame (or when L0 hotkey is armed) to gate per-draw trace/snap hooks.
+extern std::atomic<uint32_t> g_hotkey_trace_pending;
+bool draw_hooks_poll_frame(uint64_t cur_rf);
 
 }  // namespace nx::nvn::replay

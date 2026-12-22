@@ -49,6 +49,9 @@ uint32_t handle_texture(uint64_t handle, uint32_t* sampler) {
 
 namespace {
 
+const GpuImage* g_refract_override_img = nullptr;
+VkImageView g_refract_override_view = VK_NULL_HANDLE;
+
 int api_stage(ShaderStage s) { return s == ShaderStage::Fragment ? 1 : s == ShaderStage::Compute ? 5 : 0; }
 
 // The texture and sampler a handle names in the bound pools, looked up (texture_for without its cache).
@@ -1062,7 +1065,7 @@ struct ShaderTexBindingsSlot {
     uint64_t last_set2_gen = 0;
     uint64_t last_set2_serial = ~0ull;
 };
-constexpr size_t kShaderTexBuckets = 256;
+constexpr size_t kShaderTexBuckets = 512;
 static ShaderTexBindingsSlot s_sh_cache[kShaderTexBuckets][2];
 static ShaderTexBindingsSlot* s_active_sh_slot = nullptr;
 
@@ -1118,6 +1121,9 @@ constexpr size_t kPush0CacheSlots = 16;
 static Push0CacheSlot s_push0_cache[kPush0CacheSlots];
 static uint64_t s_push0_seq = 1;
 static size_t s_push0_next = 0;
+static size_t s_push0_valid = 0;
+static uint64_t s_push0_ver_gen = 0, s_push0_ver_inval = 0, s_push0_ver_sh = 0;
+static uint32_t s_push0_ver_uv0 = 0, s_push0_ver_uv1 = 0, s_push0_ver_sv0 = 0, s_push0_ver_sv1 = 0;
 
 inline uint64_t ubo_bloom_bit(const uint8_t* p) {
     const uintptr_t pg = reinterpret_cast<uintptr_t>(p) >> 16;
@@ -1367,7 +1373,7 @@ void resolve_sets(const ProgramLayout& layout) {
             }
         }
     }
-    if (d.sets[2] != VK_NULL_HANDLE) {
+    if (d.sets[2] != VK_NULL_HANDLE && !g_refract_override_img) {
         s_last_set2 = d.sets[2];
         s_last_set2_layout = layout.sets[2];
         s_last_set2_gen = g_set_generation;
@@ -1388,6 +1394,11 @@ void resolve_sets(const ProgramLayout& layout) {
 }
 
 }  // namespace
+
+void set_refract_override(const GpuImage* target, VkImageView snap_view) {
+    g_refract_override_img = target;
+    g_refract_override_view = target ? snap_view : VK_NULL_HANDLE;
+}
 
 std::vector<WriteBack>& separate_write_backs() { return g_write_backs; }
 
@@ -1501,29 +1512,30 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     bool set0_fast_skip = false;
     bool set0_cacheable = push0_ver_eligible;
     if (push0_ver_eligible) {
-        const ShaderInfo* psh0 = shaders[0];
-        const ShaderInfo* psh1 = shaders.size() == 2 ? shaders[1] : nullptr;
-        const size_t pn = shaders.size();
         const uint32_t uv0 = g_uniform_state_version[0];
         const uint32_t uv1 = g_uniform_state_version[1];
         const uint32_t sv0 = g_storage_state_version[0];
         const uint32_t sv1 = g_storage_state_version[1];
-        for (size_t pi = 0; pi < kPush0CacheSlots; pi++) {
-            const Push0CacheSlot& ps = s_push0_cache[pi];
-            if (ps.count > 0 && ps.cur_gen == cur_gen && ps.inval_epoch == cur_inval &&
-                ps.sh_epoch == cur_sh_epoch && ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 &&
-                ps.layout0 == layout.sets[0] && ps.uver0 == uv0 && ps.uver1 == uv1 &&
-                ps.sver0 == sv0 && ps.sver1 == sv1 &&
-                ps.vw == vw && ps.vh == vh && ps.scale == scale) {
-                d.push0_count = ps.count;
-                d.push0_cache_seq = ps.seq;
-                for (uint32_t k = 0; k < ps.count; k++) {
-                    d.push0_bufs[k] = ps.bufs[k];
-                    d.push0_writes[k].dstBinding = ps.bindings[k];
-                    d.push0_writes[k].descriptorType = ps.types[k];
+        if (s_push0_valid > 0 && s_push0_ver_gen == cur_gen && s_push0_ver_inval == cur_inval &&
+            s_push0_ver_sh == cur_sh_epoch && s_push0_ver_uv0 == uv0 && s_push0_ver_uv1 == uv1 &&
+            s_push0_ver_sv0 == sv0 && s_push0_ver_sv1 == sv1) {
+            const ShaderInfo* psh0 = shaders[0];
+            const ShaderInfo* psh1 = shaders.size() == 2 ? shaders[1] : nullptr;
+            const size_t pn = shaders.size();
+            for (size_t pi = 0; pi < s_push0_valid; pi++) {
+                const Push0CacheSlot& ps = s_push0_cache[pi];
+                if (ps.count > 0 && ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 &&
+                    ps.layout0 == layout.sets[0] && ps.vw == vw && ps.vh == vh && ps.scale == scale) {
+                    d.push0_count = ps.count;
+                    d.push0_cache_seq = ps.seq;
+                    for (uint32_t k = 0; k < ps.count; k++) {
+                        d.push0_bufs[k] = ps.bufs[k];
+                        d.push0_writes[k].dstBinding = ps.bindings[k];
+                        d.push0_writes[k].descriptorType = ps.types[k];
+                    }
+                    set0_fast_skip = true;
+                    break;
                 }
-                set0_fast_skip = true;
-                break;
             }
         }
     }
@@ -1643,6 +1655,9 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             g_storage_state_version[1]++;
         }
     }
+    const uint64_t hoisted_max_pad = pad_min(0x10000);
+    const bool hoisted_pad_ubo = (hoisted_max_pad != 16) || mali_legacy_ubo_pad();
+    if (!(set0_fast_skip && set1_fast_skip))
     for (const ShaderInfo* s : shaders) {
         int st = api_stage(s->stage);
         for (const DescriptorBinding& b : s->refl.bindings) {
@@ -1675,11 +1690,9 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 case NvnSource::UniformBlock:
                 case NvnSource::UniformAsStorage: {
                     const Range& r = b.nvn.index >= 0 && b.nvn.index < 18 ? g_state.uniforms[st][b.nvn.index] : Range{};
-                    const uint64_t max_pad = pad_min(0x10000);
-                    const bool pad_ubo = (max_pad != 16) || mali_legacy_ubo_pad();
-                    const bool dyn_ubo = pad_ubo && b.set == 0 && b.binding < 64 &&
+                    const bool dyn_ubo = hoisted_pad_ubo && b.set == 0 && b.binding < 64 &&
                                          ((s->masks_known ? s->dynamic_uniforms : dynamic_uniform_bindings(s)) >> b.binding & 1);
-                    const uint64_t want_min = pad_ubo ? (dyn_ubo ? 0x10000 : 0x1000) : 16;
+                    const uint64_t want_min = hoisted_pad_ubo ? (dyn_ubo ? 0x10000 : 0x1000) : 16;
                     const size_t ac_base = ((r.address >> 4) ^ (r.address >> 12)) & (kAddrUboCacheSlots - 1);
                     if (shared && st < 2 && b.nvn.index >= 0 && b.nvn.index < 18 && r.address) {
                         SlotBufferCache& slot = s_ubo_cache[st][b.nvn.index];
@@ -1754,7 +1767,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
                 }
                 case NvnSource::StorageBuffer: {
                     const Range& r = b.nvn.index >= 0 && b.nvn.index < 16 ? g_state.storage[st][b.nvn.index] : Range{};
-                    const uint64_t want_min = pad_min(0x10000);
+                    const uint64_t want_min = hoisted_max_pad;
                     const size_t sc_base = ((r.address >> 4) ^ (r.address >> 12)) & (kAddrSsboCacheSlots - 1);
                     if (shared && s->stage != ShaderStage::Compute && st < 2 && b.nvn.index >= 0 && b.nvn.index < 16 && r.address) {
                         SlotBufferCache& slot = s_ssbo_cache[st][b.nvn.index];
@@ -1919,17 +1932,42 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         const ShaderInfo* psh0 = shaders[0];
         const ShaderInfo* psh1 = shaders.size() == 2 ? shaders[1] : nullptr;
         const size_t pn = shaders.size();
-        size_t put_idx = kPush0CacheSlots;
-        for (size_t pi = 0; pi < kPush0CacheSlots; pi++) {
-            const Push0CacheSlot& ps = s_push0_cache[pi];
-            if (ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 && ps.layout0 == layout.sets[0]) {
-                put_idx = pi;
-                break;
+        const uint32_t uv0 = g_uniform_state_version[0];
+        const uint32_t uv1 = g_uniform_state_version[1];
+        const uint32_t sv0 = g_storage_state_version[0];
+        const uint32_t sv1 = g_storage_state_version[1];
+        const bool same_ver = (s_push0_valid > 0 && s_push0_ver_gen == cur_gen && s_push0_ver_inval == cur_inval &&
+                               s_push0_ver_sh == cur_sh_epoch && s_push0_ver_uv0 == uv0 && s_push0_ver_uv1 == uv1 &&
+                               s_push0_ver_sv0 == sv0 && s_push0_ver_sv1 == sv1);
+        size_t put_idx = 0;
+        if (!same_ver) {
+            s_push0_ver_gen = cur_gen;
+            s_push0_ver_inval = cur_inval;
+            s_push0_ver_sh = cur_sh_epoch;
+            s_push0_ver_uv0 = uv0;
+            s_push0_ver_uv1 = uv1;
+            s_push0_ver_sv0 = sv0;
+            s_push0_ver_sv1 = sv1;
+            s_push0_valid = 1;
+            s_push0_next = 1;
+            put_idx = 0;
+        } else {
+            put_idx = kPush0CacheSlots;
+            for (size_t pi = 0; pi < s_push0_valid; pi++) {
+                const Push0CacheSlot& ps = s_push0_cache[pi];
+                if (ps.n_sh == pn && ps.sh0 == psh0 && ps.sh1 == psh1 && ps.layout0 == layout.sets[0]) {
+                    put_idx = pi;
+                    break;
+                }
             }
-        }
-        if (put_idx == kPush0CacheSlots) {
-            put_idx = s_push0_next;
-            s_push0_next = (s_push0_next + 1) & (kPush0CacheSlots - 1);
+            if (put_idx == kPush0CacheSlots) {
+                if (s_push0_valid < kPush0CacheSlots) {
+                    put_idx = s_push0_valid++;
+                } else {
+                    put_idx = s_push0_next;
+                    s_push0_next = (s_push0_next + 1) & (kPush0CacheSlots - 1);
+                }
+            }
         }
         Push0CacheSlot& dst = s_push0_cache[put_idx];
         dst.sh0 = psh0;
@@ -1939,10 +1977,10 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
         dst.cur_gen = cur_gen;
         dst.inval_epoch = cur_inval;
         dst.sh_epoch = cur_sh_epoch;
-        dst.uver0 = g_uniform_state_version[0];
-        dst.uver1 = g_uniform_state_version[1];
-        dst.sver0 = g_storage_state_version[0];
-        dst.sver1 = g_storage_state_version[1];
+        dst.uver0 = uv0;
+        dst.uver1 = uv1;
+        dst.sver0 = sv0;
+        dst.sver1 = sv1;
         dst.vw = vw;
         dst.vh = vh;
         dst.scale = scale;
@@ -2015,7 +2053,7 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
     const bool set2_hit_slot = (s_active_sh_slot && s_active_sh_slot->last_set2 != VK_NULL_HANDLE &&
                                 s_active_sh_slot->last_set2_layout == layout.sets[2] &&
                                 s_active_sh_slot->last_set2_gen == g_set_generation);
-    if (cached && !every_set && !t_bindings.empty() && !draw_slow(kSlowScratch) &&
+    if (cached && !every_set && !t_bindings.empty() && !draw_slow(kSlowScratch) && !g_refract_override_img &&
         t.set2_unchanged && (set2_hit_slot || set2_hit_global)) {
         d.sets[2] = set2_hit_slot ? s_active_sh_slot->last_set2 : s_last_set2;
     } else {
@@ -2025,9 +2063,13 @@ void build_sets(VkCommandBuffer cb, const std::vector<const ShaderInfo*>& shader
             ResolvedTexture& r = t_resolved[k];
             VkDescriptorImageInfo ii{};
             GpuImage* cur = set2_reuse_on() && r.texture ? (r.gpu_image ? r.gpu_image : image_of(r.texture)) : nullptr;
+            GpuImage* ov_img = cur ? cur : (g_refract_override_img && r.texture ? (r.gpu_image ? r.gpu_image : image_of(r.texture)) : nullptr);
             const VkImageLayout want_now = cur ? (cur->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                                                : VK_IMAGE_LAYOUT_UNDEFINED;
-            if (cur && r.ready_cached && r.vk_view != VK_NULL_HANDLE && r.vk_image == cur->image &&
+            if (g_refract_override_img && g_refract_override_view != VK_NULL_HANDLE && ov_img == g_refract_override_img) {
+                ii.imageView = g_refract_override_view;
+                ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            } else if (cur && r.ready_cached && r.vk_view != VK_NULL_HANDLE && r.vk_image == cur->image &&
                 r.vk_view_serial == vf_ser && cur->layout == want_now) {
                 ii.imageView = r.vk_view;
                 ii.imageLayout = want_now;
@@ -2109,6 +2151,7 @@ struct BoundSets {
     uint32_t push0_count = 0;
     uint64_t push0_cache_seq = 0;
     uint32_t push0_bindings[32] = {};
+    VkDescriptorType push0_types[32] = {};
     VkDescriptorBufferInfo push0_bufs[32] = {};
 };
 BoundSets g_bound_sets[2] = {};  // 0: graphics, 1: compute
@@ -2169,29 +2212,70 @@ void bind_sets(VkCommandBuffer cb, VkPipelineBindPoint point, const ProgramLayou
     }
 
     if (d.push_set0 && d.push0_count > 0) {
+        static const bool push_delta_on = [] {
+            const char* e = std::getenv("NX_PUSH_DELTA");
+            return !(e && e[0] == '0');
+        }();
         bool push_same = (d.push0_cache_seq != 0 && b.push0_cache_seq == d.push0_cache_seq &&
                           b.push0_count == d.push0_count);
+        VkWriteDescriptorSet delta_writes[32];
+        uint32_t delta_count = 0;
+        bool delta_valid = false;
         if (!push_same && b.push0_count == d.push0_count) {
-            push_same = true;
+            delta_valid = push_delta_on;
             for (uint32_t i = 0; i < d.push0_count; i++) {
                 if (b.push0_bindings[i] != d.push0_writes[i].dstBinding ||
-                    b.push0_bufs[i].buffer != d.push0_bufs[i].buffer ||
-                    b.push0_bufs[i].offset != d.push0_bufs[i].offset ||
-                    b.push0_bufs[i].range != d.push0_bufs[i].range) {
-                    push_same = false;
+                    b.push0_types[i] != d.push0_writes[i].descriptorType) {
+                    delta_valid = false;
+                    delta_count = d.push0_count;
                     break;
                 }
+                if (b.push0_bufs[i].buffer != d.push0_bufs[i].buffer ||
+                    b.push0_bufs[i].offset != d.push0_bufs[i].offset ||
+                    b.push0_bufs[i].range != d.push0_bufs[i].range) {
+                    delta_writes[delta_count++] = d.push0_writes[i];
+                    b.push0_bufs[i] = d.push0_bufs[i];
+                }
             }
+            if (delta_count == 0) push_same = true;
         }
         if (!push_same) {
-            vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, d.push0_count, d.push0_writes);
-            if (gpu_profile_on()) gpu_profile_count(2);
-            b.push0_count = d.push0_count;
-            b.push0_cache_seq = d.push0_cache_seq;
-            for (uint32_t i = 0; i < d.push0_count; i++) {
-                b.push0_bindings[i] = d.push0_writes[i].dstBinding;
-                b.push0_bufs[i] = d.push0_bufs[i];
+            if (delta_valid && delta_count < d.push0_count) {
+                vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, delta_count, delta_writes);
+                b.push0_cache_seq = d.push0_cache_seq;
+            } else {
+                bool used_tmpl = false;
+                if (layout.push_template != VK_NULL_HANDLE && d.push0_count == layout.push_tmpl_count) {
+                    VkDescriptorBufferInfo tmpl_bufs[32];
+                    uint32_t mapped = 0;
+                    for (uint32_t i = 0; i < d.push0_count; i++) {
+                        const uint32_t bind = d.push0_writes[i].dstBinding;
+                        if (bind < 64u) {
+                            const uint8_t s = layout.push_tmpl_slot[bind];
+                            if (s < 32u) {
+                                tmpl_bufs[s] = d.push0_bufs[i];
+                                mapped++;
+                            }
+                        }
+                    }
+                    if (mapped == layout.push_tmpl_count) {
+                        vk_cmd_push_descriptor_set_with_template()(cb, layout.push_template, layout.layout, 0,
+                                                                   tmpl_bufs);
+                        used_tmpl = true;
+                    }
+                }
+                if (!used_tmpl) {
+                    vk_cmd_push_descriptor_set()(cb, point, layout.layout, 0, d.push0_count, d.push0_writes);
+                }
+                b.push0_count = d.push0_count;
+                b.push0_cache_seq = d.push0_cache_seq;
+                for (uint32_t i = 0; i < d.push0_count; i++) {
+                    b.push0_bindings[i] = d.push0_writes[i].dstBinding;
+                    b.push0_types[i] = d.push0_writes[i].descriptorType;
+                    b.push0_bufs[i] = d.push0_bufs[i];
+                }
             }
+            if (gpu_profile_on()) gpu_profile_count(2);
             g_sets_bound++;
         } else {
             if (d.push0_cache_seq != 0) b.push0_cache_seq = d.push0_cache_seq;
@@ -2465,11 +2549,34 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
     std::vector<ResolvedTexture>& t_resolved = t.active_resolved();
 
     uint32_t out = s_cached_need_break;
+    if (__builtin_expect(t_bindings.empty() && out == 0, 0)) {
+        t.same_shader_as_last = shaders_same;
+        t.set2_unchanged = true;
+        if (cs_ptr) {
+            cs_ptr->tex_pool = g_state.texture_pool;
+            cs_ptr->smp_pool = g_state.sampler_pool;
+            cs_ptr->biased = biased;
+            cs_ptr->submit_gen = g_set_generation;
+            cs_ptr->handle_gen = g_handle_sync_serial;
+            cs_ptr->vf_serial = vf_ser;
+            cs_ptr->all_fast_ready = true;
+            cs_ptr->checked_submit_ns = submit_ns;
+            cs_ptr->checked_pass_ser = pass_ser;
+            cs_ptr->checked_pass_wrt = pass_wrt;
+        }
+        s_cached_all_fast_ready = true;
+        s_cached_fast_ready_frame = cur_frame_id;
+        s_cached_tex_version = g_tex_state_version;
+        s_cached_pass_serial = pass_ser;
+        s_cached_pass_written = pass_wrt;
+        s_cached_vf_serial = vf_ser;
+        return 0;
+    }
     const bool history_ok = shaders_same ? (pools_same && !biased_changed && (!cs_ptr || slot_history_valid)) : slot_history_valid;
 
     // Fast path when this shader slot was already verified all_fast_ready in this exact same render pass & submit:
     // If every bound texture handle matches cs_ptr->handles[k], no texture readiness, layout, or pass_wrote state can have changed!
-    if (reuse && history_ok && cs_ptr && cs_ptr->all_fast_ready && out == 0 && pass_open() &&
+    if (reuse && history_ok && !g_refract_override_img && cs_ptr && cs_ptr->all_fast_ready && out == 0 && pass_open() &&
         cs_ptr->checked_submit_ns == submit_ns &&
         cs_ptr->checked_pass_ser == pass_ser &&
         cs_ptr->checked_pass_wrt == pass_wrt &&
@@ -2514,7 +2621,14 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
     const size_t n_tb = t_bindings.size();
     const bool use_batch = (n_tb > 1 && n_tb <= 32);
     if (use_batch) {
-        bool any_need = !history_ok;
+        uint64_t miss_handles[32];
+        size_t n_miss = 0;
+        const bool mark_synced = (t_replay_mark != 0 && t_replay_mark == g_handle_mark &&
+                                  g_bound_tex_bank != nullptr && g_bound_tex_pool == g_state.texture_pool &&
+                                  g_bound_smp_bank != nullptr && g_bound_smp_pool == g_state.sampler_pool);
+        const uint64_t hgen = g_handle_generation;
+        const uint64_t tpool = g_state.texture_pool;
+        const uint64_t spool = g_state.sampler_pool;
         for (size_t k = 0; k < n_tb; k++) {
             auto [s, b] = t_bindings[k];
             int st = api_stage(s->stage);
@@ -2528,9 +2642,22 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
                     handle = *reinterpret_cast<const uint32_t*>(p + b->nvn.word * 4);
             }
             batch_handles[k] = handle;
-            if (handle != t_handles[k]) any_need = true;
+            if (handle != t_handles[k] || !history_ok) {
+                bool slot_hit = false;
+                if (mark_synced && handle != 0) {
+                    uint32_t sid = 0;
+                    const uint32_t tid = handle_texture(handle, &sid);
+                    slot_hit = (tid < g_bound_tex_bank->slots.size() &&
+                                g_bound_tex_bank->slots[tid].generation == hgen &&
+                                g_bound_tex_bank->slots[tid].pool == tpool) &&
+                               (sid < g_bound_smp_bank->slots.size() &&
+                                g_bound_smp_bank->slots[sid].generation == hgen &&
+                                g_bound_smp_bank->slots[sid].pool == spool);
+                }
+                if (!slot_hit && n_miss < 32) miss_handles[n_miss++] = handle;
+            }
         }
-        if (any_need) prefill_handle_slots_batch(batch_handles, n_tb);
+        if (n_miss > 0) prefill_handle_slots_batch(miss_handles, n_miss);
     }
 
     for (size_t k = 0; k < n_tb; k++) {
@@ -2651,7 +2778,11 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
             // was rendered stored first: a fresh pass. SetRenderTargets used to end every pass, which did this by chance
             // (docs/nvn/DEBUG.md #35). Only when a draw of this pass wrote it (pass_wrote, nvn_draw.cpp).
             // These need sampled_view's transition (and pending clear) in build_sets: never the cached view.
-            if (img && img->rendered && pass_wrote(img)) out |= kNeedBreak, any_changed = true, r.ready_cached = false, all_fast_ready = false;
+            const bool refract_overridden =
+                (g_refract_override_img && g_refract_override_view != VK_NULL_HANDLE && img == g_refract_override_img);
+            if (img && img->rendered && pass_wrote(img) && !refract_overridden)
+                out |= kNeedBreak, any_changed = true, r.ready_cached = false, all_fast_ready = false;
+            if (refract_overridden) any_changed = true, r.ready_cached = false, all_fast_ready = false;
             if (clears_pending_image(img)) out |= kNeedBreak | kSampledPending, any_changed = true, r.ready_cached = false, all_fast_ready = false;
             if (img) {
                 VkImageLayout want_layout = img->rendered ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -2675,7 +2806,7 @@ uint32_t gather_textures(const std::vector<const ShaderInfo*>& shaders) {
         if (cs_ptr) cs_ptr->last_set2 = VK_NULL_HANDLE;
     }
     t.same_shader_as_last = shaders_same;
-    t.set2_unchanged = reuse && !any_changed && (shaders_same || has_valid_slot_set2) && !(out & (kNeedBreak | kSampledPending));
+    t.set2_unchanged = reuse && !any_changed && !g_refract_override_img && (shaders_same || has_valid_slot_set2) && !(out & (kNeedBreak | kSampledPending));
     if (cs_ptr) {
         cs_ptr->tex_pool = g_state.texture_pool;
         cs_ptr->smp_pool = g_state.sampler_pool;

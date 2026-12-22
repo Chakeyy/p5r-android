@@ -4,10 +4,13 @@
 // inline uniform updates (UpdateUniformBuffer, which invalidates what it overlaps) and compute results (ranges a
 // dispatch writes are read from their written copy, nvn_written.cpp, and invalidated here): a copy made once can
 // serve every later draw of the submit that binds the same bytes.
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +54,12 @@ const uint8_t* g_large_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 const uint8_t* g_large_hi = nullptr;
 uint64_t g_saved = 0, g_copied = 0;
 uint64_t g_subrange_hits = 0, g_subrange_saved = 0;
+struct TraceUpload {
+    uint8_t kind;
+    const uint8_t* p;
+    uint64_t size;
+};
+std::vector<TraceUpload> g_trace_uploads;
 
 bool subrange_dedup_on() {
     static const bool on = [] {
@@ -236,6 +245,8 @@ Upload dedup_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t a
     }
     u = upload_alloc(padded, align);
     plat::fast_memcpy(u.ptr, p, size);
+    if (__builtin_expect(draw_trace_active(), 0))
+        g_trace_uploads.push_back({uint8_t(g_upload_kind < kUploadKinds ? g_upload_kind : kUploadOther), p, padded});
     if (padded > size) std::memset(u.ptr + size, 0, padded - size);
     if (upload_stats_on()) count_copy(p, size);
     record_entry(u);
@@ -247,6 +258,57 @@ uint64_t dedup_generation() { return g_generation; }
 uint64_t dedup_inval_epoch() { return s_dedup_inval; }
 
 void dedup_reset() {
+    if (__builtin_expect(!g_trace_uploads.empty(), 0)) {
+        uint64_t by_kind[kUploadKinds] = {};
+        struct Key {
+            uint8_t kind;
+            uint64_t p;
+            uint64_t size;
+            bool operator==(const Key& o) const { return kind == o.kind && p == o.p && size == o.size; }
+        };
+        struct KeyHash {
+            size_t operator()(const Key& k) const noexcept {
+                uint64_t h = k.p ^ (k.size * 0x9E3779B97F4A7C15ull) ^ uint64_t(k.kind);
+                return size_t(h ^ (h >> 32));
+            }
+        };
+        std::unordered_map<Key, uint32_t, KeyHash> counts;
+        counts.reserve(g_trace_uploads.size());
+        for (const TraceUpload& tu : g_trace_uploads) {
+            if (tu.kind < kUploadKinds) by_kind[tu.kind] += tu.size;
+            counts[Key{tu.kind, uint64_t(reinterpret_cast<uintptr_t>(tu.p)), tu.size}]++;
+        }
+        struct Row {
+            uint8_t kind;
+            uint64_t p;
+            uint64_t size;
+            uint32_t count;
+            uint64_t total;
+        };
+        std::vector<Row> rows;
+        rows.reserve(counts.size());
+        for (const auto& kv : counts)
+            rows.push_back({kv.first.kind, kv.first.p, kv.first.size, kv.second,
+                            kv.first.size * uint64_t(kv.second)});
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.total > b.total; });
+        std::string line;
+        char hdr[160];
+        std::snprintf(hdr, sizeof hdr, "oth=%.2fMB vtx=%.2fMB idx=%.2fMB blk=%.2fMB |",
+                      double(by_kind[kUploadOther]) / 1e6, double(by_kind[kUploadVertex]) / 1e6,
+                      double(by_kind[kUploadIndex]) / 1e6, double(by_kind[kUploadBlock]) / 1e6);
+        line += hdr;
+        const size_t top_n = std::min<size_t>(rows.size(), 12);
+        for (size_t i = 0; i < top_n; i++) {
+            const Row& r = rows[i];
+            char b[128];
+            std::snprintf(b, sizeof b, " k=%u p=0x%llx sz=%llu x%u(%.0fKB)",
+                          unsigned(r.kind), (unsigned long long)r.p, (unsigned long long)r.size,
+                          r.count, double(r.total) / 1024.0);
+            line += b;
+        }
+        log("td: upload-top: %s", line.c_str());
+        g_trace_uploads.clear();
+    }
     ensure_page_buckets_init();
     for (uint16_t b : g_touched_buckets) g_page_head[b] = -1;
     g_touched_buckets.clear();

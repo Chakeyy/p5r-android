@@ -166,6 +166,15 @@ public class Launcher extends Activity {
     private TextView saveSub;
     private TextView saveBackupSub;
     private TextView achDataSub;
+    private TextView fpsStyleSub;
+    private View fpsStyleRow;
+    private TextView achStyleSub;
+    private View achStyleRow;
+    private TextView touchStyleSub;
+    private View touchStyleRow;
+    private TextView stickVibSub;
+    private TextView dartsMotionSub;
+    private TextView gamepadRemapSub;
     private TextView driverSub;
     private TextView cacheSub;
     private TextView pakSub;
@@ -681,16 +690,8 @@ public class Launcher extends Activity {
         }
     }
 
-    @SuppressWarnings("deprecation")
     private void hideSystemBars() {
-        View decor = getWindow().getDecorView();
-        decor.setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                        | View.SYSTEM_UI_FLAG_FULLSCREEN);
+        QuickMenuOverlay.applyImmersive(getWindow());
     }
 
     private void initOptions() {
@@ -718,11 +719,11 @@ public class Launcher extends Activity {
                 new String[] {"720P", "1080P"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "SHARPEN_MODE",
                 "Nitidez y reescalado", "Sharpening & Upscaling",
-                "Hace la imagen mas nitida: CAS realza detalles; FSR 1.0 mejora resoluciones bajas",
-                "Makes the picture sharper: CAS adds crisp detail; FSR 1.0 improves lower resolutions",
-                new String[] {"off", "cas", "fsr"},
-                new String[] {"NO", "CAS", "FSR 1.0"},
-                new String[] {"OFF", "CAS", "FSR 1.0"}, 0, false));
+                "Realza nitidez y reescala 3D sin afectar menus: CAS, FSR 1.0 o SGSR (mejor para 540p/720p)",
+                "Sharpens detail and upscales 3D pre-HUD: CAS, FSR 1.0, or SGSR (best for 540p/720p)",
+                new String[] {"off", "cas", "fsr", "sgsr"},
+                new String[] {"NO", "CAS", "FSR 1.0", "SGSR"},
+                new String[] {"OFF", "CAS", "FSR 1.0", "SGSR"}, 0, false));
         options.add(new Option(TAB_DISPLAY, "SHARPEN_STRENGTH",
                 "Intensidad de nitidez", "Sharpening Strength",
                 "Controla que tan fuerte se aplica el efecto de nitidez",
@@ -741,9 +742,13 @@ public class Launcher extends Activity {
                 "Perfil de color", "Color Profile",
                 "Realza la intensidad del color y el contraste sin afectar los FPS",
                 "Boosts color richness and contrast with zero performance cost",
-                new String[] {"0", "1", "2"},
-                new String[] {"NORMAL", "VÍVIDO", "P5 POP"},
-                new String[] {"DEFAULT", "VIVID", "P5 POP"}, 0, false));
+                new String[] {"0", "3", "6", "2", "4", "8", "9", "11", "10", "7", "12", "13"},
+                new String[] {"NORMAL", "OLED Negro Puro", "NATURAL sRGB", "P5 POP",
+                        "P4G Dorado", "P3R Reload", "SHINKAI Día", "NEON Cyber",
+                        "FILM 35mm", "NOIR Rojo", "DUOTONE Tinta", "TRINITRON CRT"},
+                new String[] {"DEFAULT", "OLED True Black", "NATURAL sRGB", "P5 POP",
+                        "P4G Golden", "P3R Reload", "SHINKAI Daylight", "NEON Cyber",
+                        "FILM 35mm", "NOIR Red", "DUOTONE Ink", "TRINITRON CRT"}, 0, true));
         options.add(new Option(TAB_DISPLAY, "NX_ULTRAWIDE",
                 "Pantalla ancha real (Hor+)", "True Widescreen (Hor+)",
                 "Amplia la vista de la camara para llenar pantallas anchas (20:9 / 21:9) sin recortar",
@@ -918,6 +923,27 @@ public class Launcher extends Activity {
                 new String[] {"25", "50", "75", "100"},
                 new String[] {"25%", "50%", "75%", "100%"},
                 new String[] {"25%", "50%", "75%", "100%"}, 3, false));
+        options.add(new Option(TAB_CONTROLS, "NX_SCREENSHOT_BTN",
+                "Botón de captura en pantalla", "On-Screen Screenshot Button",
+                "Agrega un boton de camara editable en Editar Diseno; guarda PNG en Pictures/Persona 5 Royal",
+                "Adds a movable camera button (customize in Edit Layout); saves PNGs to Pictures/Persona 5 Royal",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_SCREENSHOT_FPS",
+                "Incluir FPS en capturas", "Include FPS in Screenshots",
+                "Dibuja el contador de rendimiento activo dentro de las capturas guardadas",
+                "Includes the active FPS performance counter inside saved screenshots",
+                new String[] {"0", "1"},
+                new String[] {"NO", "SÍ"},
+                new String[] {"OFF", "ON"}, 0, false));
+        options.add(new Option(TAB_CONTROLS, "NX_SCREENSHOT_NO_HUD",
+                "Ocultar HUD en capturas", "Hide HUD in Screenshots",
+                "Captura solo el mundo 3D sin la interfaz 2D (vuelve a normal en pantallas 2D/menus)",
+                "Captures only the 3D world without the 2D HUD (auto-falls back on 2D/menu screens)",
+                new String[] {"0", "1"},
+                new String[] {"VER", "OCULTAR"},
+                new String[] {"SHOW", "HIDE"}, 0, false));
         options.add(new Option(TAB_FILES, "NX_ENABLE_LOG",
                 "Registro de depuración (nx.log)", "Debug Logging (nx.log)",
                 "Guarda un archivo de diagnostico mientras juegas para reportar errores (los cierres siempre se guardan)",
@@ -1405,9 +1431,46 @@ public class Launcher extends Activity {
                 if ("NX_FPS_CAP".equals(o.key)) curSub = 0;
                 else if ("GRAPHICS".equals(o.key)) curSub = 1;
                 else if ("NX_FPS_MODE".equals(o.key)) curSub = 2;
+                // Sub-options tucked cleanly into the Overlay Appearance / Popup Style & Sound modals
+                if ("NX_FPS_POS".equals(o.key) || "NX_FPS_SIZE".equals(o.key) || "NX_FPS_BG".equals(o.key)
+                        || "NX_ACH_TOAST_SIZE".equals(o.key) || "NX_ACH_TOAST_POS".equals(o.key)
+                        || "NX_ACH_TOAST_SFX".equals(o.key) || "NX_ACH_TOAST_VOL".equals(o.key)) {
+                    continue;
+                }
             }
             int before = list.getChildCount();
             addOptionRow(list, o);
+            if (tab == TAB_PERFORMANCE && "NX_FPS_MODE".equals(o.key)) {
+                int sIdx = list.getChildCount();
+                fpsStyleSub = addActionRow(list,
+                        t("Estilo del contador FPS", "Overlay Appearance"),
+                        "",
+                        t("AJUSTAR", "CUSTOMIZE"),
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                showOptionGroupDialog(
+                                        t("Estilo del contador FPS", "Overlay Appearance"),
+                                        new String[] {"NX_FPS_POS", "NX_FPS_SIZE", "NX_FPS_BG"});
+                            }
+                        }, null, null, false);
+                if (list.getChildCount() > sIdx) fpsStyleRow = list.getChildAt(sIdx);
+            } else if (tab == TAB_PERFORMANCE && "NX_ACHIEVEMENT_TOAST".equals(o.key)) {
+                int sIdx = list.getChildCount();
+                achStyleSub = addActionRow(list,
+                        t("Estilo y sonido de avisos", "Popup Style & Sound"),
+                        "",
+                        t("AJUSTAR", "CUSTOMIZE"),
+                        new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                showOptionGroupDialog(
+                                        t("Estilo y sonido de avisos", "Popup Style & Sound"),
+                                        new String[] {"NX_ACH_TOAST_POS", "NX_ACH_TOAST_SIZE", "NX_ACH_TOAST_SFX", "NX_ACH_TOAST_VOL"});
+                            }
+                        }, null, null, false);
+                if (list.getChildCount() > sIdx) achStyleRow = list.getChildAt(sIdx);
+            }
             tagSubTabFrom(list, before, curSub);
         }
         tabLists[tab] = list;
@@ -1454,12 +1517,86 @@ public class Launcher extends Activity {
                 }, null, null, true);
         tagSubTabFrom(list, before, 0);
 
+        int touchGrpStart = list.getChildCount();
+        int tsIdx = list.getChildCount();
+        touchStyleSub = addActionRow(list,
+                t("Apariencia de controles", "Touch Appearance"),
+                "",
+                t("AJUSTAR", "CUSTOMIZE"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showOptionGroupDialog(
+                                t("Apariencia de controles", "Touch Appearance"),
+                                new String[] {"NX_TOUCH_HIDE", "NX_TOUCH_SIZE", "NX_TOUCH_OPACITY"});
+                    }
+                }, null, null, false);
+        if (list.getChildCount() > tsIdx) touchStyleRow = list.getChildAt(tsIdx);
+
+        stickVibSub = addActionRow(list,
+                t("Palanca, cámara y vibración", "Stick, Camera & Vibration"),
+                "",
+                t("AJUSTAR", "CUSTOMIZE"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showOptionGroupDialog(
+                                t("Palanca, cámara y vibración", "Stick, Camera & Vibration"),
+                                new String[] {"NX_STICK_SENSITIVITY", "NX_CAMERA_SENSITIVITY",
+                                        "NX_STICK_SMOOTH", "NX_STICK_RECENTER",
+                                        "NX_TOUCH_HAPTICS", "NX_VIBRATION"});
+                    }
+                }, null, null, false);
+
+        dartsMotionSub = addActionRow(list,
+                t("Controles de movimiento (Dardos)", "Darts Motion Controls"),
+                "",
+                t("AJUSTAR", "CUSTOMIZE"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        showOptionGroupDialog(
+                                t("Controles de movimiento (Dardos)", "Darts Motion Controls"),
+                                new String[] {"NX_GYRO", "NX_GYRO_SENS"});
+                    }
+                }, null, null, false);
+
+        Option shotBtnOpt = findOption("NX_SCREENSHOT_BTN");
+        if (shotBtnOpt != null) addOptionRow(list, shotBtnOpt);
+        Option shotFpsOpt = findOption("NX_SCREENSHOT_FPS");
+        if (shotFpsOpt != null) addOptionRow(list, shotFpsOpt);
+        Option shotNoHudOpt = findOption("NX_SCREENSHOT_NO_HUD");
+        if (shotNoHudOpt != null) addOptionRow(list, shotNoHudOpt);
+        tagSubTabFrom(list, touchGrpStart, 0);
+
+        int gpBefore = list.getChildCount();
+        gamepadRemapSub = addActionRow(list,
+                t("Remapear mando y atajos", "Controller Remapper & Shortcuts"),
+                GamepadRemapper.formatSummary(config, "es".equals(Lang.device())),
+                t("REMAPEAR", "REMAP"),
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        if (!hasAccess()) { askAccess(); return; }
+                        save();
+                        GamepadRemapper.show(Launcher.this, config, "es".equals(Lang.device()), true, new GamepadRemapper.Callback() {
+                            @Override
+                            public void onApply(Map<String, String> updates) {
+                                config.putAll(updates);
+                                writeConfig(new File(dataDir(), "config.txt"), config);
+                                syncOptionViews();
+                            }
+                        });
+                    }
+                }, null, null, true);
+        tagSubTabFrom(list, gpBefore, 1);
+
         for (Option o : options) {
-            if (o.tab != TAB_CONTROLS || "NX_TOUCH_SHOW".equals(o.key)) continue;
-            int sub = ("NX_GAMEPAD_LAYOUT".equals(o.key) || "NX_STICK_DEADZONE".equals(o.key)) ? 1 : 0;
+            if (o.tab != TAB_CONTROLS) continue;
+            if (!"NX_GAMEPAD_LAYOUT".equals(o.key) && !"NX_STICK_DEADZONE".equals(o.key)) continue;
             int b = list.getChildCount();
             addOptionRow(list, o);
-            tagSubTabFrom(list, b, sub);
+            tagSubTabFrom(list, b, 1);
         }
         tabLists[TAB_CONTROLS] = list;
         tabScrolls[TAB_CONTROLS] = scroll;
@@ -2750,7 +2887,8 @@ public class Launcher extends Activity {
                 }
             }
             if ("SHARPEN_MODE".equals(o.key) && v == null) {
-                if ("1".equals(config.get("NX_FSR"))) v = "fsr";
+                if ("1".equals(config.get("NX_SGSR"))) v = "sgsr";
+                else if ("1".equals(config.get("NX_FSR"))) v = "fsr";
                 else if ("1".equals(config.get("NX_CAS"))) v = "cas";
                 else v = "off";
             }
@@ -2801,6 +2939,29 @@ public class Launcher extends Activity {
             }
             if ("NX_FPS_MODE".equals(o.key) && v == null && "1".equals(config.get("NX_SHOW_FPS"))) {
                 v = "simple";
+            }
+            if ("NX_SCREENSHOT_BTN".equals(o.key) && v == null) {
+                v = "0";
+            }
+            if ("NX_SCREENSHOT_FPS".equals(o.key) && v == null) {
+                v = "0";
+            }
+            if ("NX_SCREENSHOT_NO_HUD".equals(o.key) && v == null) {
+                v = "0";
+            }
+            if ("NX_COLOR_PROFILE".equals(o.key) && v != null) {
+                if ("1".equals(v) || "vivid".equals(v) || "pop".equals(v)) v = "2";
+                else if ("5".equals(v) || "cinema".equals(v) || "film35".equals(v) || "film".equals(v)) v = "10";
+                else if ("warm".equals(v) || "golden".equals(v) || "p4g".equals(v)) v = "4";
+                else if ("default".equals(v)) v = "0";
+                else if ("oled".equals(v)) v = "3";
+                else if ("natural".equals(v)) v = "6";
+                else if ("noir".equals(v)) v = "7";
+                else if ("p3r".equals(v) || "reload".equals(v)) v = "8";
+                else if ("shinkai".equals(v)) v = "9";
+                else if ("neon".equals(v)) v = "11";
+                else if ("duotone".equals(v)) v = "12";
+                else if ("trinitron".equals(v) || "trini".equals(v) || "crt".equals(v)) v = "13";
             }
             for (int k = 0; v != null && k < o.values.length; k++) {
                 if (o.values[k].equals(v)) o.pick = k;
@@ -2881,6 +3042,71 @@ public class Launcher extends Activity {
             if (o.modalBtn != null) o.modalBtn.setEnabled(enabled);
         }
 
+        if (fpsStyleSub != null) {
+            Option p = findOption("NX_FPS_POS");
+            Option s = findOption("NX_FPS_SIZE");
+            Option b = findOption("NX_FPS_BG");
+            String summary = (p != null ? label(p) : "") + " - "
+                    + (s != null ? label(s) : "") + " - "
+                    + (b != null ? label(b) : "");
+            fpsStyleSub.setText(summary);
+        }
+        if (fpsStyleRow != null) {
+            float a = fpsOverlayOn ? 1.0f : 0.36f;
+            fpsStyleRow.setTag(a);
+            fpsStyleRow.setAlpha(a);
+        }
+        if (achStyleSub != null) {
+            Option p = findOption("NX_ACH_TOAST_POS");
+            Option s = findOption("NX_ACH_TOAST_SIZE");
+            String sfxTxt = achSfxOn ? ("SFX " + achVol + "%") : (t("Sin sonido", "SFX Off"));
+            String summary = (p != null ? label(p) : "") + " - "
+                    + (s != null ? label(s) : "") + " - " + sfxTxt;
+            achStyleSub.setText(summary);
+        }
+        if (achStyleRow != null) {
+            float a = achToastOn ? 1.0f : 0.36f;
+            achStyleRow.setTag(a);
+            achStyleRow.setAlpha(a);
+        }
+        if (touchStyleSub != null) {
+            Option hOpt = findOption("NX_TOUCH_HIDE");
+            Option sOpt = findOption("NX_TOUCH_SIZE");
+            Option oOpt = findOption("NX_TOUCH_OPACITY");
+            boolean isInvis = hOpt != null && "1".equals(hOpt.values[hOpt.pick]);
+            String visTxt = isInvis ? t("Invisible", "Invisible") : t("Visible", "Visible");
+            touchStyleSub.setText(visTxt + " - "
+                    + (sOpt != null ? label(sOpt) : "") + " - "
+                    + (oOpt != null ? label(oOpt) : ""));
+        }
+        if (touchStyleRow != null) {
+            float a = touchOn ? 1.0f : 0.36f;
+            touchStyleRow.setTag(a);
+            touchStyleRow.setAlpha(a);
+        }
+        if (stickVibSub != null) {
+            Option ss = findOption("NX_STICK_SENSITIVITY");
+            Option cs = findOption("NX_CAMERA_SENSITIVITY");
+            Option sm = findOption("NX_STICK_SMOOTH");
+            Option vb = findOption("NX_VIBRATION");
+            String smoothTxt = (sm != null && "1".equals(sm.values[sm.pick]))
+                    ? t("Suave", "Smooth") : t("Directo", "Raw");
+            stickVibSub.setText(t("Palanca ", "Stick ") + (ss != null ? label(ss) : "100%")
+                    + " - " + t("Cam ", "Cam ") + (cs != null ? label(cs) : "100%")
+                    + " - " + smoothTxt
+                    + " - " + t("Vib ", "Vib ") + (vb != null ? label(vb) : "OFF"));
+        }
+        if (dartsMotionSub != null) {
+            Option gOpt = findOption("NX_GYRO");
+            Option gsOpt = findOption("NX_GYRO_SENS");
+            String gTxt = gOpt != null ? label(gOpt) : "STICK";
+            if (gyroOn && gsOpt != null) gTxt += " - " + label(gsOpt);
+            dartsMotionSub.setText(gTxt);
+        }
+        if (gamepadRemapSub != null) {
+            gamepadRemapSub.setText(GamepadRemapper.formatSummary(config, "es".equals(Lang.device())));
+        }
+
         // Update Home hero spec badges
         Option resOpt = findOption("RESOLUTION");
         Option fpsOpt = findOption("NX_FPS_CAP");
@@ -2905,7 +3131,8 @@ public class Launcher extends Activity {
             String sm = (sharpOpt != null) ? sharpOpt.values[sharpOpt.pick] : "off";
             boolean fxaaOn = fxaaOpt != null && "1".equals(fxaaOpt.values[fxaaOpt.pick]);
             String enhVal;
-            if ("fsr".equals(sm)) enhVal = "FSR";
+            if ("sgsr".equals(sm)) enhVal = fxaaOn ? "SGSR+AA" : "SGSR";
+            else if ("fsr".equals(sm)) enhVal = fxaaOn ? "FSR+AA" : "FSR";
             else if ("cas".equals(sm) && fxaaOn) enhVal = "CAS+AA";
             else if ("cas".equals(sm)) enhVal = "CAS";
             else if (fxaaOn) enhVal = "FXAA";
@@ -2964,6 +3191,81 @@ public class Launcher extends Activity {
         }
     }
 
+    private void showOptionGroupDialog(String title, final String[] keys) {
+        final android.app.Dialog dlg = new android.app.Dialog(this);
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        P5Views.styleDialogWindow(dlg);
+        P5Views.DialogFrameLayout frame = new P5Views.DialogFrameLayout(this);
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int contentW = Math.min(dp(460), screenW - dp(72));
+        int listH = (keys.length > 3)
+                ? Math.min(Math.round(screenH * 0.56f), dp(248))
+                : ViewGroup.LayoutParams.WRAP_CONTENT;
+
+        P5Views.SectionHeaderView hdr = new P5Views.SectionHeaderView(this, title, "");
+        frame.addView(hdr, new LinearLayout.LayoutParams(contentW, dp(42)));
+
+        ScrollView sc = new ScrollView(this);
+        sc.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        sc.setVerticalFadingEdgeEnabled(true);
+        sc.setFadingEdgeLength(dp(10));
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(0, dp(6), 0, dp(6));
+
+        for (String key : keys) {
+            Option o = findOption(key);
+            if (o != null) addOptionRow(list, o);
+        }
+        syncOptionViews();
+
+        sc.addView(list);
+        frame.addView(sc, new LinearLayout.LayoutParams(contentW, listH));
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.END);
+        P5Views.SlashButton doneBtn = new P5Views.SlashButton(this, t("LISTO", "DONE"), true, 38);
+        doneBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dlg.dismiss();
+            }
+        });
+        footer.addView(doneBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+        LinearLayout.LayoutParams fLp = new LinearLayout.LayoutParams(contentW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fLp.topMargin = dp(8);
+        frame.addView(footer, fLp);
+
+        dlg.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                for (String key : keys) {
+                    Option o = findOption(key);
+                    if (o != null) {
+                        o.rowView = null;
+                        o.segView = null;
+                        o.modalBtn = null;
+                    }
+                }
+                syncOptionViews();
+            }
+        });
+        dlg.setContentView(frame);
+        android.view.Window dw = dlg.getWindow();
+        if (dw != null) {
+            dw.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            QuickMenuOverlay.applyImmersive(dw);
+        }
+        dlg.show();
+        if (dw != null) {
+            QuickMenuOverlay.applyImmersive(dw);
+            dw.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+        }
+    }
+
     private void showPresetPicker() {
         String[] labels = new String[] {
                 t("RAM Baja (4 GB) - Maxima estabilidad", "Low RAM (4 GB) - Max Stability"),
@@ -2990,7 +3292,7 @@ public class Launcher extends Activity {
                             setOptionValue("RESOLUTION", "720p");
                             setOptionValue("GRAPHICS", "high");
                             setOptionValue("NX_FPS_CAP", "30");
-                            setOptionValue("NX_REPLAY_THREAD", "0");
+                            setOptionValue("NX_REPLAY_THREAD", "1");
                             setOptionValue("NX_ASYNC_PIPELINES", "2");
                             setOptionValue("NX_SHADOWS", "1");
                             setOptionValue("NX_MALI_LOW_SHADOWS", "1");
@@ -2998,7 +3300,7 @@ public class Launcher extends Activity {
                             setOptionValue("NX_NO_CROWD", "25");
                             setOptionValue("NX_FXAA", "0");
                             setOptionValue("SHARPEN_MODE", "cas");
-                            setOptionValue("NX_DRS", "0");
+                            setOptionValue("NX_DRS", "1");
                         } else if (index == 2) {
                             setOptionValue("RESOLUTION", "720p");
                             setOptionValue("GRAPHICS", "high");
@@ -3591,18 +3893,22 @@ public class Launcher extends Activity {
         if ("auto".equals(config.get("NX_MALI_TRILINEAR"))) config.remove("NX_MALI_TRILINEAR");
         if ("auto".equals(config.get("NX_PUSH_DESCRIPTORS"))) config.remove("NX_PUSH_DESCRIPTORS");
         final String sharpMode = config.get("SHARPEN_MODE");
+        config.put("NX_SGSR", "sgsr".equals(sharpMode) ? "1" : "0");
         config.put("NX_FSR", "fsr".equals(sharpMode) ? "1" : "0");
         config.put("NX_CAS", "cas".equals(sharpMode) ? "1" : "0");
         final String sharpStr = config.get("SHARPEN_STRENGTH");
         if ("subtle".equals(sharpStr)) {
             config.put("NX_CAS_STRENGTH", "0.42");
             config.put("NX_FSR_SHARP", "0.60");
+            config.put("NX_SGSR_SHARP", "0.50");
         } else if ("strong".equals(sharpStr)) {
             config.put("NX_CAS_STRENGTH", "1.00");
             config.put("NX_FSR_SHARP", "0.00");
+            config.put("NX_SGSR_SHARP", "1.45");
         } else {
             config.put("NX_CAS_STRENGTH", "0.72");
             config.put("NX_FSR_SHARP", "0.25");
+            config.put("NX_SGSR_SHARP", "0.95");
         }
         if ("1".equals(config.get("NX_ULTRAWIDE"))) config.put("NX_STRETCH", "0");
         final String preset = config.get("GRAPHICS");

@@ -15,6 +15,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "nvn_vk.h"
@@ -130,18 +131,21 @@ struct Pass {
     VkExtent2D extent{};
     VkSurfaceTransformFlagBitsKHR transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     bool failed = false;
-    // Single-pass Mobile FSR 1 (NX_FSR=1), fast 5-tap CAS (NX_CAS=1), and Mobile FXAA (NX_FXAA=1).
+    // Single-pass FP16 SGSR v1 (NX_SGSR=1), FP16 Mobile FSR 1.0 (NX_FSR=1), 9-tap luma CAS (NX_CAS=1), and Mobile FXAA (NX_FXAA=1).
+    VkPipeline sgsr = VK_NULL_HANDLE;
     VkPipeline rcas = VK_NULL_HANDLE;
     VkPipeline cas = VK_NULL_HANDLE;
     VkPipeline fxaa = VK_NULL_HANDLE;
     bool fsr_logged = false;
     bool enhance_logged = false;
+    bool cfg_sgsr = false;
     bool cfg_fsr = false;
     bool cfg_cas = false;
     bool cfg_fxaa = false;
     int cfg_color = 0;
     float cfg_cas_strength = 0.72f;
-    float cfg_fsr_sharp = 0.2f;
+    float cfg_fsr_sharp = 0.25f;
+    float cfg_sgsr_sharp = 0.95f;
     struct PresentSetEntry {
         uint64_t epoch = 0;
         VkImageView view = VK_NULL_HANDLE;
@@ -151,6 +155,16 @@ struct Pass {
     PresentSetEntry set_cache[8] = {};
     uint32_t set_cache_next = 0;
 } g;
+
+bool read_sgsr_env() {
+    const char* e = std::getenv("NX_SGSR");
+    return e && e[0] == '1';
+}
+
+float read_sgsr_sharp_env() {  // SGSR sharpness gain: 0.0..1.5 (default 0.95)
+    const char* e = std::getenv("NX_SGSR_SHARP");
+    return e ? std::clamp(float(std::atof(e)), 0.0f, 1.5f) : 0.95f;
+}
 
 bool read_fsr_env() {
     const char* e = std::getenv("NX_FSR");
@@ -172,17 +186,49 @@ bool read_fxaa_env() {
     return e && e[0] == '1';
 }
 
-int read_color_profile_env() {  // 0 = default, 1 = vivid, 2 = p5 pop
+int read_color_profile_env() {  // 0=std, 2=pop, 3=oled, 4=p4g, 6=natural, 7=noir, 8=p3r, 9=shinkai, 10=film35, 11=neon, 12=duotone, 13=trinitron
     const char* e = std::getenv("NX_COLOR_PROFILE");
-    if (!e || !e[0] || e[0] == '0' || std::strcmp(e, "default") == 0) return 0;
-    if (e[0] == '2' || std::strcmp(e, "pop") == 0) return 2;
-    if (e[0] == '1' || std::strcmp(e, "vivid") == 0) return 1;
+    if (!e || !e[0] || std::strcmp(e, "0") == 0 || std::strcmp(e, "default") == 0) return 0;
+    if (std::strcmp(e, "1") == 0 || std::strcmp(e, "vivid") == 0) return 2;   // legacy -> P5 POP
+    if (std::strcmp(e, "2") == 0 || std::strcmp(e, "pop") == 0) return 2;
+    if (std::strcmp(e, "3") == 0 || std::strcmp(e, "oled") == 0) return 3;
+    if (std::strcmp(e, "4") == 0 || std::strcmp(e, "p4g") == 0 ||
+        std::strcmp(e, "golden") == 0 || std::strcmp(e, "warm") == 0) return 4;
+    if (std::strcmp(e, "5") == 0 || std::strcmp(e, "cinema") == 0) return 10;  // legacy -> FILM 35
+    if (std::strcmp(e, "6") == 0 || std::strcmp(e, "natural") == 0) return 6;
+    if (std::strcmp(e, "7") == 0 || std::strcmp(e, "noir") == 0) return 7;
+    if (std::strcmp(e, "8") == 0 || std::strcmp(e, "p3r") == 0 || std::strcmp(e, "reload") == 0) return 8;
+    if (std::strcmp(e, "9") == 0 || std::strcmp(e, "shinkai") == 0) return 9;
+    if (std::strcmp(e, "10") == 0 || std::strcmp(e, "film35") == 0 || std::strcmp(e, "film") == 0) return 10;
+    if (std::strcmp(e, "11") == 0 || std::strcmp(e, "neon") == 0) return 11;
+    if (std::strcmp(e, "12") == 0 || std::strcmp(e, "duotone") == 0) return 12;
+    if (std::strcmp(e, "13") == 0 || std::strcmp(e, "trinitron") == 0 ||
+        std::strcmp(e, "trini") == 0 || std::strcmp(e, "crt") == 0) return 13;
     return 0;
 }
 
-float read_fsr_sharpness_env() {  // stops of sharpening: 0 the most, 2 none (FSR's own default is 0.2)
+void fill_color_post(int cprof, float post[4]) {
+    switch (cprof) {
+        case 1:                                                                // legacy VIVID -> P5 POP
+        case 2: post[1] = 0.55f; post[2] = 0.42f; post[3] = 1.0f; break;       // P5 POP
+        case 3: post[1] = 0.16f; post[2] = 0.34f; post[3] = 2.0f; break;       // OLED
+        case 4: post[1] = 0.30f; post[2] = 0.22f; post[3] = 3.0f; break;       // P4G (Golden)
+        case 6: post[1] = 0.00f; post[2] = 0.00f; post[3] = 5.0f; break;       // NATURAL
+        case 7: post[1] = 0.00f; post[2] = 0.52f; post[3] = 6.0f; break;       // NOIR
+        case 8: post[1] = 0.22f; post[2] = 0.30f; post[3] = 4.0f; break;       // P3R (Reload)
+        case 9: post[1] = 0.42f; post[2] = 0.00f; post[3] = 7.0f; break;       // SHINKAI
+        case 5:                                                                // legacy CINEMA -> FILM 35
+        case 10: post[1] = 0.00f; post[2] = 0.18f; post[3] = 8.0f; break;      // FILM 35
+        case 11: post[1] = 0.50f; post[2] = 0.42f; post[3] = 9.0f; break;      // NEON
+        case 12: post[1] = 0.60f; post[2] = 0.00f; post[3] = 10.0f; break;     // DUOTONE
+        case 13: post[1] = 0.24f; post[2] = 0.22f; post[3] = 11.0f; break;     // TRINITRON CRT
+        default: post[1] = 0.0f; post[2] = 0.0f; post[3] = 0.0f; break;        // DEFAULT
+    }
+}
+
+float read_fsr_sharpness_env() {  // stops of sharpening: 0 the most, 2 none (FSR's own default is 0.25)
     const char* e = std::getenv("NX_FSR_SHARP");
-    return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.2f;
+    return e ? std::max(0.0f, std::min(2.0f, float(std::atof(e)))) : 0.25f;
 }
 
 // ---- Lightweight 1 Hz Performance Metrics HUD (single textured quad in present_pass) --------------------------------
@@ -764,6 +810,34 @@ bool g_toast_showing = false;
 std::atomic<uint32_t> g_present_cfg_gen{1};
 uint32_t g_present_cfg_seen = 0;
 bool g_cfg_stretch = false;
+bool g_cfg_shot_fps = false;
+std::atomic<bool> g_cfg_shot_no_hud{false};
+
+std::atomic<int> g_shot_delay{-1};
+std::atomic<bool> g_shot_saving{false};
+std::atomic<uint64_t> g_shot_last_req_ns{0};
+
+struct ShotCapture {
+    bool pending = false;
+    uint32_t width = 0, height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory buf_mem = VK_NULL_HANDLE;
+
+    void destroy(VkDevice d) {
+        if (fb) p_vkDestroyFramebuffer(d, fb, nullptr);
+        if (view) p_vkDestroyImageView(d, view, nullptr);
+        if (image) p_vkDestroyImage(d, image, nullptr);
+        if (img_mem) p_vkFreeMemory(d, img_mem, nullptr);
+        if (buf) p_vkDestroyBuffer(d, buf, nullptr);
+        if (buf_mem) p_vkFreeMemory(d, buf_mem, nullptr);
+        *this = ShotCapture{};
+    }
+} g_shot;
 
 void toast_reload_config_impl() {
     bool on = true;
@@ -1221,6 +1295,7 @@ void toast_tick_and_upload(VkCommandBuffer cb) {
 }
 
 void refresh_present_config() {
+    g.cfg_sgsr = read_sgsr_env();
     g.cfg_fsr = read_fsr_env();
     g.cfg_cas = read_cas_env();
     g.cfg_fxaa = read_fxaa_env();
@@ -1229,6 +1304,7 @@ void refresh_present_config() {
     g.cfg_color = read_color_profile_env();
     g.cfg_cas_strength = read_cas_strength_env();
     g.cfg_fsr_sharp = read_fsr_sharpness_env();
+    g.cfg_sgsr_sharp = read_sgsr_sharp_env();
     g.fsr_logged = false;
     g.enhance_logged = false;
     sampler_refresh_config();
@@ -1236,6 +1312,8 @@ void refresh_present_config() {
     pipeline_refresh_config();
 }
 
+bool sgsr_on() { return g.cfg_sgsr; }
+float sgsr_sharpness() { return g.cfg_sgsr_sharp; }
 bool fsr_on() { return g.cfg_fsr; }
 bool cas_on() { return g.cfg_cas; }
 float cas_strength() { return g.cfg_cas_strength; }
@@ -1254,6 +1332,8 @@ VkShaderModule module(const uint32_t* code, size_t bytes) {
 
 void destroy_targets() {
     VkDevice d = vk_device();
+    g_shot.destroy(d);
+    shot_no_hud_release();
     for (VkFramebuffer f : g.framebuffers) p_vkDestroyFramebuffer(d, f, nullptr);
     for (VkImageView v : g.views) p_vkDestroyImageView(d, v, nullptr);
     g.framebuffers.clear(), g.views.clear();
@@ -1261,8 +1341,8 @@ void destroy_targets() {
     g.set_cache_next = 0;
 }
 
-VkDescriptorSet get_present_set(VkImageView view, VkBuffer ubo_buf) {
-    const uint64_t ep = async_gpu() ? frame_descriptor_epoch(false) : 0;
+VkDescriptorSet get_present_set(VkImageView view, VkBuffer ubo_buf, bool cache = true) {
+    const uint64_t ep = (cache && async_gpu()) ? frame_descriptor_epoch(false) : 0;
     if (ep) {
         for (const auto& c : g.set_cache) {
             if (c.epoch == ep && c.view == view && c.ubo_buf == ubo_buf && c.set != VK_NULL_HANDLE)
@@ -1331,7 +1411,11 @@ bool build_pipeline(VkRenderPass pass, const uint32_t* code, size_t bytes, VkPip
     return r == VK_SUCCESS;
 }
 
-// Single-pass Mobile FSR 1.0 pipeline (built directly on g.render_pass; no intermediate RGBA16F pass needed).
+// Single-pass FP16 SGSR v1 & Mobile FSR 1.0 pipelines (built directly on g.render_pass; no intermediate pass).
+bool make_sgsr() {
+    return build_pipeline(g.render_pass, kSgsr, sizeof kSgsr, &g.sgsr);
+}
+
 bool make_fsr() {
     return build_pipeline(g.render_pass, kRcas, sizeof kRcas, &g.rcas);
 }
@@ -1390,6 +1474,7 @@ bool make_pipeline(VkFormat format) {
         log("nvn/vk: metrics HUD pipeline unavailable");
         g.hud = VK_NULL_HANDLE;
     }
+    if (ok == VK_SUCCESS && sgsr_on() && !make_sgsr()) log("nvn/vk: SGSR unavailable: plain scaling");
     if (ok == VK_SUCCESS && fsr_on() && !make_fsr()) log("nvn/vk: FSR unavailable: plain scaling");
     if (ok == VK_SUCCESS && (cas_on() || drs_enabled()) && !fxaa_on() &&
         !build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas))
@@ -1453,10 +1538,11 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
         if (g.hud) p_vkDestroyPipeline(d, g.hud, nullptr);
         p_vkDestroyRenderPass(d, g.render_pass, nullptr);
         g.pipeline = g.overlay = g.hud = VK_NULL_HANDLE, g.render_pass = VK_NULL_HANDLE;
+        if (g.sgsr) p_vkDestroyPipeline(d, g.sgsr, nullptr);
         if (g.rcas) p_vkDestroyPipeline(d, g.rcas, nullptr);
         if (g.cas) p_vkDestroyPipeline(d, g.cas, nullptr);
         if (g.fxaa) p_vkDestroyPipeline(d, g.fxaa, nullptr);
-        g.rcas = g.cas = g.fxaa = VK_NULL_HANDLE;
+        g.sgsr = g.rcas = g.cas = g.fxaa = VK_NULL_HANDLE;
     }
     refresh_present_config();
     if (!g.pipeline && !make_pipeline(format)) {
@@ -1466,6 +1552,7 @@ bool present_pass_targets(VkFormat format, const std::vector<VkImage>& images, V
     }
     // Lazily build newly toggled enhancement pipelines when relaunching in the same process.
     if (g.render_pass) {
+        if (sgsr_on() && !g.sgsr) make_sgsr();
         if (fsr_on() && !g.rcas) make_fsr();
         if ((cas_on() || drs_enabled()) && !fxaa_on() && !g.cas) build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
         if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
@@ -1496,11 +1583,33 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     const uint32_t cfg_gen = g_present_cfg_gen.load(std::memory_order_acquire);
     if (cfg_gen != g_present_cfg_seen) {
         g_present_cfg_seen = cfg_gen;
+        g.cfg_sgsr = read_sgsr_env();
+        g.cfg_fsr = read_fsr_env();
+        g.cfg_cas = read_cas_env();
+        g.cfg_fxaa = read_fxaa_env();
         g.cfg_color = read_color_profile_env();
+        g.cfg_cas_strength = read_cas_strength_env();
+        g.cfg_fsr_sharp = read_fsr_sharpness_env();
+        g.cfg_sgsr_sharp = read_sgsr_sharp_env();
+        g.fsr_logged = false;
+        g.enhance_logged = false;
         const char* stretch_e = std::getenv("NX_STRETCH");
         g_cfg_stretch = stretch_e && (stretch_e[0] == '1' || std::strcmp(stretch_e, "true") == 0);
+        const char* shot_fps_e = std::getenv("NX_SCREENSHOT_FPS");
+        g_cfg_shot_fps = shot_fps_e && (shot_fps_e[0] == '1' || std::strcmp(shot_fps_e, "true") == 0);
+        const char* shot_nh_e = std::getenv("NX_SCREENSHOT_NO_HUD");
+        const bool shot_nh = shot_nh_e && (shot_nh_e[0] == '1' || std::strcmp(shot_nh_e, "true") == 0);
+        g_cfg_shot_no_hud.store(shot_nh, std::memory_order_release);
         hud_reload_config();
         toast_reload_config_impl();
+        draw_refresh_config();
+        if (g.render_pass) {
+            if (sgsr_on() && !g.sgsr) make_sgsr();
+            if (fsr_on() && !g.rcas) make_fsr();
+            if ((cas_on() || drs_enabled()) && !fxaa_on() && !g.cas)
+                build_pipeline(g.render_pass, kCas, sizeof kCas, &g.cas);
+            if (fxaa_on() && !g.fxaa) build_pipeline(g.render_pass, kFxaa, sizeof kFxaa, &g.fxaa);
+        }
     }
     transition(cb, src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     hud_tick_and_upload(cb);
@@ -1550,37 +1659,50 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     uint32_t dyn_off = uint32_t(ubo.offset);
     p.off[3] = tw / th;
 
-    // Single-pass Mobile FSR 1.0, fast 5-tap CAS, Mobile FXAA, and 0-cost Color Profile grading.
+    // Single-pass FP16 SGSR v1, FP16 Mobile FSR 1.0, 9-tap luma CAS, Mobile FXAA, and 0-cost Color Profile grading.
     static const bool drs_auto_cas = [] {
         const char* e = std::getenv("NX_DRS_CAS");
         return e && e[0] == '1';
     }();
     const bool auto_cas_active = drs_auto_cas && drs_enabled() && low_3d_scale() < 0.99f;
     uint32_t out_w = uint32_t(bw * tw + 0.5f), out_h = uint32_t(bh * th + 0.5f);
-    const bool use_fsr = fsr_on() && g.rcas != VK_NULL_HANDLE && out_w > cw * 1.01f && out_h > ch * 1.01f;
-    const bool use_fxaa = !use_fsr && fxaa_on() && g.fxaa != VK_NULL_HANDLE;
-    const bool use_cas = !use_fsr && !use_fxaa && (cas_on() || auto_cas_active) && g.cas != VK_NULL_HANDLE;
+    const bool upscaling = out_w > cw * 1.01f && out_h > ch * 1.01f;
+    const bool prehud_ran = prehud_upscale_recent();
+    const bool use_sgsr = sgsr_on() && g.sgsr != VK_NULL_HANDLE && upscaling;
+    const bool use_fsr = !use_sgsr && fsr_on() && g.rcas != VK_NULL_HANDLE && upscaling;
+    const bool use_fxaa = !use_sgsr && !use_fsr && fxaa_on() && g.fxaa != VK_NULL_HANDLE;
+    const bool use_cas = !use_sgsr && !use_fsr && !use_fxaa &&
+                         ((cas_on() && !prehud_ran) || (!cas_on() && auto_cas_active)) &&
+                         g.cas != VK_NULL_HANDLE;
     const int cprof = color_profile();
-    p.off[2] = std::exp2(-fsr_sharpness());
+    const float prehud_soften = prehud_ran ? 0.55f : 1.0f;
+    p.off[2] = use_sgsr ? (sgsr_sharpness() * prehud_soften) : (std::exp2(-fsr_sharpness()) * prehud_soften);
     p.post[0] = cas_on() ? cas_strength() : (auto_cas_active ? 0.45f : 0.0f);
-    p.post[1] = (cprof == 2) ? 0.55f : (cprof == 1 ? 0.40f : 0.0f);
-    p.post[2] = (cprof == 2) ? 0.42f : (cprof == 1 ? 0.20f : 0.0f);
-    p.post[3] = (cprof == 2) ? 1.0f : 0.0f;
-    if (use_fsr && !g.fsr_logged) {
-        log("nvn/vk: FSR 1 (single-pass mobile): %.0fx%.0f -> %ux%u (sharpness %.2f stops, color=%d)",
-            cw, ch, out_w, out_h, fsr_sharpness(), cprof);
+    fill_color_post(cprof, p.post);
+    if (use_sgsr && !g.fsr_logged) {
+        log("nvn/vk: SGSR v1 (FP16 present): %.0fx%.0f -> %ux%u (gain %.2f%s, color=%d)",
+            cw, ch, out_w, out_h, p.off[2], prehud_ran ? ", pre-HUD active" : "", cprof);
+        g.fsr_logged = true;
+    } else if (sgsr_on() && !g.fsr_logged) {
+        log("nvn/vk: SGSR v1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
+            cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
+        g.fsr_logged = true;
+    } else if (use_fsr && !g.fsr_logged) {
+        log("nvn/vk: FSR 1 (FP16 mobile present): %.0fx%.0f -> %ux%u (sharpness %.2f stops%s, color=%d)",
+            cw, ch, out_w, out_h, fsr_sharpness(), prehud_ran ? ", pre-HUD active" : "", cprof);
         g.fsr_logged = true;
     } else if (fsr_on() && g.rcas != VK_NULL_HANDLE && !g.fsr_logged) {
-        log("nvn/vk: FSR 1 skipped (not upscaling: %.0fx%.0f -> %ux%u)", cw, ch, out_w, out_h);
+        log("nvn/vk: FSR 1 present 1:1 native (%.0fx%.0f -> %ux%u%s)",
+            cw, ch, out_w, out_h, prehud_ran ? "; 3D upscaled pre-HUD" : "");
         g.fsr_logged = true;
     }
     if (!g.enhance_logged && (use_fxaa || use_cas || cprof > 0)) {
-        log("nvn/vk: present enhance active (fxaa=%d, cas=%d [%.2f], color=%d)",
-            int(use_fxaa), int(cas_on()), p.post[0], cprof);
+        log("nvn/vk: present enhance active (fxaa=%d, cas5=%d [%.2f], color=%d)",
+            int(use_fxaa), int(use_cas), p.post[0], cprof);
         g.enhance_logged = true;
     }
 
-    VkPipeline active_pipe = use_fsr ? g.rcas : (use_fxaa ? g.fxaa : (use_cas ? g.cas : g.pipeline));
+    VkPipeline active_pipe = use_sgsr ? g.sgsr : (use_fsr ? g.rcas : (use_fxaa ? g.fxaa : (use_cas ? g.cas : g.pipeline)));
 
     VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rb.renderPass = g.render_pass, rb.framebuffer = g.framebuffers[index], rb.renderArea = {{0, 0}, g.extent};
@@ -1679,6 +1801,260 @@ bool present_pass_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop,
     }
     p_vkCmdEndRenderPass(cb);
     return true;
+}
+
+void request_screenshot(int delay_frames) {
+    const uint64_t now = plat::monotonic_ns();
+    const uint64_t prev = g_shot_last_req_ns.load(std::memory_order_relaxed);
+    if (now < prev + 600'000'000ull) return;
+    if (g_shot_saving.load(std::memory_order_acquire)) return;
+    g_shot_last_req_ns.store(now, std::memory_order_relaxed);
+    const int min_delay = g_cfg_shot_no_hud.load(std::memory_order_acquire) ? 1 : 0;
+    g_shot_delay.store(std::max(min_delay, delay_frames), std::memory_order_release);
+}
+
+bool present_screenshot_record(VkCommandBuffer cb, GpuImage& src, const int32_t* crop) {
+    int delay = g_shot_delay.load(std::memory_order_acquire);
+    if (delay < 0) return false;
+    if (delay > 0) {
+        if (delay == 1 && g_cfg_shot_no_hud.load(std::memory_order_acquire)) {
+            shot_no_hud_arm(true);
+        }
+        g_shot_delay.fetch_sub(1, std::memory_order_acq_rel);
+        return false;
+    }
+    g_shot_delay.store(-1, std::memory_order_release);
+    shot_no_hud_arm(false);
+
+    GpuImage no_hud_src{};
+    const bool have_no_hud = shot_no_hud_take(no_hud_src);
+    const bool use_no_hud = have_no_hud && g_cfg_shot_no_hud.load(std::memory_order_acquire);
+    GpuImage& cap_src = use_no_hud ? no_hud_src : src;
+
+    if (g_shot.pending || !g.pipeline || !g.render_pass || !cap_src.view || cap_src.levels != 1 ||
+        cap_src.layers != 1 || cap_src.view_type != VK_IMAGE_VIEW_TYPE_2D ||
+        !(cap_src.aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        return false;
+    }
+
+    const bool sideways = (g.transform == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR ||
+                           g.transform == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR);
+    const float tw = float(sideways ? g.extent.height : g.extent.width);
+    const float th = float(sideways ? g.extent.width : g.extent.height);
+    if (tw < 16.0f || th < 16.0f) return false;
+
+    float cx = 0.0f, cy = 0.0f, cw = float(cap_src.width), ch = float(cap_src.height);
+    if ((!use_no_hud || (cap_src.width == src.width && cap_src.height == src.height)) &&
+        crop && crop[2] > 0 && crop[3] > 0 && crop[0] >= 0 && crop[1] >= 0 &&
+        crop[0] + crop[2] <= int32_t(cap_src.width) && crop[1] + crop[3] <= int32_t(cap_src.height)) {
+        cx = float(crop[0]), cy = float(crop[1]), cw = float(crop[2]), ch = float(crop[3]);
+    }
+    float bw = 1.0f, bh = 1.0f;
+    if (!g_cfg_stretch) {
+        const float scale = std::min(tw / cw, th / ch);
+        bw = cw * scale / tw;
+        bh = ch * scale / th;
+    }
+    const uint32_t shot_w = std::max<uint32_t>(16u, uint32_t(std::lround(bw * tw)));
+    const uint32_t shot_h = std::max<uint32_t>(16u, uint32_t(std::lround(bh * th)));
+    const uint64_t bytes = uint64_t(shot_w) * uint64_t(shot_h) * 4ull;
+
+    VkDevice d = vk_device();
+    g_shot.destroy(d);
+    g_shot.width = shot_w;
+    g_shot.height = shot_h;
+    g_shot.format = g.format;
+
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = g.format;
+    ci.extent = {shot_w, shot_h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (p_vkCreateImage(d, &ci, nullptr, &g_shot.image) != VK_SUCCESS) { g_shot.destroy(d); return false; }
+
+    VkMemoryRequirements req{};
+    p_vkGetImageMemoryRequirements(d, g_shot.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (p_vkAllocateMemory(d, &ai, nullptr, &g_shot.img_mem) != VK_SUCCESS ||
+        p_vkBindImageMemory(d, g_shot.image, g_shot.img_mem, 0) != VK_SUCCESS) {
+        g_shot.destroy(d);
+        return false;
+    }
+
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = g_shot.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = g.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (p_vkCreateImageView(d, &vi, nullptr, &g_shot.view) != VK_SUCCESS) { g_shot.destroy(d); return false; }
+
+    VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fi.renderPass = g.render_pass;
+    fi.attachmentCount = 1;
+    fi.pAttachments = &g_shot.view;
+    fi.width = shot_w;
+    fi.height = shot_h;
+    fi.layers = 1;
+    if (p_vkCreateFramebuffer(d, &fi, nullptr, &g_shot.fb) != VK_SUCCESS) { g_shot.destroy(d); return false; }
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (p_vkCreateBuffer(d, &bi, nullptr, &g_shot.buf) != VK_SUCCESS) { g_shot.destroy(d); return false; }
+    VkMemoryRequirements breq{};
+    p_vkGetBufferMemoryRequirements(d, g_shot.buf, &breq);
+    VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    bai.allocationSize = breq.size;
+    bai.memoryTypeIndex = memory_type(breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (p_vkAllocateMemory(d, &bai, nullptr, &g_shot.buf_mem) != VK_SUCCESS ||
+        p_vkBindBufferMemory(d, g_shot.buf, g_shot.buf_mem, 0) != VK_SUCCESS) {
+        g_shot.destroy(d);
+        return false;
+    }
+
+    transition(cb, cap_src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    Upload ubo = upload_alloc(kOverlayBytes, 256);
+    VkDescriptorSet set = get_present_set(cap_src.view, ubo.buffer, !use_no_hud);
+    if (!set) { g_shot.destroy(d); return false; }
+    uint32_t dyn_off = uint32_t(ubo.offset);
+
+    Push p{};
+    p.rot[0] = 1.0f; p.rot[1] = 0.0f; p.rot[2] = 0.0f; p.rot[3] = 1.0f;
+    p.off[0] = 0.0f; p.off[1] = 0.0f;
+    p.crop[0] = cx / float(cap_src.width);
+    p.crop[1] = cy / float(cap_src.height);
+    p.crop[2] = cw / float(cap_src.width);
+    p.crop[3] = ch / float(cap_src.height);
+    p.box[0] = 0.0f; p.box[1] = 0.0f; p.box[2] = 1.0f; p.box[3] = 1.0f;
+    p.off[3] = float(shot_w) / float(shot_h);
+
+    static const bool drs_auto_cas = [] {
+        const char* e = std::getenv("NX_DRS_CAS");
+        return e && e[0] == '1';
+    }();
+    const bool auto_cas_active = drs_auto_cas && drs_enabled() && low_3d_scale() < 0.99f;
+    const bool upscaling = shot_w > cw * 1.01f && shot_h > ch * 1.01f;
+    const bool prehud_ran = prehud_upscale_recent();
+    const bool use_sgsr = sgsr_on() && g.sgsr != VK_NULL_HANDLE && upscaling;
+    const bool use_fsr = !use_sgsr && fsr_on() && g.rcas != VK_NULL_HANDLE && upscaling;
+    const bool use_fxaa = !use_sgsr && !use_fsr && fxaa_on() && g.fxaa != VK_NULL_HANDLE;
+    const bool use_cas = !use_sgsr && !use_fsr && !use_fxaa &&
+                         ((cas_on() && !prehud_ran) || (!cas_on() && auto_cas_active)) &&
+                         g.cas != VK_NULL_HANDLE;
+    const int cprof = color_profile();
+    const float prehud_soften = prehud_ran ? 0.55f : 1.0f;
+    p.off[2] = use_sgsr ? (sgsr_sharpness() * prehud_soften) : (std::exp2(-fsr_sharpness()) * prehud_soften);
+    p.post[0] = cas_on() ? cas_strength() : (auto_cas_active ? 0.45f : 0.0f);
+    fill_color_post(cprof, p.post);
+
+    VkPipeline active_pipe = use_sgsr ? g.sgsr : (use_fsr ? g.rcas : (use_fxaa ? g.fxaa : (use_cas ? g.cas : g.pipeline)));
+    const VkExtent2D shot_ext{shot_w, shot_h};
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = g.render_pass;
+    rb.framebuffer = g_shot.fb;
+    rb.renderArea = {{0, 0}, shot_ext};
+    p_vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    VkViewport v{0.0f, 0.0f, float(shot_w), float(shot_h), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, shot_ext};
+    p_vkCmdSetViewport(cb, 0, 1, &v);
+    p_vkCmdSetScissor(cb, 0, 1, &sc);
+    p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, active_pipe);
+    p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 1, &dyn_off);
+    p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof p, &p);
+    p_vkCmdDraw(cb, 3, 1, 0, 0);
+
+    // Touch overlay is intentionally skipped; optionally composite the live FPS HUD if NX_SCREENSHOT_FPS=1.
+    if (g_cfg_shot_fps && g_hud.mode != HudMode::Off && g_hud.has_texture && g.hud && g_hud.img.view &&
+        g_hud.content_w > 1 && g_hud.content_h > 1) {
+        VkDescriptorSet hud_set = get_present_set(g_hud.img.view, ubo.buffer);
+        if (hud_set) {
+            const float ref_h = g_hud.size == HudSize::Small   ? 0.026f
+                                : g_hud.size == HudSize::Large ? 0.044f
+                                                               : 0.034f;
+            const float px_per_tex = (ref_h * float(shot_h)) / 30.0f;
+            float qw = (float(g_hud.content_w) * px_per_tex) / float(shot_w);
+            float qh = (float(g_hud.content_h) * px_per_tex) / float(shot_h);
+            if (qw > 0.92f) {
+                const float s = 0.92f / qw;
+                qw *= s;
+                qh *= s;
+            }
+            const float mx = 0.035f, my = 0.028f;
+            float qx = mx, qy = my;
+            if (g_hud.pos == HudPos::TC || g_hud.pos == HudPos::BC) qx = 0.5f - qw * 0.5f;
+            else if (g_hud.pos == HudPos::TR || g_hud.pos == HudPos::BR) qx = 1.0f - mx - qw;
+            if (g_hud.pos == HudPos::BL || g_hud.pos == HudPos::BC || g_hud.pos == HudPos::BR) qy = 1.0f - my - qh;
+
+            Push hp = p;
+            hp.box[0] = qx, hp.box[1] = qy, hp.box[2] = qw, hp.box[3] = qh;
+            hp.crop[0] = 0.5f / float(kHudTexW);
+            hp.crop[1] = 0.5f / float(kHudTexH);
+            hp.crop[2] = float(g_hud.content_w - 1u) / float(kHudTexW);
+            hp.crop[3] = float(g_hud.content_h - 1u) / float(kHudTexH);
+
+            p_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.hud);
+            p_vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &hud_set, 1, &dyn_off);
+            p_vkCmdPushConstants(cb, g.layout, kPushStages, 0, sizeof hp, &hp);
+            p_vkCmdDraw(cb, 4, 1, 0, 0);
+        }
+    }
+    p_vkCmdEndRenderPass(cb);
+
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = g_shot.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    p_vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                           0, nullptr, 0, nullptr, 1, &barrier);
+
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {shot_w, shot_h, 1};
+    p_vkCmdCopyImageToBuffer(cb, g_shot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shot.buf, 1, &copy);
+
+    g_shot.pending = true;
+    return true;
+}
+
+void present_screenshot_finish() {
+    if (!g_shot.pending) return;
+    VkDevice d = vk_device();
+    const uint32_t w = g_shot.width;
+    const uint32_t h = g_shot.height;
+    const bool bgra = (g_shot.format == VK_FORMAT_B8G8R8A8_UNORM || g_shot.format == VK_FORMAT_B8G8R8A8_SRGB);
+    const size_t bytes = size_t(w) * size_t(h) * 4u;
+    std::vector<uint8_t> pixels;
+    void* mapped = nullptr;
+    if (p_vkMapMemory(d, g_shot.buf_mem, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS && mapped) {
+        pixels.resize(bytes);
+        std::memcpy(pixels.data(), mapped, bytes);
+        p_vkUnmapMemory(d, g_shot.buf_mem);
+        for (size_t i = 0; i + 3 < bytes; i += 4) {
+            if (bgra) std::swap(pixels[i], pixels[i + 2]);
+            pixels[i + 3] = 255u;
+        }
+    }
+    g_shot.destroy(d);
+    shot_no_hud_release();
+    if (pixels.empty()) return;
+
+#if defined(__ANDROID__)
+    g_shot_saving.store(true, std::memory_order_release);
+    std::thread([rgba = std::move(pixels), w, h] {
+        plat::save_screenshot_png(rgba.data(), w, h);
+        g_shot_saving.store(false, std::memory_order_release);
+    }).detach();
+#endif
 }
 
 // NX_PRESENT_TEST=<w>x<h>[:<90|180|270>] (headless, with NX_DUMP_FRAMES): the pass draws into an offscreen image

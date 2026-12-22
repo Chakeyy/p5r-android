@@ -28,5 +28,6 @@ void request_quick_menu_drag(float x_px);          // platform_android.cpp: upda
 void request_quick_menu_release(float x_px, float vx_px_s);  // platform_android.cpp: finish left-edge swipe
 void set_touch_active_from_menu();                 // platform_android_input.cpp: clear g_gamepad on ON
 void maybe_show_controller_toast();                // platform_android.cpp: one-time controller shortcut hint
+bool save_screenshot_png(const uint8_t* rgba, uint32_t width, uint32_t height);  // platform_android.cpp: MediaStore PNG save
 
 }  // namespace nx::plat

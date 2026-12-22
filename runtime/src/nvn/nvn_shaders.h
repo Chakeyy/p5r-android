@@ -245,6 +245,7 @@ struct ShaderInfo {
     bool is_known_fullscreen_fs = false;
     bool is_copy_fs = false;
     bool is_passthrough_vs = false;
+    bool is_p5r_refract_fs = false;
 };
 
 // Builds a ShaderInfo from a code block, its control section and the SPIR-V words (no I/O). `resources` = the

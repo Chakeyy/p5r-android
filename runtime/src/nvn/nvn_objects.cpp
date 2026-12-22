@@ -40,6 +40,8 @@ uint64_t gpu_alloc(uint64_t size) {
     return a;
 }
 
+uint64_t pools_generation() { return g_pools_generation.load(std::memory_order_acquire); }
+
 void pool_register(MemoryPool* p) {
     std::lock_guard lk(g_gpu_lock);
     auto it = std::lower_bound(g_pools_by_gpu.begin(), g_pools_by_gpu.end(), p->gpu,
@@ -214,8 +216,13 @@ void MemoryPoolFinalize(CPU& c) {
             rel_mem = p->memory, rel_sz = p->size;
         pool_unregister(p), command_memory_released(p->gpu, p->size);
     }
-    if (pool_mem && pool_sz)
-        frame_cancel_late_write_backs(reinterpret_cast<const uint8_t*>(pool_mem), pool_sz);
+    if (pool_mem && pool_sz) {
+        const auto* pm = reinterpret_cast<const uint8_t*>(pool_mem);
+        frame_cancel_late_write_backs(pm, pool_sz);
+        std::lock_guard<std::recursive_mutex> glk(gpu_lock());
+        replay::written_invalidate_pool(pm, pool_sz);
+        replay::cache_evict_range(pm, pool_sz);
+    }
     destroy(c.x[0]);
     if (rel_mem && rel_sz) plat::release_pages(rel_mem, rel_sz);
 }

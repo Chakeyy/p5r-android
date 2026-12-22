@@ -51,10 +51,37 @@ jobs:
           unzip -p /tmp/p5r_v041.apk lib/arm64-v8a/libspirvharness.so > private/build/spirv_harness_android/libspirvharness.so
           chmod +x private/build/spirv_harness_android/libspirvharness.so
 
+      - name: Prepare Release Signing Keystore
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          IS_PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_B64}" ]; then
+            KS_FILE="${RUNNER_TEMP}/release_signing.p12"
+            printf '%s' "${ANDROID_KEYSTORE_B64}" | base64 --decode > "${KS_FILE}"
+            chmod 600 "${KS_FILE}"
+            echo "NX_KEYSTORE_PATH=${KS_FILE}" >> "$GITHUB_ENV"
+            echo "Using persistent release signing keystore."
+          elif [ "${IS_PRIVATE_REPO}" = "true" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_B64 secret is missing on private CI repo; refusing ephemeral debug key." >&2
+            exit 1
+          else
+            echo "No release keystore secret configured; falling back to debug.keystore."
+          fi
+
       - name: Build P5R APK
+        env:
+          NX_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          NX_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NX_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           chmod +x android/build_apk.sh
           bash android/build_apk.sh --game p5r --nce --release
+
+      - name: Clean Up Signing Keystore
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/release_signing.p12"
 
       - name: Prepare APK Output
         id: prep

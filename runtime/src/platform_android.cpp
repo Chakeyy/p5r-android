@@ -60,6 +60,8 @@
 namespace nx::nvn {
 void pipeline_cache_save();
 void present_reload_live_settings();
+void draw_refresh_config();
+void request_screenshot(int delay_frames = 0);
 }
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -972,6 +974,8 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nati
         JNIEnv*, jclass);
 extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed(
         JNIEnv*, jclass);
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeTakeScreenshot(
+        JNIEnv*, jclass);
 
 namespace {
 
@@ -1102,6 +1106,8 @@ jclass ensure_quick_menu_class(JNIEnv* env, jobject activity) {
              reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeSaveAndExit)},
             {"nativeOnClosed", "()V",
              reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed)},
+            {"nativeTakeScreenshot", "()V",
+             reinterpret_cast<void*>(Java_io_github_p5rrecomp_QuickMenuOverlay_nativeTakeScreenshot)},
         };
         const jint rc = env->RegisterNatives(cls, kMethods, jint(sizeof(kMethods) / sizeof(kMethods[0])));
         if (rc == JNI_OK && !env->ExceptionCheck()) {
@@ -1401,6 +1407,46 @@ bool render_achievement_toast(const char* badge, const char* title, const char* 
     }
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (attached) g_activity->vm->DetachCurrentThread();
+    return ok;
+}
+
+bool save_screenshot_png(const uint8_t* rgba, uint32_t width, uint32_t height) {
+    if (!rgba || !width || !height || !g_activity || !g_activity->vm || !g_activity->clazz) return false;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint st = g_activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (st == JNI_EDETACHED) {
+        if (g_activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return false;
+        attached = true;
+    } else if (st != JNI_OK || !env) {
+        return false;
+    }
+    bool ok = false;
+    jclass cls = load_app_class(env, g_activity->clazz, "io.github.p5rrecomp.ScreenshotHelper");
+    if (cls) {
+        jmethodID mid = env->GetStaticMethodID(cls, "savePng", "(Landroid/content/Context;[BII)Z");
+        const jsize len = jsize(uint64_t(width) * uint64_t(height) * 4ull);
+        jbyteArray arr = (mid && !env->ExceptionCheck()) ? env->NewByteArray(len) : nullptr;
+        if (arr && !env->ExceptionCheck()) {
+            env->SetByteArrayRegion(arr, 0, len, reinterpret_cast<const jbyte*>(rgba));
+            ok = env->CallStaticBooleanMethod(cls, mid, g_activity->clazz, arr, jint(width), jint(height)) == JNI_TRUE;
+        }
+        if (arr) env->DeleteLocalRef(arr);
+        env->DeleteLocalRef(cls);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        ok = false;
+    }
+    if (attached) g_activity->vm->DetachCurrentThread();
+    if (ok) {
+        nx::log("screenshot: saved %ux%u PNG to Pictures/Persona 5 Royal", width, height);
+        show_toast(is_spanish_ui() ? "Captura guardada en Pictures/Persona 5 Royal"
+                                   : "Screenshot saved to Pictures/Persona 5 Royal");
+    } else {
+        nx::log("screenshot: failed to save %ux%u PNG", width, height);
+        show_toast(is_spanish_ui() ? "Error al guardar captura" : "Failed to save screenshot");
+    }
     return ok;
 }
 }  // namespace nx::plat
@@ -2308,6 +2354,10 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nati
             }
         } else if (std::strcmp(kc, "NX_TOUCH_HAPTICS") == 0 ||
                    std::strcmp(kc, "NX_GAMEPAD_LAYOUT") == 0 ||
+                   std::strcmp(kc, "NX_GAMEPAD_MAP") == 0 ||
+                   std::strcmp(kc, "NX_SHORTCUT_QM") == 0 ||
+                   std::strcmp(kc, "NX_SHORTCUT_SHOT") == 0 ||
+                   std::strcmp(kc, "NX_SCREENSHOT_BTN") == 0 ||
                    std::strcmp(kc, "NX_STICK_SMOOTH") == 0 ||
                    std::strcmp(kc, "NX_STICK_DEADZONE") == 0 ||
                    std::strcmp(kc, "NX_STICK_RECENTER") == 0) {
@@ -2317,7 +2367,18 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nati
         } else if (std::strcmp(kc, "NX_FPS_MODE") == 0 ||
                    std::strcmp(kc, "NX_COLOR_PROFILE") == 0 ||
                    std::strcmp(kc, "NX_STRETCH") == 0 ||
-                   std::strcmp(kc, "NX_ACHIEVEMENT_TOAST") == 0) {
+                   std::strcmp(kc, "NX_ACHIEVEMENT_TOAST") == 0 ||
+                   std::strcmp(kc, "NX_SCREENSHOT_FPS") == 0 ||
+                   std::strcmp(kc, "NX_SCREENSHOT_NO_HUD") == 0 ||
+                   std::strcmp(kc, "NX_SGSR") == 0 ||
+                   std::strcmp(kc, "NX_SGSR_SHARP") == 0 ||
+                   std::strcmp(kc, "NX_FSR") == 0 ||
+                   std::strcmp(kc, "NX_FSR_SHARP") == 0 ||
+                   std::strcmp(kc, "NX_CAS") == 0 ||
+                   std::strcmp(kc, "NX_CAS_STRENGTH") == 0 ||
+                   std::strcmp(kc, "NX_FXAA") == 0 ||
+                   std::strcmp(kc, "NX_PREHUD_UPSCALE") == 0) {
+            nx::nvn::draw_refresh_config();
             nx::nvn::present_reload_live_settings();
         }
     }
@@ -2359,6 +2420,11 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nati
 extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeOnClosed(
         JNIEnv*, jclass) {
     request_immersive();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_io_github_p5rrecomp_QuickMenuOverlay_nativeTakeScreenshot(
+        JNIEnv*, jclass) {
+    nx::nvn::request_screenshot(4);
 }
 
 // All-files access (Android 11+): needed to read Internal storage/<game title>. Asks for it by opening the system page.
@@ -2448,6 +2514,9 @@ extern "C" void android_main(android_app* app) {
         unsetenv("NX_CAS");
         unsetenv("NX_CAS_STRENGTH");
         unsetenv("NX_FSR_SHARP");
+        unsetenv("NX_SGSR");
+        unsetenv("NX_SGSR_SHARP");
+        unsetenv("NX_PREHUD_UPSCALE");
         unsetenv("NX_FXAA");
         unsetenv("NX_COLOR_PROFILE");
         unsetenv("NX_ASYNC_PIPELINES");

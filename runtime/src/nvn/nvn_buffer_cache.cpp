@@ -50,6 +50,7 @@ struct Block {
     uint64_t live_bytes = 0;  // bytes currently in g_entries or g_retired; 0 => whole block is reclaimable
 };
 std::vector<Block> g_blocks;
+size_t g_live_blocks = 0;
 struct Slot {
     uint32_t block;
     uint64_t offset;
@@ -275,8 +276,8 @@ uint64_t budget() {
     return g_budget;
 }
 
-bool add_block() {
-    if ((g_blocks.size() + 1) * kBlock > budget()) return false;
+bool add_block(uint32_t& out_bi) {
+    if ((g_live_blocks + 1) * kBlock > budget()) return false;
     VkDevice d = vk_device();
     Block b;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -294,10 +295,19 @@ bool add_block() {
         p_vkDestroyBuffer(d, b.buffer, nullptr);
         if (b.memory) p_vkFreeMemory(d, b.memory, nullptr);
         log("nvn: buffer cache: no memory for another %llu MB block", (unsigned long long)(kBlock >> 20));
-        g_budget = g_blocks.size() * kBlock;  // no more tries
+        g_budget = g_live_blocks * kBlock;  // no more tries
         return false;
     }
     b.ptr = static_cast<uint8_t*>(p);
+    g_live_blocks++;
+    for (uint32_t i = 0; i < g_blocks.size(); i++) {
+        if (g_blocks[i].buffer == VK_NULL_HANDLE) {
+            g_blocks[i] = std::move(b);
+            out_bi = i;
+            return true;
+        }
+    }
+    out_bi = uint32_t(g_blocks.size());
     g_blocks.push_back(std::move(b));
     return true;
 }
@@ -320,7 +330,7 @@ void retire(const Entry& e) {
 void evict_stale() {
     const uint64_t b = budget();
     const uint64_t stale_limit =
-        (g_used < b * 3 / 4) ? (kStaleSubmits * 12) : (g_used < b * 7 / 8) ? (kStaleSubmits * 4) : kStaleSubmits;
+        (g_used < b * 5 / 8) ? (kStaleSubmits * 4) : (g_used < b * 3 / 4) ? (kStaleSubmits * 2) : kStaleSubmits;
     uint32_t evicted_now = 0;
     std::pair<const uint8_t*, uint64_t> evicted_ranges[64];
     for (auto it = g_entries.begin(); it != g_entries.end() && evicted_now < 64u;)
@@ -346,10 +356,32 @@ void evict_stale() {
     }
 }
 
+void release_or_reset_empty_block(uint32_t bi) {
+    if (bi >= g_blocks.size() || g_blocks[bi].buffer == VK_NULL_HANDLE || g_blocks[bi].live_bytes != 0 ||
+        g_blocks[bi].used == 0)
+        return;
+    for (uint32_t cl = 0; cl < kClasses; cl++) {
+        auto& fv = g_free[cl];
+        size_t keep = 0;
+        for (size_t j = 0; j < fv.size(); j++) {
+            if (fv[j].block != bi) fv[keep++] = fv[j];
+        }
+        fv.resize(keep);
+    }
+    g_blocks[bi].used = 0;
+    if (g_live_blocks > 2) {
+        VkDevice d = vk_device();
+        p_vkDestroyBuffer(d, g_blocks[bi].buffer, nullptr);
+        if (g_blocks[bi].memory) p_vkFreeMemory(d, g_blocks[bi].memory, nullptr);
+        g_blocks[bi] = Block{};
+        g_live_blocks--;
+    }
+}
+
 // Reclaims a 16 MB block whose live_bytes == 0 (all carved slots sit idle in g_free[]) back to bump offset 0.
 bool reclaim_empty_block(uint32_t& block_out) {
     for (size_t i = 0; i < g_blocks.size(); i++) {
-        if (g_blocks[i].live_bytes == 0 && g_blocks[i].used > 0) {
+        if (g_blocks[i].buffer != VK_NULL_HANDLE && g_blocks[i].live_bytes == 0 && g_blocks[i].used > 0) {
             const uint32_t bi = uint32_t(i);
             for (uint32_t cl = 0; cl < kClasses; cl++) {
                 auto& fv = g_free[cl];
@@ -378,7 +410,7 @@ bool alloc(uint32_t c, Slot& out) {
     const uint64_t bytes = class_bytes(c);
     for (size_t i = 0; i < g_blocks.size(); i++) {
         Block& b = g_blocks[i];
-        if (b.used + bytes <= kBlock) {
+        if (b.buffer != VK_NULL_HANDLE && b.used + bytes <= kBlock) {
             out = {uint32_t(i), b.used};
             b.used += bytes;
             return true;
@@ -390,9 +422,10 @@ bool alloc(uint32_t c, Slot& out) {
         g_blocks[empty_bi].used = bytes;
         return true;
     }
-    if (add_block()) {
-        Block& b = g_blocks.back();
-        out = {uint32_t(g_blocks.size() - 1), b.used};
+    uint32_t new_bi = 0;
+    if (add_block(new_bi)) {
+        Block& b = g_blocks[new_bi];
+        out = {new_bi, b.used};
         b.used += bytes;
         return true;
     }
@@ -470,8 +503,10 @@ void cache_begin_submit() {
             const uint64_t sz = class_bytes(r.size_class);
             g_free[r.size_class].push_back(r.slot);
             g_used -= sz;
-            if (r.slot.block < g_blocks.size() && g_blocks[r.slot.block].live_bytes >= sz)
+            if (r.slot.block < g_blocks.size() && g_blocks[r.slot.block].live_bytes >= sz) {
                 g_blocks[r.slot.block].live_bytes -= sz;
+                if (g_blocks[r.slot.block].live_bytes == 0) release_or_reset_empty_block(r.slot.block);
+            }
         } else {
             g_retired[kept++] = r;
         }
@@ -534,7 +569,7 @@ bool cache_upload(const uint8_t* p, uint64_t size, uint64_t padded, uint64_t ali
     if (found_entry) {
         Entry& e = *found_entry;
         const bool is_3d_geom = g_is_3d_scene_draw && (g_upload_kind == kUploadVertex || g_upload_kind == kUploadIndex);
-        const uint64_t trust_span = (e.verified_streak >= 24) ? 32ull : 8ull;
+        const uint64_t trust_span = (e.verified_streak >= 24) ? 64ull : 16ull;
         const uint64_t trust_mask = trust_span - 1ull;
         const uint64_t addr_phase = (reinterpret_cast<uintptr_t>(p) >> 6) & trust_mask;
         const bool frame_verified =
@@ -720,7 +755,7 @@ void cache_log() {
             (unsigned long long)s.hits, double(s.hit_bytes) / 1e6, (unsigned long long)s.misses,
             double(s.miss_bytes) / 1e6, (unsigned long long)s.unstable, (unsigned long long)s.full,
             (unsigned long long)s.evicted, (unsigned long long)s.paced,
-            ticks_to_ms(s.hash_ns), g_entries.size(), double(g_used) / 1e6, size_t(g_blocks.size() * kBlock >> 20),
+            ticks_to_ms(s.hash_ns), g_entries.size(), double(g_used) / 1e6, size_t(g_live_blocks * kBlock >> 20),
             s.wrong ? "; HITS THAT DIFFER (NX_BUFFER_CACHE_VERIFY)" : "");
     s = {};
 }

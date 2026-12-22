@@ -60,6 +60,10 @@ struct ProgramLayout {
     uint64_t dynamic_ssbo = 0;
     // Set 0 created with VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR (NX_PUSH_DESCRIPTORS=1).
     bool push_set0 = false;
+    // Optional precompiled VK_KHR_descriptor_update_template for full Set 0 buffer pushes.
+    VkDescriptorUpdateTemplate push_template = VK_NULL_HANDLE;
+    uint32_t push_tmpl_count = 0;
+    uint8_t push_tmpl_slot[64] = {};  // binding (< 64) -> packed VkDescriptorBufferInfo slot (0xFF = unused)
 };
 const ProgramLayout& program_layout(const std::vector<const ShaderInfo*>& stages);
 

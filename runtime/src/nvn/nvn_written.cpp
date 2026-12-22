@@ -56,9 +56,55 @@ const uint8_t* g_regions_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
 const uint8_t* g_regions_hi = nullptr;
 uint64_t g_regions_page_bits[64] = {};
 uint64_t g_ever_written_page_bits[64] = {};
+std::map<const uint8_t*, const uint8_t*> g_ever_written_ranges;  // disjoint merged [lo, hi) compute-written spans
+const uint8_t* g_ever_written_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
+const uint8_t* g_ever_written_hi = nullptr;
+
+void rebuild_ever_written_bounds() {
+    g_ever_written_lo = reinterpret_cast<const uint8_t*>(UINTPTR_MAX);
+    g_ever_written_hi = nullptr;
+    std::memset(g_ever_written_page_bits, 0, sizeof g_ever_written_page_bits);
+    for (const auto& [lo, hi] : g_ever_written_ranges) {
+        if (lo < g_ever_written_lo) g_ever_written_lo = lo;
+        if (hi > g_ever_written_hi) g_ever_written_hi = hi;
+        const uintptr_t start_page = reinterpret_cast<uintptr_t>(lo) >> 16;
+        const uintptr_t end_page = (reinterpret_cast<uintptr_t>(hi) - 1) >> 16;
+        if (end_page - start_page >= 4096) {
+            std::memset(g_ever_written_page_bits, 0xFF, sizeof g_ever_written_page_bits);
+        } else {
+            for (uintptr_t pg = start_page; pg <= end_page; pg++) {
+                const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
+                g_ever_written_page_bits[bit >> 6] |= 1ull << (bit & 63);
+            }
+        }
+    }
+}
+
+inline void record_ever_written_range(const uint8_t* p, uint64_t size) {
+    if (!p || !size) return;
+    const uint8_t* lo = p;
+    const uint8_t* hi = p + size;
+    if (lo < g_ever_written_lo) g_ever_written_lo = lo;
+    if (hi > g_ever_written_hi) g_ever_written_hi = hi;
+    auto it = g_ever_written_ranges.upper_bound(lo);
+    if (it != g_ever_written_ranges.begin()) {
+        auto prev = std::prev(it);
+        if (prev->second >= lo) {
+            lo = prev->first;
+            if (prev->second > hi) hi = prev->second;
+            g_ever_written_ranges.erase(prev);
+        }
+    }
+    while (it != g_ever_written_ranges.end() && it->first <= hi) {
+        if (it->second > hi) hi = it->second;
+        it = g_ever_written_ranges.erase(it);
+    }
+    g_ever_written_ranges.emplace(lo, hi);
+}
 
 inline void mark_written_pages(const uint8_t* p, uint64_t size) {
     if (!p || !size) return;
+    record_ever_written_range(p, size);
     const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
     const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
     if (end_page - start_page >= 4096) {
@@ -283,20 +329,49 @@ Upload written_bind(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_
     return at(it, off);
 }
 
+void written_invalidate_pool(const uint8_t* p, uint64_t size) {
+    if (!p || !size || g_ever_written_ranges.empty() || p >= g_ever_written_hi || p + size <= g_ever_written_lo)
+        return;
+    const uint8_t* p_end = p + size;
+    bool changed = false;
+    auto it = g_ever_written_ranges.upper_bound(p);
+    if (it != g_ever_written_ranges.begin()) --it;
+    while (it != g_ever_written_ranges.end() && it->first < p_end) {
+        const uint8_t* lo = it->first;
+        const uint8_t* hi = it->second;
+        if (hi <= p) {
+            ++it;
+            continue;
+        }
+        changed = true;
+        it = g_ever_written_ranges.erase(it);
+        if (lo < p) g_ever_written_ranges.emplace(lo, p);
+        if (hi > p_end) g_ever_written_ranges.emplace(p_end, hi);
+    }
+    if (changed) rebuild_ever_written_bounds();
+}
+
 bool may_overlap_ever_written_pages(const uint8_t* p, uint64_t size) {
-    if (!p || !size) return false;
+    if (!p || !size || g_ever_written_ranges.empty() || p >= g_ever_written_hi || p + size <= g_ever_written_lo)
+        return false;
     const uintptr_t start_page = reinterpret_cast<uintptr_t>(p) >> 16;
     const uintptr_t end_page = (reinterpret_cast<uintptr_t>(p) + size - 1) >> 16;
-    if (start_page == end_page) {
-        const uint32_t bit = uint32_t((start_page ^ (start_page >> 12)) & 4095);
-        return (g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1;
+    if (end_page - start_page <= 16) {
+        bool bloom_hit = false;
+        for (uintptr_t pg = start_page; pg <= end_page; pg++) {
+            const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
+            if ((g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1) {
+                bloom_hit = true;
+                break;
+            }
+        }
+        if (!bloom_hit) return false;
     }
-    if (end_page - start_page > 16) return true;
-    for (uintptr_t pg = start_page; pg <= end_page; pg++) {
-        const uint32_t bit = uint32_t((pg ^ (pg >> 12)) & 4095);
-        if ((g_ever_written_page_bits[bit >> 6] >> (bit & 63)) & 1) return true;
-    }
-    return false;
+    // Exact interval check: prevents >1 MB static vertex/index buffers and bloom-filter hash collisions
+    // from falsely bypassing BufferCache and copying MB/frame into the upload ring.
+    auto it = g_ever_written_ranges.upper_bound(p);
+    if (it != g_ever_written_ranges.begin() && std::prev(it)->second > p) return true;
+    return it != g_ever_written_ranges.end() && it->first < p + size;
 }
 
 bool written_read(VkCommandBuffer cb, const uint8_t* p, uint64_t size, uint64_t padded, uint64_t align, Upload& out) {
